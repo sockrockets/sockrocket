@@ -197,22 +197,53 @@ pub async fn latency_test_node(outbound: &SharedOutbound, timeout_secs: u64) -> 
 
 /// Perform a fast TCP-only latency test by connecting directly to the server.
 ///
-/// This measures just the raw TCP handshake latency to the proxy server,
-/// similar to what Karing and other proxy clients display as "latency".
-/// It does NOT go through the proxy protocol or connect to a target.
+/// The score covers TCP connection attempts to the resolved proxy endpoint addresses.
 pub fn tcp_latency_test(
     server: &str,
     port: u16,
     timeout_secs: u64,
 ) -> Pin<Box<dyn Future<Output = Result<u32>> + Send + '_>> {
-    // Keep the TCP connector's poll code in core when the CLI builds a probe.
-    Box::pin(async move {
-        let timeout = std::time::Duration::from_secs(timeout_secs);
-        let addr = super::transport::format_host_port(server, port);
-        let start = std::time::Instant::now();
-        let _stream = super::transport::connect_server_tcp(&addr, timeout).await?;
-        Ok(start.elapsed().as_millis() as u32)
+    Box::pin(probe_tcp_endpoint(server, port, None, timeout_secs))
+}
+
+pub(super) async fn probe_tcp_endpoint(
+    host: &str,
+    port: u16,
+    resolver: Option<&crate::dns::DnsResolver>,
+    timeout_secs: u64,
+) -> Result<u32> {
+    let resolve = async {
+        let ips = match resolver {
+            Some(resolver) => super::server_dns::endpoint_addresses(resolver, host).await?,
+            None => super::transport::resolve_proxy_endpoint_ips(host).await?,
+        };
+        Ok(ips
+            .into_iter()
+            .map(|ip| (ip, port).into())
+            .collect::<Vec<_>>())
+    };
+    measure_tcp_latency(
+        resolve,
+        async |addresses| super::transport::connect_staggered(&addresses).await,
+        timeout_secs,
+    )
+    .await
+}
+
+/// DNS and address failover share a deadline. Only the dial contributes to the score.
+async fn measure_tcp_latency<A, T>(
+    resolve: impl Future<Output = Result<A>>,
+    dial: impl AsyncFnOnce(A) -> std::io::Result<T>,
+    timeout_secs: u64,
+) -> Result<u32> {
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        let addresses = resolve.await?;
+        let start = tokio::time::Instant::now();
+        let _stream = dial(addresses).await?;
+        Ok(start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32)
     })
+    .await
+    .map_err(|_| anyhow::anyhow!("TCP probe timed out"))?
 }
 
 /// TCP-only probe using the same endpoint DNS policy as the node's outbound.
@@ -225,15 +256,7 @@ pub fn node_tcp_latency_test(
         let host = node.server.trim_matches(['[', ']']);
         if let Some(policy) = policy.filter(|_| host.parse::<std::net::IpAddr>().is_err()) {
             let resolver = crate::dns::DnsResolver::with_config(policy.config()?);
-            let timeout = std::time::Duration::from_secs(timeout_secs);
-            let start = std::time::Instant::now();
-            tokio::time::timeout(
-                timeout,
-                super::server_dns::connect_endpoint_tcp(&resolver, host, node.port),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("TCP probe timed out"))??;
-            return Ok(start.elapsed().as_millis() as u32);
+            return probe_tcp_endpoint(host, node.port, Some(&resolver), timeout_secs).await;
         }
         tcp_latency_test(&node.server, node.port, timeout_secs).await
     })
@@ -542,6 +565,39 @@ mod tests {
         fn name(&self) -> &str {
             "mock HTTP probe"
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_score_excludes_endpoint_dns_delay() {
+        use std::time::Duration;
+        let resolve = async {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            Ok(())
+        };
+        let dial = async |()| {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(())
+        };
+        let start = tokio::time::Instant::now();
+        assert_eq!(measure_tcp_latency(resolve, dial, 3).await.unwrap(), 40);
+        assert_eq!(start.elapsed(), Duration::from_millis(840));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_probe_deadline_includes_endpoint_resolution() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let resolve = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        };
+        let dial = async |()| {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        };
+        let error = measure_tcp_latency(resolve, dial, 3).await.unwrap_err();
+        assert_eq!(classify_probe_error(&error), ProbeFailureKind::Timeout);
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
     }
 
     #[tokio::test(start_paused = true)]

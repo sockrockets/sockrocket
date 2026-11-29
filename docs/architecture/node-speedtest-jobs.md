@@ -5,6 +5,8 @@ The firmware UI submits a batch once (`speedtest_start`) and reads its state
 owns one Tokio runtime for all nodes. Up to eight tasks run concurrently; real
 proxy probes share two protocol slots on the router. Fast TCP remains the default
 as requested; TUIC, Hysteria2 and WireGuard always use proxy HTTP probes.
+The TCP score starts after endpoint DNS resolution and includes address failover
+until a socket connects. DNS and connection attempts share the same deadline.
 
 Interactive HTTP probes use HEAD to http://www.gstatic.com/generate_204, require
 204, and share a five-second deadline across proxy connection, writes and response

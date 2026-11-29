@@ -13,7 +13,7 @@ use crate::{
 use anyhow::Result;
 use std::{future::Future, net::IpAddr, pin::Pin, sync::Mutex};
 
-async fn endpoint_addresses(resolver: &DnsResolver, host: &str) -> Result<Vec<IpAddr>> {
+pub(super) async fn endpoint_addresses(resolver: &DnsResolver, host: &str) -> Result<Vec<IpAddr>> {
     let ips = resolver
         .resolve_addresses(host)
         .await
@@ -23,16 +23,6 @@ async fn endpoint_addresses(resolver: &DnsResolver, host: &str) -> Result<Vec<Ip
         "Subscription proxy server DNS returned no address"
     );
     Ok(ips)
-}
-
-pub(super) async fn connect_endpoint_tcp(
-    resolver: &DnsResolver,
-    host: &str,
-    port: u16,
-) -> Result<tokio::net::TcpStream> {
-    let ips = endpoint_addresses(resolver, host).await?;
-    let addresses: Vec<_> = ips.into_iter().map(|ip| (ip, port).into()).collect();
-    Ok(super::transport::connect_staggered(&addresses).await?)
 }
 
 pub struct ServerDnsOutbound {
@@ -318,10 +308,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let probe = connect_endpoint_tcp(&w.resolver, &w.node.server, w.node.port)
+        let latency = super::super::speedtest::probe_tcp_endpoint(
+            &w.node.server,
+            w.node.port,
+            Some(&w.resolver),
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(latency <= 2000);
+        tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept())
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(probe.peer_addr().unwrap(), listener.local_addr().unwrap());
         task.abort();
         w.resolver = DnsResolver::with_config(DnsConfig {
             servers: vec![],
@@ -337,11 +336,16 @@ mod tests {
                 .contains("DNS")
         );
         assert!(
-            connect_endpoint_tcp(&w.resolver, &w.node.server, w.node.port)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("DNS")
+            super::super::speedtest::probe_tcp_endpoint(
+                &w.node.server,
+                w.node.port,
+                Some(&w.resolver),
+                2
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("DNS")
         );
     }
 }

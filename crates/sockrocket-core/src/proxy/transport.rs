@@ -156,11 +156,7 @@ async fn connect_tcp_inner(addr: &str, proxy_endpoint: bool) -> Result<TcpStream
                 .with_context(|| format!("TCP connection to {} failed", addr));
         }
         let ips = if proxy_endpoint {
-            Some(
-                resolve_host_ips(bare, true)
-                    .await
-                    .context("Proxy server DNS lookup failed")?,
-            )
+            Some(resolve_proxy_endpoint_ips(bare).await?)
         } else if let Some((resolver, family)) = crate::dns::direct_resolver(bare) {
             // The scoped direct policy owns both lookups, including their failures.
             return connect_direct_families(&resolver, bare, port, family).await;
@@ -620,6 +616,17 @@ pub(crate) async fn resolve_server_ips(host: &str) -> Option<Vec<IpAddr>> {
             .filter(|ip| family.matches(*ip) && crate::dns::fakeip::fake_ipv4(*ip).is_none())
             .collect(),
     )
+}
+
+/// Resolve a proxy server using the same bootstrap and cache policy as a live dial.
+pub(super) async fn resolve_proxy_endpoint_ips(host: &str) -> Result<Vec<IpAddr>> {
+    let host = host.trim_matches(['[', ']']);
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![ip]);
+    }
+    resolve_host_ips(host, true)
+        .await
+        .context("Proxy server DNS lookup failed")
 }
 
 async fn resolve_host_ips(host: &str, proxy_endpoint: bool) -> Option<Vec<IpAddr>> {
