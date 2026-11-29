@@ -1,6 +1,43 @@
-//! Group rules for UI display (matching order stays global by priority).
+//! Named rule group bindings and editor operations.
 
-use crate::config::model::RoutingRule;
+use crate::config::model::{DeviceRuleGroup, RoutingRule};
+use std::collections::HashMap;
+
+/// How unassigned clients use each global destination member. Legacy files
+/// implicitly include other named groups alongside their saved bindings.
+pub(crate) struct GlobalRuleBindings<'a> {
+    explicit: bool,
+    links: HashMap<&'a str, &'a DeviceRuleGroup>,
+}
+
+impl<'a> GlobalRuleBindings<'a> {
+    pub(crate) fn new(links: &'a [DeviceRuleGroup], explicit: bool) -> Self {
+        Self {
+            explicit,
+            links: links
+                .iter()
+                .filter(|link| link.source.is_empty())
+                .map(|link| (link.group.as_str(), link))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn outlet(&self, member: &'a RoutingRule) -> Option<(u16, &'a str)> {
+        let group = member.group.trim();
+        if let Some(link) = self.links.get(group) {
+            let target = if link.target.is_empty() {
+                &member.target
+            } else {
+                &link.target
+            };
+            Some((link.priority, target))
+        } else if group.is_empty() || !self.explicit {
+            Some((0, &member.target))
+        } else {
+            None
+        }
+    }
+}
 
 /// One display bucket: group label + indices into the flat `rules` vec.
 #[derive(Debug, Clone)]

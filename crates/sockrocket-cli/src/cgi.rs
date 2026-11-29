@@ -6398,8 +6398,8 @@ device_rule_groups:
             &json!({"preset":"ai","expected_revision":revision}),
         );
         assert_eq!(result["ok"], true);
-        assert_eq!(result["added"], 8);
-        assert_eq!(result["skipped"], 1);
+        assert_eq!(result["added"], 9);
+        assert_eq!(result["skipped"], 0);
         let saved = load_conf().unwrap();
         let rules = load_routing_rules(&saved);
         assert_eq!(
@@ -6584,6 +6584,93 @@ device_rule_groups:
         assert_eq!(bind("", "", true)["ok"], true);
         assert_eq!(winner("192.0.2.9"), "direct");
         assert_eq!(winner("192.0.2.8"), "reject");
+    }
+
+    #[test]
+    fn legacy_global_binding_survives_first_editor_save() {
+        use sockrocket_core::router::{RouteAction, Router, rule_mode_with_bindings};
+        let _env = TestEnv::new(&SAMPLE.replace(
+            "rules: []",
+            r#"rules:
+  - {group: AI, rule_type: domain-suffix, pattern: openai.com, target: direct}
+  - {group: Legacy, rule_type: domain, pattern: legacy.example, target: direct}
+device_rule_groups:
+  - {source: '', group: AI, priority: 7, target: reject}"#,
+        ));
+        let read_routes = || {
+            let content = fs::read_to_string(conf_path()).unwrap();
+            let app = sockrocket_core::AppConfig::from_yaml_str(&content).unwrap();
+            let router = Router::new(rule_mode_with_bindings(
+                &app.rules,
+                &app.device_rule_groups,
+                app.explicit_group_bindings,
+            ));
+            assert_eq!(router.route("api.openai.com", 443), RouteAction::Reject);
+            assert_eq!(router.route("legacy.example", 443), RouteAction::Direct);
+        };
+        read_routes();
+        let snapshot = act_get_rules();
+        assert_eq!(snapshot["global_rule_groups"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            dispatch(
+                "save_device_binding",
+                &json!({"source":"192.0.2.8","groups":["AI"],"target":"","revision":snapshot["revision"]})
+            )["ok"],
+            true
+        );
+        read_routes();
+    }
+
+    #[test]
+    fn ai_binding_inherits_each_member_and_can_clear_an_override() {
+        let _env = TestEnv::new(SAMPLE);
+        let revision = || act_get_rules()["revision"].clone();
+        let id = act_get_rules()["nodes"][1]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let node = format!("node:{id}");
+        let host = "192.0.2.8";
+        let req = |action, mut post: J| {
+            post["revision"] = revision();
+            let reply = dispatch(action, &post);
+            assert_eq!(reply["ok"], true, "{reply}");
+        };
+        req(
+            "batch_add_rules",
+            json!({"group":"AI","group_only":true,
+            "text":format!("DOMAIN,blocked.openai.com,REJECT\nDOMAIN-SUFFIX,openai.com,{node}")}),
+        );
+        let trace = |source, domain| {
+            dispatch(
+                "trace_route",
+                &json!({"source":source, "destination":domain, "resolve_dns":false}),
+            )["trace"]["action"]
+                .clone()
+        };
+        assert_eq!(trace(host, "api.openai.com"), "proxy");
+        req(
+            "save_device_binding",
+            json!({"source":host,"groups":["AI"],"target":""}),
+        );
+        assert_eq!(trace(host, "api.openai.com"), node.as_str());
+        assert_eq!(trace("192.0.2.9", "api.openai.com"), "proxy");
+        req(
+            "save_device_binding",
+            json!({"all_devices":true,"source":"","group":"AI","target":"direct"}),
+        );
+        assert_eq!(trace("192.0.2.9", "api.openai.com"), "direct");
+        req(
+            "save_device_binding",
+            json!({"source":host,"group":"AI","target":"proxy"}),
+        );
+        assert_eq!(trace(host, "api.openai.com"), "proxy");
+        req(
+            "save_device_binding",
+            json!({"source":host,"group":"AI","target":""}),
+        );
+        assert_eq!(trace(host, "api.openai.com"), node.as_str());
+        assert_eq!(trace(host, "blocked.openai.com"), "reject");
     }
 
     #[test]

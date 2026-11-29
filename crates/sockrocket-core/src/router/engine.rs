@@ -188,8 +188,8 @@ pub struct RuleEntry {
 }
 
 impl RuleEntry {
-    fn compile(index: usize, r: &RoutingRule) -> Option<Self> {
-        let action = RouteAction::from_target(&r.target);
+    fn compile(index: usize, r: &RoutingRule, target: &str) -> Option<Self> {
+        let action = RouteAction::from_target(target);
 
         let rule = match r.rule_type.to_lowercase().as_str() {
             "ip-cidr" => match parse_cidr(&r.pattern) {
@@ -296,7 +296,7 @@ impl RuleSet {
         indexed.sort_by_key(|(index, r)| (std::cmp::Reverse(r.priority), *index));
         set.rules = indexed
             .into_iter()
-            .filter_map(|(index, r)| RuleEntry::compile(index, r))
+            .filter_map(|(index, r)| RuleEntry::compile(index, r, &r.target))
             .collect();
         set
     }
@@ -364,6 +364,28 @@ impl RuleSet {
             .chain(self.bindings.entries(source, trace, paused))
             .chain(self.rules[globals_start..end].iter().map(RuleView::from))
             .filter(move |entry| !paused || entry.source.is_none())
+    }
+
+    pub(crate) fn extend_global_members<'a>(
+        &mut self,
+        members: Vec<(usize, &'a RoutingRule)>,
+        bindings: &crate::config::rule_groups::GlobalRuleBindings<'a>,
+    ) {
+        use std::cmp::Reverse;
+        let mut active: Vec<_> = members
+            .into_iter()
+            .filter_map(|(index, rule)| {
+                let (priority, target) = bindings.outlet(rule)?;
+                let order = (Reverse(priority), Reverse(rule.priority), index);
+                Some((order, rule, target))
+            })
+            .collect();
+        active.sort_unstable_by_key(|&(order, _, _)| order);
+        self.expanded.take();
+        let entries = active
+            .into_iter()
+            .filter_map(|((_, _, index), rule, target)| RuleEntry::compile(index, rule, target));
+        self.rules.extend(entries);
     }
 
     pub(crate) fn bind_devices(
@@ -454,9 +476,9 @@ impl MatchRule {
     pub(crate) fn compile_domain(kind: &str, pattern: &str) -> Option<Self> {
         match kind {
             "domain-set" => Some(Self::DomainSet(Arc::new(DomainSet::new(pattern)?))),
-            "domain" => Some(Self::Domain(pattern.to_lowercase())),
+            "domain" => Some(Self::Domain(pattern.trim_end_matches('.').to_lowercase())),
             "domain-suffix" => {
-                let suffix = pattern.to_lowercase();
+                let suffix = pattern.trim_end_matches('.').to_lowercase();
                 Some(Self::DomainSuffix(if suffix.starts_with('.') {
                     suffix
                 } else {
@@ -469,6 +491,7 @@ impl MatchRule {
     }
 
     pub(crate) fn matches_domain(&self, host_lower: &str) -> bool {
+        let host_lower = host_lower.trim_end_matches('.');
         match self {
             Self::DomainSet(set) => set.contains(host_lower),
             Self::Domain(domain) => host_lower == domain,
@@ -1075,6 +1098,7 @@ mod tests {
         assert_eq!(router.route("www.google.com", 443), RouteAction::Proxy);
         assert_eq!(router.route("google.com", 443), RouteAction::Proxy);
         assert_eq!(router.route("baidu.cn", 80), RouteAction::Direct);
+        assert_eq!(router.route("Baidu.CN.", 80), RouteAction::Direct);
         assert_eq!(router.route("example.org", 80), RouteAction::Proxy);
     }
 

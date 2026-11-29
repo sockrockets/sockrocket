@@ -623,7 +623,8 @@ pub(crate) fn domain_set_members(
 }
 
 fn normalize_domain(pattern: &str) -> Result<String, String> {
-    let mut s = pattern.trim().trim_start_matches('.').to_lowercase();
+    let domain = pattern.trim().trim_start_matches('.');
+    let mut s = domain.strip_suffix('.').unwrap_or(domain).to_lowercase();
     if !s.is_ascii() {
         s = match url::Host::parse(&s) {
             Ok(url::Host::Domain(domain)) => domain,
@@ -697,7 +698,7 @@ mod tests {
     fn packed_domains_round_trip_with_exact_and_suffix_semantics() {
         use crate::router::{RouteAction, Router, RuleSet};
         let rule =
-            make_typed_rule("domain-set", "API.Example|+.例子.测试", "direct", "CN").unwrap();
+            make_typed_rule("domain-set", "API.Example.|+.例子.测试", "direct", "CN").unwrap();
         let text = format_rule_clash_line(&rule);
         let parsed = parse_batch_rules_in_group(&text, "proxy", "CN");
         assert!(parsed.errors.is_empty());
@@ -706,6 +707,7 @@ mod tests {
         let router = Router::new(RuleSet::from_config(&parsed.rules));
         for host in [
             "api.example",
+            "API.EXAMPLE.",
             "xn--fsqu00a.xn--0zwm56d",
             "sub.xn--fsqu00a.xn--0zwm56d",
         ] {

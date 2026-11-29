@@ -127,40 +127,8 @@ pub fn rule_mode_with_builtin(
     // for trace/edit and resolve overlapping prefixes most-specific first on ties.
     let configured_sources = device_policy_sources(rules, links);
     set.bind_devices(&non_final, links);
-    let mut global_links = std::collections::HashMap::new();
-    for link in links
-        .iter()
-        .filter(|link| explicit && link.source.is_empty())
-    {
-        global_links
-            .entry(link.group.as_str())
-            .or_insert_with(Vec::new)
-            .push(link);
-    }
-    let mut tiers = std::collections::BTreeMap::new();
-    for (index, member) in non_final {
-        if !explicit || member.group.trim().is_empty() {
-            tiers
-                .entry(0)
-                .or_insert_with(Vec::new)
-                .push((index, member.clone()));
-        }
-        for link in global_links.get(member.group.trim()).into_iter().flatten() {
-            let mut rule = member.clone();
-            if !link.target.is_empty() {
-                rule.target.clone_from(&link.target);
-            }
-            tiers
-                .entry(link.priority)
-                .or_insert_with(Vec::new)
-                .push((index, rule));
-        }
-    }
-    for scoped in tiers.values().rev() {
-        set.extend(RuleSet::from_indexed_config(
-            scoped.iter().map(|(i, r)| (*i, r)),
-        ));
-    }
+    let global = crate::config::rule_groups::GlobalRuleBindings::new(links, explicit);
+    set.extend_global_members(non_final, &global);
     let end = set.base_len();
 
     // Built-in China-direct without its catch-all. Placed after user

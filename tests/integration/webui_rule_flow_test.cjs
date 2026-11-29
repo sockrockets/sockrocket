@@ -177,6 +177,10 @@ console.log('PASS: partially disabled groups expose only effective outlets; full
  c.RULE_TRACE=reply;c.renderRuleFlow();
  assert.deepEqual(deviceConnections(el('rule-flow').innerHTML,host,true),['Media']);
  assert.deepEqual(deviceConnections(el('rule-flow').innerHTML,'192.0.2.0/24',true),[]);
+ assert.match(c.flowTraceHtml(reply),/192\.0\.2\.8\/32 绑定（优先级 0）/);
+ assert.match(c.flowTraceHtml(reply),/绑定指定出口/);
+ c.SR_STATE.deviceBindings[1].target='';reply.trace.action='direct';
+ assert.match(c.flowTraceHtml(reply),/沿用组内规则出口/);
  console.log('PASS: inherited and global outlets, overlapping sources and backend-selected phase');
 }
 

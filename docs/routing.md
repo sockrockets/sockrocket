@@ -54,6 +54,8 @@ Select **全局设备** for a shared binding, or select a specific device for it
 
 Open **添加规则组（可多选）**, select one or more groups, and apply them together. Each new group initially uses its own rule actions. The per-device binding priority (0–65535, default 0) applies to all groups selected in that batch. Higher values match first among applicable bindings. Ties use member rule priority, then configuration order. For the same member at equal binding priority, a narrower source wins. Select a group under **使用的规则组** to change its priority and exit for this device or remove its link independently. The link follows the group's enabled, global destination rules as you edit them. Assigned devices check their own destination rules and linked groups, then domestic direct routing and their own fallback (proxy by default). Other devices use the global rules, domestic direct routing and **全局兜底**. Changing a device name does not restart the proxy.
 
+For an AI preset, enable the imported rules and bind the group to **全局设备** or to the intended device or subnet. Choose **沿用组内各条规则的出口** to keep the nodes, direct routes and rejections configured on individual members. A specific binding exit overrides every matching member for that source. The group summary shows its bindings. In **检查分流**, enter the client address and a hostname such as `chatgpt.com` to see which binding and exit won.
+
 ## Import a rule list into a Merlin rule group
 
 Select the rule group and choose **从链接添加**. Paste an HTTP(S) URL to a raw UTF-8 rule list, choose the import exit, then select **读取规则**. Review the editable text and choose **预览并应用**, followed by **确认应用**.

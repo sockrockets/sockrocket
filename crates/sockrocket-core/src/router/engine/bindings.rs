@@ -34,7 +34,6 @@ struct Binding {
     scope: (IpAddr, u8),
     priority: u16,
     members: Arc<[Member]>,
-    prefix_priority: u8,
     action: Option<RouteAction>,
 }
 
@@ -73,7 +72,7 @@ impl DeviceBindings {
             .collect();
         members.sort_by_key(|(index, r)| (Reverse(r.priority), *index));
         for (rank, (index, rule)) in members.into_iter().enumerate() {
-            if let Some(entry) = RuleEntry::compile(index, rule) {
+            if let Some(entry) = RuleEntry::compile(index, rule, &rule.target) {
                 groups
                     .get_mut(rule.group.trim())
                     .unwrap()
@@ -91,11 +90,6 @@ impl DeviceBindings {
                 let scope = parse_cidr(&normalize_rule_source(&link.source).ok()?)?;
                 Some(Binding {
                     scope,
-                    prefix_priority: link
-                        .source
-                        .split_once('/')
-                        .and_then(|(_, n)| n.parse().ok())
-                        .unwrap_or(0),
                     priority: link.priority,
                     members: groups.get(link.group.as_str())?.clone(),
                     action: (!link.target.is_empty())
@@ -121,7 +115,7 @@ impl DeviceBindings {
                     heap.push(Cursor {
                         priority: link.priority,
                         member_rank: Reverse(link.members[0].rank),
-                        prefix: link.prefix_priority,
+                        prefix: link.scope.1,
                         binding: Reverse(i),
                         offset: 0,
                     });

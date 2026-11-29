@@ -7,7 +7,7 @@ vm.runInContext(source.slice(source.indexOf('var RULE_TYPE_LABEL'),source.indexO
 vm.runInContext(source.slice(source.indexOf('function setRuleGroupEnabled'),source.indexOf('function deleteRuleGroup')),c);
 const presets=[{id:'ai',title:'AI 服务',description:'示例 AI 域名',group:'预设 · AI 服务',target:'proxy',domains:['example.com','api.example.net']},{id:'domestic',title:'国内常用网站',description:'国内直连',group:'预设 · 国内常用网站',target:'direct',domains:['example.cn']}];
 const request=action=>{const at=requests.findIndex(r=>r[0]===action);assert.ok(at>=0,action);return requests.splice(at,1)[0];};
-const refresh=(rules,revision='current')=>request('get_rules')[2]({ok:true,rules,revision,presets});
+const refresh=(rules,revision='current')=>request('get_rules')[2]({ok:true,rules,revision,presets,global_rule_groups:[]});
 c.srLoadRules();refresh([{index:0,group:presets[0].group,rule_type:'FINAL',enabled:true,pattern:'*',target:'direct'}]);
 assert.equal(element('rule-preset-view').hidden,true,'a saved fallback alone is not a preset group');
 assert.equal(requests.length,0,'loading the default catalog must not add or enable anything');
@@ -34,6 +34,8 @@ assert.equal(c.RULE_SELECTED_GROUP,presets[0].group);
 assert.equal(element('rule-preset-panel').hidden,true);
 assert.equal(element('rule-list-panel').hidden,false);
 assert.equal(element('rule-preset-add').disabled,true);assert.equal(element('rule-preset-enable').hidden,false);assert.equal(element('rule-preset-disable').hidden,true);
+assert.match(element('rule-group-summary').textContent,/公共规则尚未关联/);
+assert.match(element('rule-group-summary').textContent,/公共规则全部停用/);
 c.toggleRulePreset(true);let enable=request('set_rule_group_enabled');
 assert.equal(enable[1].group,presets[0].group);assert.equal(enable[1].enabled,true);assert.equal(enable[1].revision,'added');assert.equal(enable[1].expected_rules,undefined);
 enable[2]({ok:true});refresh(rows.map(r=>({...r,enabled:true})),'enabled');
@@ -76,3 +78,7 @@ element('rule-type').focus=()=>{};c.startRuleAddition();
 assert.equal(element('rule-input-fields').hidden,false);
 assert.equal(element('rule-preset-panel').hidden,true);
 console.log('PASS: preset destination follows selected group and method switching restores manual fields');
+
+c.RULE_PRESET_GROUP=null;element('rule-preset').value='ai';
+c.srLoadRules();refresh(rows.map(r=>({...r,group:'Other'})));
+assert.equal(element('rule-preset-add').disabled,false,'another group can bind the same AI domains independently');

@@ -331,3 +331,51 @@ async fn explicit_proxy_and_automatic_direct_share_a_cdn_without_sharing_identit
     .await
     .expect("both query orders should preserve the per-domain exits");
 }
+
+#[tokio::test]
+async fn device_ai_binding_keeps_its_domain_on_a_shared_domestic_address() {
+    let host = "chat.deepseek.com";
+    let shared = Ipv4Addr::new(116, 205, 40, 113);
+    let app = crate::AppConfig {
+        explicit_group_bindings: true,
+        rules: serde_yaml::from_str(
+            "[{group: AI, rule_type: domain-suffix, pattern: deepseek.com, target: reject}]",
+        )
+        .unwrap(),
+        device_rule_groups: serde_yaml::from_str(
+            "[{group: AI, source: '192.168.50.2', target: proxy}, {group: AI, source: '', target: direct}]",
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let policy = crate::config::dns::DnsSettings::default()
+        .resolver_for_app(&app)
+        .unwrap();
+    assert!(!policy.prefer_cn_answers);
+    let geoip = Arc::new(crate::china_geoip_db());
+    let router = Arc::new(
+        Router::new(crate::router::rule_mode_with_bindings(
+            &app.rules,
+            &app.device_rule_groups,
+            true,
+        ))
+        .with_geoip(geoip.clone()),
+    );
+    let pool = FakeIpPool::new();
+    let dns = resolver(
+        policy,
+        [(host, vec![shared.into()])].into(),
+        None,
+        &pool,
+        &geoip,
+    );
+    let reply = answer_raw_dns_query(&dns, &build_dns_query(host, QTYPE_A)).await;
+    let token = token_from_reply(&reply, &pool, host);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        assert_tun_dial(&dns, &pool, &router, token, "proxy", host),
+    )
+    .await
+    .unwrap();
+    assert_eq!(router.route(host, 443), crate::router::RouteAction::Direct);
+}

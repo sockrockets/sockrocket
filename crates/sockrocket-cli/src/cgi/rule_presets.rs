@@ -606,8 +606,7 @@ pub(super) fn add(post: &J) -> J {
         Ok(v) => v,
         Err(e) => return err_msg(&e),
     };
-    let explicit_group = post.get("group");
-    let group_name = match explicit_group {
+    let group_name = match post.get("group") {
         None => group(preset),
         Some(J::String(name))
             if name.trim().len() <= 256 && !name.chars().any(char::is_control) =>
@@ -618,14 +617,10 @@ pub(super) fn add(post: &J) -> J {
     };
     let mut added = 0;
     for domain in preset.domains {
-        // An existing global selector belongs to the user, even if its target,
-        // priority or enabled state differs. Do not replace or re-enable it.
+        // Each group can be bound independently, including to different devices.
         if rules.iter().any(|r| {
-            (if explicit_group.is_some() {
-                r.group == group_name
-            } else {
-                preset.rule_type != "domain" || r.group == group_name
-            }) && r.source == source
+            r.group.trim() == group_name
+                && r.source == source
                 && r.rule_type.eq_ignore_ascii_case(preset.rule_type)
                 && r.pattern
                     .trim_start_matches('.')
