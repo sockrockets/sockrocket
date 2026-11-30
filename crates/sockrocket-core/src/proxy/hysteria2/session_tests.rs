@@ -4,13 +4,16 @@ use super::*;
 use bytes::Bytes;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use std::{io::IoSliceMut, net::SocketAddr, sync::Mutex};
+use std::{io::IoSliceMut, net::SocketAddr, sync::Mutex, time::Duration};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+mod gso;
 
 #[derive(Debug)]
 struct MemoryUdp {
+    rejected_batch: Option<Arc<tokio::sync::Notify>>,
     local: SocketAddr,
     peer: SocketAddr,
+    delay: Duration,
     send: UnboundedSender<Vec<u8>>,
     recv: Mutex<UnboundedReceiver<Vec<u8>>>,
 }
@@ -24,6 +27,9 @@ impl UdpPoller for Writable {
 }
 
 impl AsyncUdpSocket for MemoryUdp {
+    fn max_transmit_segments(&self) -> usize {
+        if self.rejected_batch.is_some() { 8 } else { 1 }
+    }
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local)
     }
@@ -32,7 +38,24 @@ impl AsyncUdpSocket for MemoryUdp {
     }
     fn try_send(&self, tx: &Transmit<'_>) -> io::Result<()> {
         assert_eq!(tx.destination, self.peer);
-        let _ = self.send.send(tx.contents.to_vec());
+        if let Some(rejected) = &self.rejected_batch
+            && tx.segment_size.is_some_and(|size| size < tx.contents.len())
+        {
+            // The standard Quinn UDP socket absorbs EMSGSIZE as a lost packet.
+            rejected.notify_one();
+            return Ok(());
+        }
+        let packet = tx.contents.to_vec();
+        if self.delay.is_zero() {
+            let _ = self.send.send(packet);
+        } else {
+            let deadline = tokio::time::Instant::now() + self.delay;
+            let sender = self.send.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                let _ = sender.send(packet);
+            });
+        }
         Ok(())
     }
     fn poll_recv(
@@ -58,6 +81,17 @@ impl AsyncUdpSocket for MemoryUdp {
 }
 
 fn endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
+    endpoints_with_delay(Duration::ZERO)
+}
+
+fn endpoints_with_delay(delay: Duration) -> (quinn::Endpoint, quinn::Endpoint) {
+    memory_endpoints(delay, None)
+}
+
+fn memory_endpoints(
+    delay: Duration,
+    rejected_client_batch: Option<Arc<tokio::sync::Notify>>,
+) -> (quinn::Endpoint, quinn::Endpoint) {
     ensure_quic_crypto_provider();
     let cert = rustls::pki_types::CertificateDer::from(
         include_bytes!("../testdata/localhost-cert.der").to_vec(),
@@ -75,13 +109,15 @@ fn endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
     let (to_client, from_server) = mpsc::unbounded_channel();
     let server = "127.0.0.1:9443".parse().unwrap();
     let client = "127.0.0.1:9444".parse().unwrap();
-    let endpoint = |config, local, peer, send, recv| {
+    let endpoint = |config, local, peer, send, recv, rejected_batch| {
         quinn::Endpoint::new_with_abstract_socket(
             Default::default(),
             config,
             Arc::new(MemoryUdp {
+                rejected_batch,
                 local,
                 peer,
+                delay,
                 send,
                 recv: Mutex::new(recv),
             }),
@@ -96,13 +132,22 @@ fn endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
             client,
             to_client,
             from_client,
+            None,
         ),
-        endpoint(None, client, server, to_server, from_server),
+        endpoint(
+            None,
+            client,
+            server,
+            to_server,
+            from_server,
+            rejected_client_batch,
+        ),
     )
 }
 
-async fn handle_auth(server: quinn::Endpoint) {
-    let conn = server.accept().await.unwrap().await.unwrap();
+async fn authenticate_peer(
+    conn: &quinn::Connection,
+) -> (h3::server::Connection<h3_quinn::Connection, Bytes>, bool) {
     let negotiated = conn
         .handshake_data()
         .unwrap()
@@ -128,7 +173,24 @@ async fn handle_auth(server: quinn::Endpoint) {
         .await
         .unwrap();
     stream.finish().await.unwrap();
-    drop(stream);
+    (h3, accepted)
+}
+
+async fn accept_tcp(conn: &quinn::Connection) -> (quinn::SendStream, quinn::RecvStream) {
+    let (send, mut recv) = conn.accept_bi().await.unwrap();
+    assert_eq!(read_varint(&mut recv).await.unwrap(), 0x401);
+    let len = read_varint(&mut recv).await.unwrap() as usize;
+    let mut address = vec![0; len];
+    recv.read_exact(&mut address).await.unwrap();
+    assert_eq!(address, b"echo.invalid:443");
+    let padding = read_varint(&mut recv).await.unwrap();
+    skip_exact(&mut recv, padding as usize).await.unwrap();
+    (send, recv)
+}
+
+async fn handle_auth(server: quinn::Endpoint) {
+    let conn = server.accept().await.unwrap().await.unwrap();
+    let (mut h3, accepted) = authenticate_peer(&conn).await;
     if accepted {
         // A strict H3 peer notices FIN on any critical stream here.
         let packet = tokio::select! {
@@ -138,16 +200,15 @@ async fn handle_auth(server: quinn::Endpoint) {
         };
         assert!(packet.ends_with(b"udp-echo"));
         conn.send_datagram(packet).unwrap();
-        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        assert_eq!(read_varint(&mut recv).await.unwrap(), 0x401);
-        let len = read_varint(&mut recv).await.unwrap() as usize;
-        let mut address = vec![0; len];
-        recv.read_exact(&mut address).await.unwrap();
-        assert_eq!(address, b"echo.invalid:443");
-        let padding = read_varint(&mut recv).await.unwrap();
-        skip_exact(&mut recv, padding as usize).await.unwrap();
+        let (mut send, _recv) = accept_tcp(&conn).await;
         send.write_all(b"\x00\x00\x00tcp-echo").await.unwrap();
         send.finish().unwrap();
+        let packet = tokio::select! {
+            biased;
+            result = h3.accept() => panic!("HTTP/3 ended while UDP was active: {:?}", result.err()),
+            packet = conn.read_datagram() => packet.unwrap(),
+        };
+        conn.send_datagram(packet).unwrap();
     }
     conn.closed().await;
 }
@@ -166,7 +227,7 @@ async fn authenticated_alpn_keeps_http3_control_alive_for_tcp_and_udp() {
             Hysteria2Outbound::new("127.0.0.1", address.port(), "fixture", None).unwrap();
         outbound.skip_cert_verify = true;
         *outbound.working_alpn.lock().unwrap() = Some("hysteria".into());
-        outbound.get_connection_with(&endpoint).await.unwrap();
+        outbound.get_session_with(&endpoint).await.unwrap();
         assert_eq!(
             outbound.working_alpn.lock().unwrap().as_deref(),
             Some("h3"),
@@ -182,9 +243,12 @@ async fn authenticated_alpn_keeps_http3_control_alive_for_tcp_and_udp() {
         let mut reply = [0; 8];
         tcp.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"tcp-echo");
-        drop(tcp);
-        drop(udp);
         drop(outbound);
+        drop(tcp);
+        udp.send(b"still-active").await.unwrap();
+        let size = udp.recv(&mut packet).await.unwrap();
+        assert_eq!(&packet[..size], b"still-active");
+        drop(udp);
         let mut servers = servers.into_inner().unwrap();
         assert_eq!(servers.len(), 2);
         while let Some(result) = servers.join_next().await {
@@ -196,12 +260,107 @@ async fn authenticated_alpn_keeps_http3_control_alive_for_tcp_and_udp() {
         .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_live_session_carries_open_stream_and_reconnects_only_after_close() {
+    let exercise = async {
+        let mut peers = tokio::task::JoinSet::new();
+        let mut outbound = Hysteria2Outbound::new("127.0.0.1", 9443, "fixture", None).unwrap();
+        outbound.alpn_candidates = vec!["h3".to_owned()];
+        outbound.skip_cert_verify = true;
+
+        let (server, client) = endpoints_with_delay(Duration::from_millis(600));
+        peers.spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (_h3, accepted) = authenticate_peer(&conn).await;
+            assert!(accepted);
+            let (mut send, mut recv) = accept_tcp(&conn).await;
+            send.write_all(b"\x00\x00\x00").await.unwrap();
+            let mut bulk = vec![0; 1024 * 1024];
+            recv.read_exact(&mut bulk).await.unwrap();
+            send.write_all(b"A").await.unwrap();
+            let mut last = [0; 1];
+            recv.read_exact(&mut last).await.unwrap();
+            send.write_all(&last).await.unwrap();
+            send.finish().unwrap();
+            send.stopped().await.unwrap();
+            conn.close(0u32.into(), b"peer shutting down");
+        });
+        let first = outbound
+            .get_session_with(&|_| Ok(client.clone()))
+            .await
+            .unwrap();
+        let mut tcp = outbound.connect("echo.invalid", 443).await.unwrap();
+        tcp.write_all(&vec![42; 1024 * 1024]).await.unwrap();
+        let mut reply = [0; 1];
+        tcp.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"A");
+
+        let path = first.connection.stats().path;
+        assert!(path.rtt >= Duration::from_secs(1));
+        assert!(super::super::quic_conn::path_should_retire(
+            path.sent_packets,
+            path.lost_packets,
+            path.rtt,
+            path.cwnd,
+        ));
+        let no_redial = |_| panic!("a live high-RTT session must be reused");
+        let session = outbound.get_session_with(&no_redial).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &session));
+        // The former retirement timer used std::time::Instant. Run this
+        // interval on the wall clock so the test also detects that policy.
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(15_100)).await;
+        tokio::time::pause();
+        let session = outbound.get_session_with(&no_redial).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &session));
+        tcp.write_all(b"B").await.unwrap();
+        tcp.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"B");
+        first.connection.closed().await;
+
+        let (server, client) = endpoints();
+        peers.spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (_h3, accepted) = authenticate_peer(&conn).await;
+            assert!(accepted);
+            conn.closed().await;
+        });
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let reconnect = |_| {
+            assert_eq!(
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            Ok(client.clone())
+        };
+        let (next, concurrent) = tokio::try_join!(
+            outbound.get_session_with(&reconnect),
+            outbound.get_session_with(&reconnect),
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert!(Arc::ptr_eq(&next, &concurrent));
+        next.connection.close(0u32.into(), b"done");
+        while let Some(peer) = peers.join_next().await {
+            peer.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(300), exercise)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn one_bulk_stream_can_use_two_mib_of_connection_credit() {
     let (server, mut client) = endpoints();
     let mut outbound = Hysteria2Outbound::new("127.0.0.1", 9443, "fixture", None).unwrap();
     outbound.skip_cert_verify = true;
-    client.set_default_client_config(outbound.build_client_config("h3").await.unwrap());
+    client.set_default_client_config(
+        outbound
+            .build_client_config("h3", HY2_SEGMENTATION_OFFLOAD)
+            .await
+            .unwrap(),
+    );
     let connecting = client
         .connect(server.local_addr().unwrap(), "localhost")
         .unwrap();
