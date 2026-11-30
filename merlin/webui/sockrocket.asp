@@ -650,12 +650,11 @@ body.bg {min-width:0!important}
             </div>
             <div class="toolbar"><h3 id="sr-rule-editor-state">添加规则</h3><button class="btn btn-sm" id="sr-rule-edit-cancel" onclick="cancelRuleEditor()">取消</button></div>
           <div id="sr-rule-preset-panel" hidden>
-            <p class="hint">导入后可在对应分组查看、编辑和启用规则。</p>
-            <div class="toolbar" style="margin-top:12px"><div class="fg" style="flex:1;min-width:180px"><label for="sr-rule-preset">选择常用预设</label><select id="sr-rule-preset" onchange="renderRulePreset()" disabled><option value="">正在加载…</option></select></div><span class="badge" id="sr-rule-preset-target"></span><div class="fg"><label for="sr-preset-route-target">添加时的出口</label><select id="sr-preset-route-target"><option value="">使用预设默认</option></select></div></div>
+            <div class="toolbar" style="margin-top:12px"><div class="fg" style="flex:1;min-width:180px"><label for="sr-rule-preset">选择常用预设</label><select id="sr-rule-preset" onchange="renderRulePreset()" disabled><option value="">正在加载…</option></select></div><span class="badge" id="sr-rule-preset-target"></span><div class="fg"><label for="sr-preset-route-target">添加时的出口</label><select id="sr-preset-route-target" onchange="renderRulePreset()"><option value="">使用预设默认</option></select></div></div>
             <p class="hint" id="sr-rule-preset-description"></p>
             <p class="hint" id="sr-rule-preset-state" role="status" aria-live="polite"></p>
-            <div class="toolbar" style="margin-top:10px"><button class="btn btn-sm" id="sr-rule-preset-add" disabled onclick="addRulePreset()">添加为停用规则</button><button class="btn btn-sm" id="sr-rule-preset-view" hidden onclick="viewRulePreset()">查看已添加规则</button><button class="btn btn-accent btn-sm" id="sr-rule-preset-enable" hidden onclick="toggleRulePreset(true)">开启该组</button><button class="btn btn-sm" id="sr-rule-preset-disable" hidden onclick="toggleRulePreset(false)">停用该组</button></div>
-            <details style="margin-top:10px"><summary>查看预设域名及匹配方式</summary><p class="hint">DOMAIN 匹配完整域名，DOMAIN-SUFFIX 同时匹配子域名。初始优先级 −10。通常低于手动规则的默认优先级 0；设备规则仍优先。添加后可单条或按组编辑，开启以当前规则内容为准。</p><pre class="rule-preview" id="sr-rule-preset-domains"></pre></details>
+            <div class="toolbar" style="margin-top:10px"><button class="btn btn-sm" id="sr-rule-preset-add" disabled onclick="addRulePreset()">添加预设规则</button><button class="btn btn-sm" id="sr-rule-preset-view" hidden onclick="viewRulePreset()">查看已添加规则</button><button class="btn btn-accent btn-sm" id="sr-rule-preset-enable" hidden onclick="toggleRulePreset(true)">开启该组</button><button class="btn btn-sm" id="sr-rule-preset-disable" hidden onclick="toggleRulePreset(false)">停用该组</button></div>
+            <details style="margin-top:10px"><summary>查看待添加的域名和出口</summary><p class="hint">DOMAIN 匹配完整域名，DOMAIN-SUFFIX 同时匹配子域名。预设优先级为 −10，手动规则默认为 0。设备专属规则优先匹配。</p><pre class="rule-preview" id="sr-rule-preset-domains"></pre></details>
           </div>
             <div id="sr-rule-input-fields">
             <div id="sr-rule-import-panel" hidden>
@@ -3207,6 +3206,24 @@ function loadRulePresets(presets) {
 }
 function rulePresetGroup(p){return RULE_PRESET_GROUP===null?p.group:RULE_PRESET_GROUP;}
 function selectedRulePreset(){return RULE_PRESETS.find(function(p){return p.id===srElement('rule-preset').value;});}
+function missingRulePresetDomains(preset, ruleType, publicMembers) {
+  var missing=new Set(preset.domains);
+  function removeDomain(domain) {
+    missing.delete(domain.replace(/^\.+|\.+$/g,'').toLowerCase());
+  }
+  for(var rule of publicMembers){
+    if(!missing.size)break;
+    var kind=String(rule.rule_type).toLowerCase();
+    if(kind===ruleType)removeDomain(rule.pattern);
+    else if(kind==='domain-set'){
+      for(var member of rule.pattern.split('|')){
+        var suffix=member.indexOf('+.')===0;
+        if(suffix===(ruleType==='domain-suffix'))removeDomain(suffix?member.slice(2):member);
+      }
+    }
+  }
+  return Array.from(missing);
+}
 function renderRulePreset() {
   var p=selectedRulePreset(),unavailable=RULE_FLOW_ERROR||!RULE_RULE_REVISION||!p,busy=!!rulePending||RULE_READ_PENDING;
   srElement('rule-preset').disabled=unavailable||busy;
@@ -3214,20 +3231,19 @@ function renderRulePreset() {
   ['view','enable','disable'].forEach(function(id){srElement('rule-preset-'+id).hidden=true;srElement('rule-preset-'+id).disabled=unavailable||busy;});
   if(unavailable){srElement('rule-preset-state').textContent=RULE_FLOW_ERROR?'规则加载失败，请先刷新。':'预设尚不可用，请加载规则或通过软件中心安装完整新版插件。';srElement('rule-preset-domains').textContent='';srElement('rule-preset-target').textContent='';srElement('rule-preset-description').textContent='';return;}
   var destination=rulePresetGroup(p);
-  var rows=SR_STATE.ruleRows||[],members=ruleGroupMembers(destination),enabled=members.filter(function(r){return r.enabled!==false;}).length;
-  var ruleType=p.rule_type||'domain-suffix';
-  var existing=new Set();
-  rows.forEach(function(r){
-    var inScope=(r.group||'').trim()===destination;
-    if(inScope && !r.source && String(r.rule_type).toLowerCase()===ruleType)existing.add(String(r.pattern).replace(/^\.+/,'').toLowerCase());
-  });
-  var missing=p.domains.filter(function(d){return !existing.has(d.toLowerCase());}).length;
-  srElement('rule-preset-target').textContent='默认：'+RULE_TARGET_LABEL[p.target];
-  srElement('rule-preset-description').textContent='添加到「'+(destination||'未分组')+'」，初始未启用。'+(p.description||'');
-  srElement('rule-preset-state').textContent=(members.length?'当前组 '+members.length+' 条 · 已启用 '+enabled+' 条':'尚未添加 · 未启用')+' · 预设共 '+p.domains.length+' 个域名'+(missing?' · 可添加 '+missing+' 条':' · 域名规则已存在，不重复添加');
-  srElement('rule-preset-domains').textContent=p.domains.map(function(d){return ruleType.toUpperCase()+','+d+','+p.target.toUpperCase();}).join('\n');
-  srElement('rule-preset-add').textContent='添加 '+missing+' 条到「'+(destination||'未分组')+'」（未启用）';
-  srElement('rule-preset-add').disabled=busy||!missing;
+  var members=ruleGroupMembers(destination);
+  var enabled=members.filter(function(r){return r.enabled!==false;}).length;
+  var publicMembers=members.filter(function(r){return !r.source;});
+  var addEnabled=p.enabled!==false && (!publicMembers.length || publicMembers.some(function(r){return r.enabled!==false;}));
+  var ruleType=p.rule_type||'domain-suffix', missing=missingRulePresetDomains(p,ruleType,publicMembers);
+  var target=srElement('preset-route-target').value||p.target;
+  var action=target==='direct'||target==='proxy'||target==='reject'?target.toUpperCase():target;
+  srElement('rule-preset-target').textContent='出口：'+(RULE_TARGET_LABEL[target]||target);
+  srElement('rule-preset-description').textContent='添加到「'+(destination||'未分组')+'」。'+(p.description||'');
+  srElement('rule-preset-state').textContent=(members.length?'当前组 '+members.length+' 条 · 已启用 '+enabled+' 条':'当前组没有目的规则')+' · 预设共 '+p.domains.length+' 个域名'+(missing.length?' · 待添加 '+missing.length+' 条':' · 域名规则已全部存在');
+  srElement('rule-preset-domains').textContent=missing.map(function(d){return ruleType.toUpperCase()+','+d+','+action;}).join('\n');
+  srElement('rule-preset-add').textContent=missing.length?'添加 '+missing.length+' 条'+(addEnabled?'启用':'停用')+'规则':'没有待添加的规则';
+  srElement('rule-preset-add').disabled=busy||!missing.length;
   srElement('rule-preset-view').hidden=!members.length;
   srElement('rule-preset-enable').hidden=enabled===members.length;
   srElement('rule-preset-disable').hidden=!enabled;

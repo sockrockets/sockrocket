@@ -13,7 +13,7 @@ assert.equal(element('rule-preset-view').hidden,true,'a saved fallback alone is 
 assert.equal(requests.length,0,'loading the default catalog must not add or enable anything');
 assert.equal(element('rule-preset').value,'ai');
 assert.equal(element('rule-preset-enable').hidden,true);assert.equal(element('rule-preset-add').disabled,false);
-assert.match(element('rule-preset-state').textContent,/未启用/);
+assert.equal(element('rule-preset-add').textContent,'添加 2 条启用规则');
 const application=source.indexOf('<h3 id="sr-rule-application-title">设备分流策略</h3>');
 const maintenance=source.indexOf('id="sr-rule-workspace-title">规则组维护');
 const preset=source.indexOf('>使用预设</button>');
@@ -22,27 +22,31 @@ assert.ok(application>preset && source.indexOf('id="sr-device-picker"')>applicat
 element('rule-preset-panel').hidden=false;
 assert.match(element('rule-preset-description').textContent,/预设 · AI 服务/);
 c.addRulePreset();let add=request('add_rule_preset');
-assert.equal(add[1].preset,'ai');assert.equal(add[1].expected_revision,'current');assert.notEqual(add[1].enabled,true);
+assert.equal(add[1].preset,'ai');assert.equal(add[1].expected_revision,'current');assert.equal(add[1].enabled,undefined,'the backend chooses the default inside the save transaction');
 assert.equal(element('rule-preset-add').disabled,true);assert.equal(element('rule-preset').disabled,true);
 c.addRulePreset();assert.equal(requests.length,0,'duplicate clicks must not queue mutations');
 add[2]({ok:true,added:2});
 assert.equal(c.rulePending,true,'mutation lock must include authoritative refresh');
 c.toggleRulePreset(true);assert.equal(requests.filter(r=>r[0]==='set_rule_group_enabled').length,0,'cannot toggle against the previous snapshot during refresh');
 const rows=presets[0].domains.map((pattern,index)=>({index,source:'',name:'',group:presets[0].group,rule_type:'domain-suffix',pattern,target:'proxy',priority:-10,enabled:false}));
-refresh(rows,'added');
+const activeRows=rows.map(r=>({...r,enabled:true}));
+refresh(activeRows,'added');
+assert.equal(requests.length,0,'adding a preset must not dispatch a second group-wide enable');
 assert.equal(c.RULE_SELECTED_GROUP,presets[0].group);
 assert.equal(element('rule-preset-panel').hidden,true);
 assert.equal(element('rule-list-panel').hidden,false);
-assert.equal(element('rule-preset-add').disabled,true);assert.equal(element('rule-preset-enable').hidden,false);assert.equal(element('rule-preset-disable').hidden,true);
-assert.match(element('rule-group-summary').textContent,/公共规则尚未关联/);
-assert.match(element('rule-group-summary').textContent,/公共规则全部停用/);
-c.toggleRulePreset(true);let enable=request('set_rule_group_enabled');
-assert.equal(enable[1].group,presets[0].group);assert.equal(enable[1].enabled,true);assert.equal(enable[1].revision,'added');assert.equal(enable[1].expected_rules,undefined);
-enable[2]({ok:true});refresh(rows.map(r=>({...r,enabled:true})),'enabled');
+assert.equal(element('rule-preset-add').disabled,true);
 assert.equal(element('rule-preset-enable').hidden,true);assert.equal(element('rule-preset-disable').hidden,false);
-c.toggleRulePreset(false);let disable=request('set_rule_group_enabled');assert.equal(disable[1].enabled,false);
+assert.match(element('rule-group-summary').textContent,/公共规则尚未关联/);
+c.toggleRulePreset(false);let disable=request('set_rule_group_enabled');
+assert.equal(disable[1].group,presets[0].group);assert.equal(disable[1].enabled,false);assert.equal(disable[1].revision,'added');assert.equal(disable[1].expected_rules,undefined);
 disable[2]({ok:true});refresh(rows,'disabled');
+assert.match(element('rule-group-summary').textContent,/公共规则全部停用/);
 assert.equal(element('rule-preset-enable').hidden,false);
+c.toggleRulePreset(true);let enable=request('set_rule_group_enabled');
+assert.equal(enable[1].enabled,true);
+enable[2]({ok:true});refresh(activeRows,'enabled');
+assert.equal(element('rule-preset-disable').hidden,false);
 c.viewRulePreset();assert.equal(c.RULE_SELECTED_GROUP,presets[0].group);assert.equal(element('rule-filter-state').value,'');
 element('rule-preset').value='domestic';c.renderRulePreset();c.srLoadRules();refresh(rows);
 assert.equal(element('rule-preset').value,'domestic','refresh preserves the selected preset');
@@ -59,7 +63,7 @@ assert.match(element('rule-operation-state').textContent,/应用失败/);
 assert.equal(c.rulePending,false);assert.equal(requests.length,0,'application failure must not automatically retry the restart');
 c.srLoadRules();request('get_rules')[3]();assert.equal(element('rule-preset-add').disabled,true);
 c.addRulePreset();assert.equal(requests.length,0,'failed rule load blocks stale imports');
-console.log('PASS: catalog is passive, imports remain off, guarded group toggles, duplicate clicks, selection, filters and error recovery');
+console.log('PASS: passive catalog, enabled new groups, guarded group toggles, duplicate clicks, selection and error recovery');
 
 presets.push({id:'emby_jp',title:'Emby 日本域名',group:'预设 · Emby 日本域名',target:'proxy',rule_type:'domain',domains:['example.com']});
 c.srLoadRules();refresh(rows);
@@ -82,3 +86,32 @@ console.log('PASS: preset destination follows selected group and method switchin
 c.RULE_PRESET_GROUP=null;element('rule-preset').value='ai';
 c.srLoadRules();refresh(rows.map(r=>({...r,group:'Other'})));
 assert.equal(element('rule-preset-add').disabled,false,'another group can bind the same AI domains independently');
+
+
+// Only public destination members in the selected group determine the additive import.
+// A device rule and a fallback can be active while all public destination rules are paused.
+const packed={...rows[0],rule_type:'domain-set',pattern:'+.EXAMPLE.COM.|api.example.net',enabled:false};
+const device={...rows[1],source:'192.0.2.8/32',enabled:true};
+const fallback={...rows[0],index:2,rule_type:'final',pattern:'*',enabled:true};
+c.srLoadRules();refresh([packed,device,fallback]);
+element('preset-route-target').value='group:Work';c.renderRulePreset();
+assert.equal(element('rule-preset-add').textContent,'添加 1 条停用规则');
+assert.equal(element('rule-preset-domains').textContent,'DOMAIN-SUFFIX,api.example.net,group:Work');
+c.addRulePreset();add=request('add_rule_preset');
+assert.equal(add[1].target,'group:Work');assert.equal(add[1].enabled,undefined);
+add[2]({ok:true,added:1});
+refresh([packed,device,fallback,{...rows[1],index:3}]);
+assert.equal(requests.length,0);
+assert.equal(element('rule-preset-add').disabled,true);
+assert.equal(element('rule-preset-domains').textContent,'');
+
+c.srLoadRules();refresh([packed,{...rows[1],enabled:true,pattern:'unrelated.invalid'}]);
+assert.equal(element('rule-preset-add').textContent,'添加 1 条启用规则','a mixed public group gets enabled new members');
+c.srLoadRules();refresh([{...device,enabled:false},fallback]);
+assert.equal(element('rule-preset-add').textContent,'添加 2 条启用规则','device-only rows and fallbacks do not pause new public members');
+c.srLoadRules();refresh([{...rows[0],pattern:'.EXAMPLE.COM.'}]);
+assert.equal(element('rule-preset-add').textContent,'添加 1 条停用规则','plain and packed suffixes normalize the same way');
+presets[0].enabled=false;
+c.srLoadRules();refresh([]);
+assert.equal(element('rule-preset-add').textContent,'添加 2 条停用规则','an older backend advertises disabled-only preset imports');
+console.log('PASS: additions follow scoped group state and preview the missing selectors with their selected outlet');
