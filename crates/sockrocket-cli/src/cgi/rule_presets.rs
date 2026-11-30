@@ -1,7 +1,8 @@
 //! Optional, locally bundled routing presets. Reading the catalog never changes
-//! configuration; importing only appends disabled rules and never restarts.
+//! configuration. Imports append missing members and preserve existing choices.
 use super::*;
 use sockrocket_core::RoutingRule;
+use std::collections::HashSet;
 
 struct Preset {
     id: &'static str,
@@ -570,7 +571,7 @@ fn group(p: &Preset) -> String {
 }
 
 pub(super) fn catalog() -> J {
-    J::Array(PRESETS.iter().map(|p|json!({"id":p.id,"title":p.title,"description":p.description,"group":group(p),"target":p.target,"rule_type":p.rule_type,"domains":p.domains,"priority":-10,"enabled":false})).collect::<Vec<_>>())
+    J::Array(PRESETS.iter().map(|p|json!({"id":p.id,"title":p.title,"description":p.description,"group":group(p),"target":p.target,"rule_type":p.rule_type,"domains":p.domains,"priority":-10,"enabled":true})).collect::<Vec<_>>())
 }
 
 pub(super) fn add(post: &J) -> J {
@@ -580,9 +581,11 @@ pub(super) fn add(post: &J) -> J {
     else {
         return err_msg("未知规则预设，请刷新后重试");
     };
-    if post.get("enabled").is_some_and(|v| v != &J::Bool(false)) {
-        return err_msg("预设只能添加为停用状态，请添加后在规则页选择开启");
-    }
+    let requested_enabled = match post.get("enabled") {
+        None => None,
+        Some(J::Bool(enabled)) => Some(*enabled),
+        _ => return err_msg("预设启用状态须为布尔值"),
+    };
     let Ok(mut map) = load_conf() else {
         return err_msg("无法读取规则配置");
     };
@@ -606,8 +609,7 @@ pub(super) fn add(post: &J) -> J {
         Ok(v) => v,
         Err(e) => return err_msg(&e),
     };
-    let explicit_group = post.get("group");
-    let group_name = match explicit_group {
+    let group_name = match post.get("group") {
         None => group(preset),
         Some(J::String(name))
             if name.trim().len() <= 256 && !name.chars().any(char::is_control) =>
@@ -616,21 +618,48 @@ pub(super) fn add(post: &J) -> J {
         }
         _ => return err_msg("规则组名称无效"),
     };
-    let mut added = 0;
-    for domain in preset.domains {
-        // An existing global selector belongs to the user, even if its target,
-        // priority or enabled state differs. Do not replace or re-enable it.
-        if rules.iter().any(|r| {
-            (if explicit_group.is_some() {
-                r.group == group_name
+    let mut missing: HashSet<_> = preset.domains.iter().copied().collect();
+    let mut group_enabled = None;
+    for rule in rules.iter().filter(|rule| {
+        rule.group.trim() == group_name
+            && rule_kind(&rule.rule_type) != "final"
+            && (rule.source == source
+                || sockrocket_core::router::normalize_rule_source(&rule.source)
+                    .is_ok_and(|normalized| normalized == source))
+    }) {
+        group_enabled = Some(group_enabled.unwrap_or(false) || rule.enabled);
+        if missing.is_empty() {
+            continue;
+        }
+        let mut remove_domain = |pattern: &str| {
+            let name = pattern.trim().trim_matches('.');
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                missing.remove(name.to_ascii_lowercase().as_str());
             } else {
-                preset.rule_type != "domain" || r.group == group_name
-            }) && r.source == source
-                && r.rule_type.eq_ignore_ascii_case(preset.rule_type)
-                && r.pattern
-                    .trim_start_matches('.')
-                    .eq_ignore_ascii_case(domain)
-        }) {
+                missing.remove(name);
+            }
+        };
+        if rule.rule_type.eq_ignore_ascii_case(preset.rule_type) {
+            remove_domain(&rule.pattern);
+        } else if rule.rule_type.eq_ignore_ascii_case("domain-set") {
+            let suffix_preset = preset.rule_type == "domain-suffix";
+            for member in rule.pattern.split('|') {
+                let suffix = member.strip_prefix("+.");
+                if suffix.is_some() == suffix_preset {
+                    remove_domain(suffix.unwrap_or(member));
+                }
+            }
+        }
+    }
+    let enabled = requested_enabled.or(group_enabled).unwrap_or(true);
+    let added = missing.len();
+    let skipped = preset.domains.len() - added;
+    if added == 0 {
+        return json!({"ok":true,"added":0,"skipped":skipped,"group":group_name,
+            "msg":format!("已跳过 {skipped} 条已有规则。")});
+    }
+    for &domain in preset.domains {
+        if !missing.remove(domain) {
             continue;
         }
         rules.push(RoutingRule {
@@ -638,18 +667,33 @@ pub(super) fn add(post: &J) -> J {
             name: String::new(),
             group: group_name.clone(),
             rule_type: preset.rule_type.into(),
-            pattern: (*domain).into(),
+            pattern: domain.into(),
             target: target.into(),
             priority: -10,
-            enabled: false,
+            enabled,
         });
-        added += 1;
     }
-    if added > 0 {
-        save_routing_rules(&mut map, rules);
-        if save_conf(&map).is_err() {
-            return err_msg("预设保存失败，请检查存储状态后重试");
+    let previous_sources = enabled.then(|| accelerated_rule_sources(&map));
+    save_routing_rules(&mut map, rules);
+    let mut result = if let Some(previous) = previous_sources {
+        save_hot_rules(&map, previous)
+    } else {
+        if let Err(error) = save_conf(&map) {
+            return save_failed(&error);
         }
+        json!({"ok":true,"saved":true})
+    };
+    if result["ok"] == true {
+        let state = if enabled { "启用" } else { "停用" };
+        result["msg"] = json!(format!(
+            "已添加 {added} 条{state}规则，跳过 {skipped} 条已有规则。{}",
+            result["msg"].as_str().unwrap_or_default()
+        ));
     }
-    json!({"ok":true,"added":added,"skipped":preset.domains.len()-added,"group":group_name,"msg":format!("已添加 {added} 条停用规则，跳过 {} 条已有规则；可在规则页按组开启",preset.domains.len()-added)})
+    if result["saved"] == true {
+        result["added"] = json!(added);
+        result["skipped"] = json!(skipped);
+        result["group"] = json!(group_name);
+    }
+    result
 }

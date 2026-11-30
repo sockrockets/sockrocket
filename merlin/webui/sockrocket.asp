@@ -651,12 +651,11 @@ body.bg {min-width:0!important}
             </div>
             <div class="toolbar"><h3 id="sr-rule-editor-state">添加规则</h3><button class="btn btn-sm" id="sr-rule-edit-cancel" onclick="cancelRuleEditor()">取消</button></div>
           <div id="sr-rule-preset-panel" hidden>
-            <p class="hint">导入后可在对应分组查看、编辑和启用规则。</p>
-            <div class="toolbar" style="margin-top:12px"><div class="fg" style="flex:1;min-width:180px"><label for="sr-rule-preset">选择常用预设</label><select id="sr-rule-preset" onchange="renderRulePreset()" disabled><option value="">正在加载…</option></select></div><span class="badge" id="sr-rule-preset-target"></span><div class="fg"><label for="sr-preset-route-target">添加时的出口</label><select id="sr-preset-route-target"><option value="">使用预设默认</option></select></div></div>
+            <div class="toolbar" style="margin-top:12px"><div class="fg" style="flex:1;min-width:180px"><label for="sr-rule-preset">选择常用预设</label><select id="sr-rule-preset" onchange="renderRulePreset()" disabled><option value="">正在加载…</option></select></div><span class="badge" id="sr-rule-preset-target"></span><div class="fg"><label for="sr-preset-route-target">添加时的出口</label><select id="sr-preset-route-target" onchange="renderRulePreset()"><option value="">使用预设默认</option></select></div></div>
             <p class="hint" id="sr-rule-preset-description"></p>
             <p class="hint" id="sr-rule-preset-state" role="status" aria-live="polite"></p>
-            <div class="toolbar" style="margin-top:10px"><button class="btn btn-sm" id="sr-rule-preset-add" disabled onclick="addRulePreset()">添加为停用规则</button><button class="btn btn-sm" id="sr-rule-preset-view" hidden onclick="viewRulePreset()">查看已添加规则</button><button class="btn btn-accent btn-sm" id="sr-rule-preset-enable" hidden onclick="toggleRulePreset(true)">开启该组</button><button class="btn btn-sm" id="sr-rule-preset-disable" hidden onclick="toggleRulePreset(false)">停用该组</button></div>
-            <details style="margin-top:10px"><summary>查看预设域名及匹配方式</summary><p class="hint">DOMAIN 匹配完整域名，DOMAIN-SUFFIX 同时匹配子域名。初始优先级 −10。通常低于手动规则的默认优先级 0；设备规则仍优先。添加后可单条或按组编辑，开启以当前规则内容为准。</p><pre class="rule-preview" id="sr-rule-preset-domains"></pre></details>
+            <div class="toolbar" style="margin-top:10px"><button class="btn btn-sm" id="sr-rule-preset-add" disabled onclick="addRulePreset()">添加预设规则</button><button class="btn btn-sm" id="sr-rule-preset-view" hidden onclick="viewRulePreset()">查看已添加规则</button><button class="btn btn-accent btn-sm" id="sr-rule-preset-enable" hidden onclick="toggleRulePreset(true)">开启该组</button><button class="btn btn-sm" id="sr-rule-preset-disable" hidden onclick="toggleRulePreset(false)">停用该组</button></div>
+            <details style="margin-top:10px"><summary>查看待添加的域名和出口</summary><p class="hint">DOMAIN 匹配完整域名，DOMAIN-SUFFIX 同时匹配子域名。预设优先级为 −10，手动规则默认为 0。设备专属规则优先匹配。</p><pre class="rule-preview" id="sr-rule-preset-domains"></pre></details>
           </div>
             <div id="sr-rule-input-fields">
             <div id="sr-rule-import-panel" hidden>
@@ -691,7 +690,7 @@ body.bg {min-width:0!important}
               </select>
             </div>
           </div>
-          <div class="toolbar"><button type="button" class="btn btn-sm" id="sr-rule-options-toggle" aria-expanded="false" onclick="toggleRuleOptions()">高级选项</button><span class="hint">出口在设备关联规则组时选择；这里可设置单条规则的特殊行为。</span></div>
+          <div class="toolbar"><button type="button" class="btn btn-sm" id="sr-rule-options-toggle" aria-expanded="false" onclick="toggleRuleOptions()">高级选项</button><span class="hint">可为单条规则设置出口。设备绑定默认沿用这些出口，也可为该绑定统一指定出口。</span></div>
           <div class="hint" id="sr-rule-input-hint" style="margin-bottom:6px">每行一条，支持域名及其子域名。</div>
           <div id="sr-rule-single-wrap" style="display:none">
             <div class="form-grid adaptive-form" style="grid-template-columns: 1fr auto">
@@ -746,7 +745,7 @@ body.bg {min-width:0!important}
                 </div>
                 <div id="sr-device-add-groups" class="rule-inline-editor" hidden><div class="toolbar"><strong>关联规则组（可多选）</strong><div class="spacer"></div><button type="button" class="btn btn-sm" onclick="cancelDevicePanel()">取消</button></div>
                   <div class="pg-member-list" id="sr-device-available-groups" onchange="updateDeviceAddCount()"></div>
-                  <div class="toolbar"><div class="fg"><label for="sr-device-add-target">命中规则时的出口</label><select id="sr-device-add-target"><option value="">请选择出口（必填）</option></select></div><div class="fg"><label for="sr-device-add-priority">新关联优先级（数字越大越先匹配）</label><input id="sr-device-add-priority" type="number" min="0" max="65535" step="1" value="0"></div><button type="button" id="sr-device-add-selected" class="btn btn-accent btn-sm" disabled onclick="addDeviceGroups()">关联所选组</button></div>
+                  <div class="toolbar"><div class="fg"><label for="sr-device-add-target">命中规则时的出口</label><select id="sr-device-add-target"><option value="">沿用组内各条规则的出口</option></select></div><div class="fg"><label for="sr-device-add-priority">新关联优先级（数字越大越先匹配）</label><input id="sr-device-add-priority" type="number" min="0" max="65535" step="1" value="0"></div><button type="button" id="sr-device-add-selected" class="btn btn-accent btn-sm" disabled onclick="addDeviceGroups()">关联所选组</button></div>
                 </div>
               <div id="sr-device-specific">
                 <div class="toolbar"><button type="button" class="btn btn-sm" id="sr-device-trace" onclick="inspectDeviceTraffic()">检查这台设备的分流</button><button type="button" class="btn btn-danger btn-sm" onclick="deletePolicyDevice()">删除设备配置</button></div>
@@ -2759,7 +2758,7 @@ function updateDevicePolicySelection() {
   srElement('device-inherited').hidden=global || hasDeviceAssignment(source) || !inherited.length;
   srElement('device-inherited-title').textContent='当前使用全局设备规则 · '+inherited.length+' 组';
   srElement('device-inherited-list').innerHTML=inherited.map(function(b){
-    return '<li>'+srEsc(b.group)+' · '+srEsc(b.target?(RULE_TARGET_LABEL[b.target]||b.target):'尚未指定出口（请编辑）')+'</li>';
+    return '<li>'+srEsc(b.group)+' · '+srEsc(b.target?(RULE_TARGET_LABEL[b.target]||b.target):'沿用组内各条规则的出口')+'</li>';
   }).join('');
   var globalFinal=rows.find(function(r){return !r.source && isFinalRule(r) && r.enabled!==false;});
   var assigned=hasDeviceAssignment(source);
@@ -2774,7 +2773,7 @@ function updateDevicePolicySelection() {
   var automatic=Array.from(exit.options).find(function(o){return o.value==='inherit';});
   if(automatic)automatic.textContent=policy?'清除单独设置':'未单独设置';
   var bindingRows=bindings.map(function(binding){
-    var target=binding.target?(RULE_TARGET_LABEL[binding.target]||binding.target):'尚未指定出口（请编辑）';
+    var target=binding.target?(RULE_TARGET_LABEL[binding.target]||binding.target):'沿用组内各条规则的出口';
     return '<div class="row"><div class="r-name"><strong>'+srEsc(binding.group)+'</strong><span class="r-sub">优先级 '+Number(binding.priority||0)+' · '+srEsc(target)+'</span></div>'+
       '<button type="button" class="btn btn-sm" data-group="'+srEsc(binding.group)+'" onclick="editDeviceBinding(this.dataset.group)">编辑</button></div>';
   });
@@ -2832,8 +2831,8 @@ function addDeviceGroups() {
   if((srElement('device-picker').value!=='global' && !sourceNetwork(source)) || !groups.length || ruleWorkspaceLocked())return;
   var priority=readBindingPriority('device-add-priority');if(priority===null)return;
   var target=srElement('device-add-target').value;
-  if(!target || !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,target)){srShowMsg('请选择有效出口。','err');return;}
-  if(confirm('为「'+(source||'全局设备')+'」关联 '+groups.length+' 个规则组，出口：'+(target?(RULE_TARGET_LABEL[target]||target):'尚未指定出口（请编辑）')+'？')){
+  if(target && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,target)){srShowMsg('请选择有效出口。','err');return;}
+  if(confirm('为「'+(source||'全局设备')+'」关联 '+groups.length+' 个规则组，出口：'+(target?(RULE_TARGET_LABEL[target]||target):'沿用组内各条规则的出口')+'？')){
     ruleApi('save_device_binding',{revision:RULE_RULE_REVISION,source:source,all_devices:srElement('device-picker').value==='global',groups:groups,priority:priority,target:target},toastResp);
   }
 }
@@ -2851,7 +2850,7 @@ function renderDeviceBinding() {
   srElement('binding-name').textContent='编辑「'+group+'」';
   var bind=(SR_STATE.deviceBindings||[]).find(function(b){return sameDeviceSource(b.source,deviceSource()) && b.group===group;});
   var target=srElement('device-group-target');
-  target.innerHTML=deviceOption('','请选择出口（必填）')+Object.keys(RULE_TARGET_LABEL).map(function(key){return deviceOption(key,RULE_TARGET_LABEL[key]);}).join('');
+  target.innerHTML=deviceOption('','沿用组内各条规则的出口')+Object.keys(RULE_TARGET_LABEL).map(function(key){return deviceOption(key,RULE_TARGET_LABEL[key]);}).join('');
   if(bind && bind.target && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,bind.target))target.innerHTML+=deviceOption(bind.target,'已失效 · '+bind.target);
   target.value=bind?bind.target:'';
   srElement('device-group-priority').value=String(bind && bind.priority || 0);
@@ -2872,7 +2871,7 @@ function saveDeviceBinding(remove) {
   var picker=srElement('device-picker').value,source=deviceSource(),group=srElement('device-group').value;
   if(ruleWorkspaceLocked() || !picker || (picker!=='global' && !sourceNetwork(source)) || !group)return;
   var target=srElement('device-group-target').value;
-  if(!remove && (!target || !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,target))){srShowMsg('请选择有效出口。','err');return;}
+  if(!remove && target && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,target)){srShowMsg('请选择有效出口。','err');return;}
   var priority=remove?undefined:readBindingPriority('device-group-priority');if(priority===null)return;
   var who=source||'全局设备';
   var ask=remove?'解除 '+who+' 与「'+group+'」的关联？':'将「'+group+'」用于 '+who+'，优先级 '+priority+'，命中后'+(RULE_TARGET_LABEL[target]?'使用「'+RULE_TARGET_LABEL[target]+'」':'沿用各条规则的出口')+'？';
@@ -3036,6 +3035,18 @@ function syncRuleWorkspace() {
   srElement('rule-import').disabled=locked || !RULE_SELECTED_GROUP;
   var types=[];members.forEach(function(r){var label=RULE_TYPE_LABEL[r.rule_type] || r.rule_type;if(types.indexOf(label)<0)types.push(label);});
   srElement('rule-group-summary').textContent=RULE_SELECTED_GROUP === null?'先新建一个分组，再添加规则。':(RULE_SELECTED_GROUP || '未分组')+' · 共 '+members.length+' 条 · 已启用 '+members.filter(function(r){return r.enabled!==false;}).length+' 条'+(types.length?' · '+types.join(' / '):' · 添加第一条规则后保存');
+  if(RULE_SELECTED_GROUP && members.some(function(r){return !r.source;})){
+    var links=(SR_STATE.deviceBindings||[]).filter(function(b){return b.group===RULE_SELECTED_GROUP;});
+    var scopes=[];
+    if(!SR_STATE.globalBindings || links.some(function(b){return !b.source;}))scopes.push('全局设备');
+    var deviceCount=links.filter(function(b){return b.source;}).length;
+    if(deviceCount)scopes.push(deviceCount+' 个设备或网段');
+    srElement('rule-group-summary').textContent+=scopes.length?' · 已关联：'+scopes.join('、'):' · 组内公共规则尚未关联，请在设备分流策略中选择全局设备或指定设备';
+    if(!members.some(function(r){return !r.source && r.enabled!==false;}))srElement('rule-group-summary').textContent+=' · 公共规则全部停用';
+  }
+  if(members.length && (RULE_SNAPSHOT_MODE==='global'||RULE_SNAPSHOT_MODE==='direct')){
+    srElement('rule-group-summary').textContent+=' · 当前为'+(RULE_SNAPSHOT_MODE==='global'?'全局代理':'全部直连')+'模式，规则模式下才会匹配此组';
+  }
   srElement('rule-list-panel').hidden=!srElement('rule-create-menu').hidden || RULE_ADD_BASELINE!==null || RULE_ROW_BASELINE!==null || RULE_PRESET_GROUP!==null;
   ['rule-add-panel','rule-edit-panel'].forEach(function(id){var el=srElement(id);if(el.querySelectorAll)Array.prototype.forEach.call(el.querySelectorAll('input,select,textarea,button'),function(input){input.disabled=locked;});});
   if(!locked){ruleTypeChanged();editRuleTypeChanged();}
@@ -3176,7 +3187,7 @@ function setProxyGroupTargets(groups, nodes) {
   var options=values.map(function(t){return '<option value="'+srEsc(t)+'">'+srEsc(RULE_TARGET_LABEL[t])+'</option>';}).join('');
   ['rule-target','edit-rule-target','rule-filter-target','device-target','device-add-target','preset-route-target'].forEach(function(id){
     var el=srElement(id);if(!el)return;var old=el.value;
-    var prefix=id==='device-add-target'?'<option value="">请选择出口（必填）</option>':id==='rule-filter-target'?'<option value="">全部处理方式</option>':id==='device-target'?'<option value="inherit">清除单独设置</option>':id==='preset-route-target'?'<option value="">使用预设默认</option>':'';
+    var prefix=id==='device-add-target'?'<option value="">沿用组内各条规则的出口</option>':id==='rule-filter-target'?'<option value="">全部处理方式</option>':id==='device-target'?'<option value="inherit">清除单独设置</option>':id==='preset-route-target'?'<option value="">使用预设默认</option>':'';
     el.innerHTML=prefix+options;
     var current=el.options?Array.from(el.options):[];
     if(current.some(function(o){return o.value===old;}))el.value=old;
@@ -3196,6 +3207,24 @@ function loadRulePresets(presets) {
 }
 function rulePresetGroup(p){return RULE_PRESET_GROUP===null?p.group:RULE_PRESET_GROUP;}
 function selectedRulePreset(){return RULE_PRESETS.find(function(p){return p.id===srElement('rule-preset').value;});}
+function missingRulePresetDomains(preset, ruleType, publicMembers) {
+  var missing=new Set(preset.domains);
+  function removeDomain(domain) {
+    missing.delete(domain.replace(/^\.+|\.+$/g,'').toLowerCase());
+  }
+  for(var rule of publicMembers){
+    if(!missing.size)break;
+    var kind=String(rule.rule_type).toLowerCase();
+    if(kind===ruleType)removeDomain(rule.pattern);
+    else if(kind==='domain-set'){
+      for(var member of rule.pattern.split('|')){
+        var suffix=member.indexOf('+.')===0;
+        if(suffix===(ruleType==='domain-suffix'))removeDomain(suffix?member.slice(2):member);
+      }
+    }
+  }
+  return Array.from(missing);
+}
 function renderRulePreset() {
   var p=selectedRulePreset(),unavailable=RULE_FLOW_ERROR||!RULE_RULE_REVISION||!p,busy=!!rulePending||RULE_READ_PENDING;
   srElement('rule-preset').disabled=unavailable||busy;
@@ -3203,20 +3232,19 @@ function renderRulePreset() {
   ['view','enable','disable'].forEach(function(id){srElement('rule-preset-'+id).hidden=true;srElement('rule-preset-'+id).disabled=unavailable||busy;});
   if(unavailable){srElement('rule-preset-state').textContent=RULE_FLOW_ERROR?'规则加载失败，请先刷新。':'预设尚不可用，请加载规则或通过软件中心安装完整新版插件。';srElement('rule-preset-domains').textContent='';srElement('rule-preset-target').textContent='';srElement('rule-preset-description').textContent='';return;}
   var destination=rulePresetGroup(p);
-  var rows=SR_STATE.ruleRows||[],members=ruleGroupMembers(destination),enabled=members.filter(function(r){return r.enabled!==false;}).length;
-  var ruleType=p.rule_type||'domain-suffix';
-  var existing=new Set();
-  rows.forEach(function(r){
-    var inScope=RULE_PRESET_GROUP!==null ? (r.group||'')===destination : (ruleType!=='domain' || r.group===destination);
-    if(inScope && !r.source && r.rule_type===ruleType)existing.add(String(r.pattern).replace(/^\.+/,'').toLowerCase());
-  });
-  var missing=p.domains.filter(function(d){return !existing.has(d.toLowerCase());}).length;
-  srElement('rule-preset-target').textContent='默认：'+RULE_TARGET_LABEL[p.target];
-  srElement('rule-preset-description').textContent='添加到「'+(destination||'未分组')+'」，初始未启用。'+(p.description||'');
-  srElement('rule-preset-state').textContent=(members.length?'当前组 '+members.length+' 条 · 已启用 '+enabled+' 条':'尚未添加 · 未启用')+' · 预设共 '+p.domains.length+' 个域名'+(missing?' · 可添加 '+missing+' 条':' · 域名规则已存在，不重复添加');
-  srElement('rule-preset-domains').textContent=p.domains.map(function(d){return ruleType.toUpperCase()+','+d+','+p.target.toUpperCase();}).join('\n');
-  srElement('rule-preset-add').textContent='添加 '+missing+' 条到「'+(destination||'未分组')+'」（未启用）';
-  srElement('rule-preset-add').disabled=busy||!missing;
+  var members=ruleGroupMembers(destination);
+  var enabled=members.filter(function(r){return r.enabled!==false;}).length;
+  var publicMembers=members.filter(function(r){return !r.source;});
+  var addEnabled=p.enabled!==false && (!publicMembers.length || publicMembers.some(function(r){return r.enabled!==false;}));
+  var ruleType=p.rule_type||'domain-suffix', missing=missingRulePresetDomains(p,ruleType,publicMembers);
+  var target=srElement('preset-route-target').value||p.target;
+  var action=target==='direct'||target==='proxy'||target==='reject'?target.toUpperCase():target;
+  srElement('rule-preset-target').textContent='出口：'+(RULE_TARGET_LABEL[target]||target);
+  srElement('rule-preset-description').textContent='添加到「'+(destination||'未分组')+'」。'+(p.description||'');
+  srElement('rule-preset-state').textContent=(members.length?'当前组 '+members.length+' 条 · 已启用 '+enabled+' 条':'当前组没有目的规则')+' · 预设共 '+p.domains.length+' 个域名'+(missing.length?' · 待添加 '+missing.length+' 条':' · 域名规则已全部存在');
+  srElement('rule-preset-domains').textContent=missing.map(function(d){return ruleType.toUpperCase()+','+d+','+action;}).join('\n');
+  srElement('rule-preset-add').textContent=missing.length?'添加 '+missing.length+' 条'+(addEnabled?'启用':'停用')+'规则':'没有待添加的规则';
+  srElement('rule-preset-add').disabled=busy||!missing.length;
   srElement('rule-preset-view').hidden=!members.length;
   srElement('rule-preset-enable').hidden=enabled===members.length;
   srElement('rule-preset-disable').hidden=!enabled;
@@ -3702,7 +3730,16 @@ function flowTraceHtml(data) {
   var t=data.trace, row=ruleByIndex(t.matched_rule);
   var title=(t.definitive?'判定：':'待验证：')+(RULE_TARGET_LABEL[t.action]||t.action);
   var builtinMatch=t.matched_builtin && t.steps.some(function(step){return step.outcome==='matched' && step.rule_type!=='final';});
-  var reason=data.mode!=='rule' ? '当前模式跳过分流规则。' : row ? '命中配置 #'+(Number(t.matched_rule)+1)+' · '+(row.name||row.group||RULE_TYPE_LABEL[row.rule_type]||row.rule_type)+' · '+rulePatternSummary(row)+' · 优先级 '+Number(row.priority||0) : builtinMatch ? '命中内置国内 / 局域网分组。' : hasDeviceAssignment(data.source)?'使用设备默认出口。':'使用全局设备兜底。';
+  var reason=data.mode!=='rule' ? '当前模式跳过分流规则。' : row ? '命中配置 #'+(Number(t.matched_rule)+1)+' · '+(row.name||row.group||RULE_TYPE_LABEL[row.rule_type]||row.rule_type)+' · '+rulePatternSummary(row)+' · 优先级 '+Number(row.priority||0) : builtinMatch ? '命中内置国内 / 局域网分组。' : hasDeviceAssignment(devicePolicySource(data.source))?'使用设备默认出口。':'使用全局设备兜底。';
+  if(row && !row.source && !isFinalRule(row) && row.group){
+    var hit=t.steps.find(function(step){return step.outcome==='matched';});
+    var binding=hit && (SR_STATE.deviceBindings||[]).find(function(b){return sameDeviceSource(b.source,hit.source||'') && b.group===row.group.trim();});
+    if(binding){
+      reason+=' · '+(binding.source||'全局设备')+' 绑定（优先级 '+Number(binding.priority||0)+'）';
+      reason+=binding.target?' · 绑定指定出口：'+(RULE_TARGET_LABEL[t.action]||t.action):' · 沿用组内规则出口';
+    }
+  }
+  if(t.action==='proxy' && data.node_name)reason+=' · 当前节点：'+data.node_name;
   var dns={literal:'目的地址为 IP',provided:'使用填写的真实目的 IP',resolved:'按需 DNS 解析成功',not_needed:'命中前无需 DNS 解析',failed:'DNS 解析失败，IP 规则尚未验证',skipped:'未查询 DNS，IP 规则尚未验证'};
   var warnings=[];
   if(!data.running)warnings.push('代理已停止：以下仅为保存配置的判定。');
@@ -3711,7 +3748,7 @@ function flowTraceHtml(data) {
   if(data.cn_ipset_direct)warnings.push('已配置内核国内 IP 绕过，部分 LAN 流量可能先于核心规则直连。');
   if(!t.definitive)warnings.push('尚不能确认最终路径，请允许 DNS 查询或填写设备实际获得的真实目的 IP 后重试。');
   if(t.action==='proxy' && data.active_node==null)warnings.push('尚未选择可用代理节点；规则指向代理不代表能建立连接。');
-  if(t.action.indexOf('group:')===0){reason+=(data.group_type==='fallback'?' · 首选成员（TCP 失败后尝试备用）：':' · 出口成员：')+(data.node_name||'不可用');if(!data.node_name)warnings.push('分组当前成员不可用；实际连接将报错，请重新选择成员。');}
+  if(t.action.indexOf('group:')===0){reason+=(data.group_type==='fallback'?' · 首选成员（TCP 失败后尝试备用）：':data.group_type==='url-test'?' · 配置成员（实际连接按延迟选取）：':' · 出口成员：')+(data.node_name||'不可用');if(!data.node_name)warnings.push('分组当前成员不可用；实际连接将报错，请重新选择成员。');}
   if(t.action.indexOf('node:')===0){reason+=' · 指定节点：'+(data.node_name||'不可用');if(!data.node_name)warnings.push('指定节点不存在，连接会失败，不会改走全局节点。');}
   var labels={source_mismatch:'来源不符 · 跳过',needs_ip:'缺少 IP · 待验证',not_matched:'未命中',matched:t.definitive?'命中 · 此处结束':'暂定匹配 · 前序 IP 条件待验证'};
   var checks=t.steps.map(function(s){var r=ruleByIndex(s.config_index);

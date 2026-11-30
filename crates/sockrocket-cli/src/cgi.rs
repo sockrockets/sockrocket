@@ -6327,7 +6327,7 @@ device_rule_groups:
     }
 
     #[test]
-    fn emby_presets_import_exact_domains_without_activating() {
+    fn emby_presets_import_enabled_exact_domains() {
         let _env = TestEnv::new(SAMPLE);
         for (id, count, target) in [
             ("emby_jp", 70, "proxy"),
@@ -6357,7 +6357,7 @@ device_rule_groups:
                 rules
                     .iter()
                     .filter(|r| r.group == preset["group"].as_str().unwrap())
-                    .all(|r| r.rule_type == "domain" && !r.enabled && r.target == target)
+                    .all(|r| r.rule_type == "domain" && r.enabled && r.target == target)
             );
             assert_eq!(add()["added"], 0);
         }
@@ -6375,7 +6375,7 @@ device_rule_groups:
         };
         assert_eq!(add()["added"], 9);
         let rules = load_routing_rules(&load_conf().unwrap());
-        assert!(rules.iter().all(|r| r.group == "My AI" && !r.enabled));
+        assert!(rules.iter().all(|r| r.group == "My AI" && r.enabled));
         assert_eq!(add()["added"], 0);
     }
 
@@ -6398,8 +6398,8 @@ device_rule_groups:
             &json!({"preset":"ai","expected_revision":revision}),
         );
         assert_eq!(result["ok"], true);
-        assert_eq!(result["added"], 8);
-        assert_eq!(result["skipped"], 1);
+        assert_eq!(result["added"], 9);
+        assert_eq!(result["skipped"], 0);
         let saved = load_conf().unwrap();
         let rules = load_routing_rules(&saved);
         assert_eq!(
@@ -6413,7 +6413,7 @@ device_rule_groups:
         assert!(
             rules[2..]
                 .iter()
-                .all(|r| !r.enabled && r.priority == -10 && r.source.is_empty())
+                .all(|r| r.enabled && r.priority == -10 && r.source.is_empty())
         );
         assert_eq!(node_count(&saved), 2);
         assert_eq!(conf_seq(&saved, "subscriptions").len(), 1);
@@ -6441,7 +6441,7 @@ device_rule_groups:
         assert_eq!(
             dispatch(
                 "add_rule_preset",
-                &json!({"preset":"ai","enabled":true,"expected_revision":route_trace::rules_revision(&saved)})
+                &json!({"preset":"ai","enabled":"true","expected_revision":route_trace::rules_revision(&saved)})
             )["ok"],
             false
         );
@@ -6482,13 +6482,126 @@ device_rule_groups:
     }
 
     #[test]
-    fn all_rule_presets_persist_disabled_and_respect_core_routing() {
-        use sockrocket_core::router::{RouteAction, Router, rule_mode_ruleset};
+    fn paused_preset_scope_keeps_its_existing_and_new_members_paused() {
+        let _env = TestEnv::new(&SAMPLE.replace("rules: []", r#"rules:
+  - {group: AI, source: '192.0.2.8', rule_type: domain-set, pattern: '+.OPENAI.COM.|chatgpt.com|+.oaistatic.com', target: reject, priority: 90, enabled: false}
+  - {group: AI, source: '192.0.2.8', rule_type: domain-suffix, pattern: '.CLAUDE.AI.', target: direct, priority: 5, enabled: false}
+  - {group: AI, source: '192.0.2.8', rule_type: final, pattern: '*', target: direct}
+  - {group: AI, rule_type: domain-suffix, pattern: chatgpt.com, target: proxy}"#));
+        let add = |preset, enabled: Option<bool>| {
+            let mut body = json!({"preset":preset,"group":"AI","source":"192.0.2.8","expected_revision":act_get_rules()["revision"]});
+            if let Some(value) = enabled {
+                body["enabled"] = json!(value);
+            }
+            dispatch("add_rule_preset", &body)
+        };
+        let snapshot = || load_routing_rules(&load_conf().unwrap());
+        let previous: Vec<_> = snapshot().iter().map(rule_edit_snapshot).collect();
+        let result = add("ai", None);
+        assert_eq!(result["added"], 6, "{result}");
+        assert_eq!(result["skipped"], 3);
+        let rows = snapshot();
+        assert!(rows[previous.len()..].iter().all(|r| !r.enabled));
+        assert!(
+            rows[previous.len()..]
+                .iter()
+                .any(|r| r.pattern == "chatgpt.com" && r.rule_type == "domain-suffix")
+        );
+        assert_eq!(
+            rows[..previous.len()]
+                .iter()
+                .map(rule_edit_snapshot)
+                .collect::<Vec<_>>(),
+            previous
+        );
+
+        let bytes = fs::read(conf_path()).unwrap();
+        assert_eq!(add("ai", Some(true))["added"], 0);
+        assert_eq!(fs::read(conf_path()).unwrap(), bytes);
+        assert_eq!(add("telegram", Some(true))["added"], 5);
+        let after = snapshot();
+        assert!(after[rows.len()..].iter().all(|r| r.enabled));
+        assert!(after[previous.len()..rows.len()].iter().all(|r| !r.enabled));
+
+        let result = add("development", None);
+        assert!(result["added"].as_u64().unwrap() > 0);
+        assert!(snapshot()[after.len()..].iter().all(|r| r.enabled));
+    }
+
+    #[test]
+    fn preset_respects_an_explicit_disabled_import_for_a_new_group() {
+        let _env = TestEnv::new(SAMPLE);
+        let add = |enabled| {
+            dispatch(
+                "add_rule_preset",
+                &json!({"preset":"ai","enabled":enabled,"expected_revision":act_get_rules()["revision"]}),
+            )
+        };
+        let bytes = fs::read(conf_path()).unwrap();
+        assert_eq!(add(J::Null)["ok"], false);
+        assert_eq!(fs::read(conf_path()).unwrap(), bytes);
+        assert_eq!(add(J::Bool(false))["added"], 9);
+        assert!(
+            load_routing_rules(&load_conf().unwrap())
+                .iter()
+                .all(|r| !r.enabled)
+        );
+    }
+
+    #[test]
+    fn enabled_preset_reports_hot_reload_and_preserves_apply_errors() {
+        let env = TestEnv::new(&SAMPLE.replace("rules: []", "cn_ipset_direct: true\nrules: []"));
+        fs::write(pid_path(), "42").unwrap();
+        let proc = env.dir.join("proc");
+        fs::create_dir_all(proc.join("42")).unwrap();
+        fs::write(proc.join("42/comm"), "sockrocket-cli\n").unwrap();
+        fs::write(
+            sockrocket_sh(),
+            r#"echo "$1" >> "$SOCKROCKET_DIR/lifecycle"
+exit 1
+"#,
+        )
+        .unwrap();
+
+        let add = |source| {
+            dispatch(
+                "add_rule_preset",
+                &json!({
+                    "preset":"ai","source":source,"expected_revision":act_get_rules()["revision"]
+                }),
+            )
+        };
+        let previous_proc = std::env::var_os("SOCKROCKET_PROC_BASE");
+        unsafe { std::env::set_var("SOCKROCKET_PROC_BASE", &proc) };
+        let global = add("");
+        let scoped = add("192.0.2.8");
+        let duplicate = add("192.0.2.8");
+        unsafe {
+            match previous_proc {
+                Some(path) => std::env::set_var("SOCKROCKET_PROC_BASE", path),
+                None => std::env::remove_var("SOCKROCKET_PROC_BASE"),
+            }
+        }
+        assert_eq!(global["reload_pending"], true, "{global}");
+        assert_eq!(scoped["ok"], false);
+        assert_eq!(scoped["saved"], true);
+        assert_eq!(scoped["applied"], false);
+        assert_eq!(scoped["error_code"], "rule_apply_failed");
+        assert_eq!(scoped["added"], 9);
+        assert_eq!(duplicate["added"], 0);
+        assert_eq!(
+            fs::read_to_string(env.dir.join("lifecycle")).unwrap(),
+            "refresh-rule-sources\n"
+        );
+    }
+
+    #[test]
+    fn all_rule_presets_start_enabled_and_route_only_when_bound() {
         let _env = TestEnv::new(SAMPLE);
         let catalog = rule_presets::catalog();
         let mut count = 0;
         for p in catalog.as_array().unwrap() {
-            assert_eq!(p["enabled"], false);
+            assert_eq!(p["enabled"], true);
 
             let result = dispatch(
                 "add_rule_preset",
@@ -6503,22 +6616,26 @@ device_rule_groups:
         }
         let rules = load_routing_rules(&load_conf().unwrap());
         assert_eq!(rules.len(), count);
-        assert!(rules.iter().all(|r| !r.enabled));
-        let router = Router::new(rule_mode_ruleset(&rules));
-        assert_eq!(router.route("www.apple.com", 443), RouteAction::Proxy);
-        assert_eq!(router.route("www.baidu.com", 443), RouteAction::Direct);
+        assert!(rules.iter().all(|r| r.enabled));
+        let trace_apple = || {
+            dispatch(
+                "trace_route",
+                &json!({"destination":"www.apple.com","resolve_dns":false}),
+            )["trace"]["action"]
+                .clone()
+        };
+        assert_eq!(trace_apple(), "proxy");
         assert_eq!(
             dispatch(
-                "set_rule_group_enabled",
-                &json!({"group":"预设 · Apple 直连","enabled":true})
+                "save_device_binding",
+                &json!({
+                    "revision":act_get_rules()["revision"],"all_devices":true,
+                    "source":"","group":"预设 · Apple 直连","target":""
+                })
             )["ok"],
             true
         );
-        let rules = load_routing_rules(&load_conf().unwrap());
-        assert_eq!(
-            Router::new(rule_mode_ruleset(&rules)).route("www.apple.com", 443),
-            RouteAction::Direct
-        );
+        assert_eq!(trace_apple(), "direct");
         let bytes = fs::read(conf_path()).unwrap();
         assert_eq!(
             dispatch(
@@ -6539,13 +6656,7 @@ device_rule_groups:
             )["ok"],
             true
         );
-        assert_eq!(
-            Router::new(rule_mode_ruleset(&load_routing_rules(
-                &load_conf().unwrap()
-            )))
-            .route("www.apple.com", 443),
-            RouteAction::Proxy
-        );
+        assert_eq!(trace_apple(), "proxy");
     }
 
     #[test]
@@ -6584,6 +6695,93 @@ device_rule_groups:
         assert_eq!(bind("", "", true)["ok"], true);
         assert_eq!(winner("192.0.2.9"), "direct");
         assert_eq!(winner("192.0.2.8"), "reject");
+    }
+
+    #[test]
+    fn legacy_global_binding_survives_first_editor_save() {
+        use sockrocket_core::router::{RouteAction, Router, rule_mode_with_bindings};
+        let _env = TestEnv::new(&SAMPLE.replace(
+            "rules: []",
+            r#"rules:
+  - {group: AI, rule_type: domain-suffix, pattern: openai.com, target: direct}
+  - {group: Legacy, rule_type: domain, pattern: legacy.example, target: direct}
+device_rule_groups:
+  - {source: '', group: AI, priority: 7, target: reject}"#,
+        ));
+        let read_routes = || {
+            let content = fs::read_to_string(conf_path()).unwrap();
+            let app = sockrocket_core::AppConfig::from_yaml_str(&content).unwrap();
+            let router = Router::new(rule_mode_with_bindings(
+                &app.rules,
+                &app.device_rule_groups,
+                app.explicit_group_bindings,
+            ));
+            assert_eq!(router.route("api.openai.com", 443), RouteAction::Reject);
+            assert_eq!(router.route("legacy.example", 443), RouteAction::Direct);
+        };
+        read_routes();
+        let snapshot = act_get_rules();
+        assert_eq!(snapshot["global_rule_groups"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            dispatch(
+                "save_device_binding",
+                &json!({"source":"192.0.2.8","groups":["AI"],"target":"","revision":snapshot["revision"]})
+            )["ok"],
+            true
+        );
+        read_routes();
+    }
+
+    #[test]
+    fn ai_binding_inherits_each_member_and_can_clear_an_override() {
+        let _env = TestEnv::new(SAMPLE);
+        let revision = || act_get_rules()["revision"].clone();
+        let id = act_get_rules()["nodes"][1]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let node = format!("node:{id}");
+        let host = "192.0.2.8";
+        let req = |action, mut post: J| {
+            post["revision"] = revision();
+            let reply = dispatch(action, &post);
+            assert_eq!(reply["ok"], true, "{reply}");
+        };
+        req(
+            "batch_add_rules",
+            json!({"group":"AI","group_only":true,
+            "text":format!("DOMAIN,blocked.openai.com,REJECT\nDOMAIN-SUFFIX,openai.com,{node}")}),
+        );
+        let trace = |source, domain| {
+            dispatch(
+                "trace_route",
+                &json!({"source":source, "destination":domain, "resolve_dns":false}),
+            )["trace"]["action"]
+                .clone()
+        };
+        assert_eq!(trace(host, "api.openai.com"), "proxy");
+        req(
+            "save_device_binding",
+            json!({"source":host,"groups":["AI"],"target":""}),
+        );
+        assert_eq!(trace(host, "api.openai.com"), node.as_str());
+        assert_eq!(trace("192.0.2.9", "api.openai.com"), "proxy");
+        req(
+            "save_device_binding",
+            json!({"all_devices":true,"source":"","group":"AI","target":"direct"}),
+        );
+        assert_eq!(trace("192.0.2.9", "api.openai.com"), "direct");
+        req(
+            "save_device_binding",
+            json!({"source":host,"group":"AI","target":"proxy"}),
+        );
+        assert_eq!(trace(host, "api.openai.com"), "proxy");
+        req(
+            "save_device_binding",
+            json!({"source":host,"group":"AI","target":""}),
+        );
+        assert_eq!(trace(host, "api.openai.com"), node.as_str());
+        assert_eq!(trace(host, "blocked.openai.com"), "reject");
     }
 
     #[test]

@@ -26,7 +26,11 @@ pub(super) fn migrate_bindings(map: &mut Mapping) -> Result<()> {
         return Ok(());
     }
     let mut bindings = links(map)?;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen: std::collections::BTreeSet<_> = bindings
+        .iter()
+        .filter(|link| link.source.is_empty())
+        .map(|link| link.group.clone())
+        .collect();
     for rule in checked_rules(map)? {
         let name = rule.group.trim();
         if rule.is_global_destination() && !name.is_empty() && seen.insert(name.to_owned()) {
@@ -74,7 +78,7 @@ pub(super) fn save_binding(post: &J) -> J {
         let Some(target) = post
             .get("target")
             .and_then(J::as_str)
-            .filter(|t| !t.is_empty() && proxy_groups::valid_target(t))
+            .filter(|t| t.is_empty() || proxy_groups::valid_target(t))
         else {
             return err_msg("请选择有效的规则组出口");
         };
@@ -122,7 +126,7 @@ pub(super) fn save_binding(post: &J) -> J {
         return err_msg("请选择规则组出口");
     };
     if !remove {
-        if target.is_empty() || !proxy_groups::valid_target(target) {
+        if !target.is_empty() && !proxy_groups::valid_target(target) {
             return err_msg("请选择有效出口");
         }
         if !rules

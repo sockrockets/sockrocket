@@ -133,7 +133,7 @@
           <li><strong>概览</strong>：启动或停止。启动会同时打开 DNS 接管和透明代理；运行中可以分别关掉。这里也能看到本次启动以来各节点的流量。</li>
           <li><strong>节点</strong>：使用某一个节点，或新建节点分组。手动分组只保留一个节点。备用和测速可以多个，顺序只对备用有意义。</li>
           <li><strong>订阅</strong>：更新订阅。近三个月的节点用量和订阅合计也在这里。合计是当前成员之和，不显示订阅地址。</li>
-          <li><strong>分流规则</strong>：给一组规则选出口（全局节点、单个节点或节点分组），检查某个网站会命中哪里，或添加默认停用的常用预设。</li>
+          <li><strong>分流规则</strong>：给一组规则选出口（全局节点、单个节点或节点分组），检查某个网站会命中哪里，或从常用预设新建默认启用的规则组，并关联到全局设备、指定设备或网段。</li>
           <li><strong>网络与 DNS</strong>：默认 IPv4 兼容。只有固件已经有 IPv6 地址和 LAN 前缀时，再考虑双栈。</li>
         </ul>
         <p>分组要接管流量，概览保持规则模式，并把分流规则的出口选成它。见 <a href="routing.html">分流</a>。</p>
@@ -204,7 +204,7 @@
           <li><strong>Overview</strong>: start or stop. Start turns on DNS interception and transparent proxy together; either can be turned off while running. This page also shows bytes forwarded since this process started.</li>
           <li><strong>Nodes</strong>: use one node, or create a node group. A manual group keeps one node. Fallback and URL test can include several; order matters for fallback.</li>
           <li><strong>Subscriptions</strong>: update subscriptions. The last three calendar months are here too. A subscription total is the sum of its current nodes. Addresses are not shown.</li>
-          <li><strong>Routing rules</strong>: set a rule group's exit to the global node, one node, or a node group. Check where a site would match, or add the built-in presets, which start disabled.</li>
+          <li><strong>Routing rules</strong>: set a rule group's exit to the global node, one node, or a node group. Check where a site would match, or create a group from a built-in preset. The new group starts enabled. Bind it to the global device policy, a device or a subnet.</li>
           <li><strong>Network &amp; DNS</strong>: compatibility is the default. Consider dual-stack only after the firmware already has an IPv6 address and a LAN prefix.</li>
         </ul>
         <p>A group carries traffic only in Rule mode, and only after a rule's exit names it. See <a href="routing.html">Routing</a>.</p>

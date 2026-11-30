@@ -1,5 +1,5 @@
 //! Persisted DNS policy. Endpoint URLs never appear in validation errors.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Result, ensure};
@@ -332,12 +332,10 @@ impl DnsSettings {
         explicit_bindings: bool,
     ) -> Result<DnsConfig> {
         let mut dns = self.resolver_config(nodes.iter().map(|node| node.server.clone()))?;
-        if *mode == ProxyMode::Rule
-            && builtin == BuiltinRoute::Direct
-            && let Some(domains) = cn_preference_domain_routes(rules, links, explicit_bindings)
-        {
-            dns.prefer_cn_answers = true;
+        if *mode == ProxyMode::Rule {
+            let (domains, prefer_cn) = dns_domain_routes(rules, links, explicit_bindings, builtin);
             dns.domain_routes = domains.into();
+            dns.prefer_cn_answers = prefer_cn;
         }
         Ok(dns)
     }
@@ -412,58 +410,60 @@ impl DnsSettings {
     }
 }
 
-/// Use the same global group membership and target overrides as rule mode.
-/// A device policy or a non-direct IP/port rule needs more than the DNS name.
-fn cn_preference_domain_routes(
+/// DNS answers are shared across clients. Preserve the hostname if any applicable
+/// scope needs it, then let the router choose the actual outlet for the connection.
+fn dns_domain_routes(
     rules: &[RoutingRule],
     links: &[DeviceRuleGroup],
     explicit_bindings: bool,
-) -> Option<Vec<DnsDomainRoute>> {
-    let mut global = HashMap::new();
-    for link in links {
-        if !link.source.is_empty() {
-            return None;
-        }
-        if explicit_bindings
-            && global
-                .insert(link.group.as_str(), link.target.as_str())
-                .is_some()
-        {
-            return None;
-        }
-    }
+    builtin: BuiltinRoute,
+) -> (Vec<DnsDomainRoute>, bool) {
+    let global = super::rule_groups::GlobalRuleBindings::new(links, explicit_bindings);
+    let device_groups: HashSet<_> = links
+        .iter()
+        .filter(|link| !link.source.is_empty())
+        .map(|link| link.group.as_str())
+        .collect();
+    let mut prefer_cn = builtin == BuiltinRoute::Direct && device_groups.is_empty();
     let mut domains = Vec::new();
     for rule in rules.iter().filter(|rule| rule.enabled) {
-        if !rule.source.is_empty() {
-            return None;
+        let scoped = !rule.source.is_empty();
+        if scoped {
+            prefer_cn = false;
         }
-        let mut target = rule.target.as_str();
-        if !rule.is_global_destination() {
-            if !target.eq_ignore_ascii_case("proxy") && !target.eq_ignore_ascii_case("direct") {
-                return None;
-            }
+        if rule.rule_type.eq_ignore_ascii_case("final")
+            || rule.rule_type.eq_ignore_ascii_case("match")
+        {
+            prefer_cn &= rule.target.eq_ignore_ascii_case("proxy")
+                || rule.target.eq_ignore_ascii_case("direct");
             continue;
         }
-        if explicit_bindings && !rule.group.trim().is_empty() {
-            let Some(&bound_target) = global.get(rule.group.trim()) else {
-                continue;
-            };
-            if !bound_target.is_empty() {
-                target = bound_target;
-            }
+        let group = rule.group.trim();
+        let bound_to_device = device_groups.contains(group);
+        let global_target = if scoped {
+            Some(rule.target.as_str())
+        } else {
+            global.outlet(rule).map(|(_, target)| target)
+        };
+        if global_target.is_none() && !bound_to_device {
+            continue;
         }
+        let direct = global_target.is_some_and(|target| target.eq_ignore_ascii_case("direct"));
         if let Some(selector) =
-            MatchRule::compile_domain(&rule.rule_type.to_lowercase(), &rule.pattern)
+            MatchRule::compile_domain(&rule.rule_type.to_ascii_lowercase(), &rule.pattern)
         {
             domains.push(DnsDomainRoute {
                 selector,
-                preserve_identity: !target.eq_ignore_ascii_case("direct"),
+                preserve_identity: scoped
+                    || bound_to_device
+                    || !direct
+                    || builtin != BuiltinRoute::Direct,
             });
-        } else if !target.eq_ignore_ascii_case("direct") {
-            return None;
+        } else if !direct {
+            prefer_cn = false;
         }
     }
-    Some(domains)
+    (domains, prefer_cn)
 }
 
 #[cfg(test)]
@@ -570,7 +570,19 @@ mod tests {
         assert!(direct.excludes_cn_preference("www.intl.example"));
         assert!(!direct.requires_domain_fakeip("www.intl.example"));
         app.rules[0].source = "192.0.2.2/32".into();
-        assert!(!settings.resolver_for_app(&app).unwrap().prefer_cn_answers);
+        let scoped = settings.resolver_for_app(&app).unwrap();
+        assert!(!scoped.prefer_cn_answers);
+        assert!(scoped.requires_domain_fakeip("exact.example"));
+        assert!(scoped.requires_domain_fakeip("mymedia.net"));
+        assert!(!scoped.requires_domain_fakeip("disabled.example"));
+
+        app.proxy_mode = ProxyMode::Global;
+        assert!(
+            !settings
+                .resolver_for_app(&app)
+                .unwrap()
+                .requires_domain_fakeip("exact.example")
+        );
     }
 
     #[test]
