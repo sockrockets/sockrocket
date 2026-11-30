@@ -56,7 +56,7 @@ pub(crate) struct SingleFlight<V> {
 }
 
 impl<V: Clone> SingleFlight<V> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: tokio::sync::RwLock::new(None),
             lock: tokio::sync::Mutex::new(()),
@@ -73,7 +73,7 @@ impl<V: Clone> SingleFlight<V> {
     ///
     /// `is_live` decides whether a cached value may still be used; `connect`
     /// performs the (slow) creation and must return the new value on success.
-    async fn get_or_connect<L, C, Fut>(&self, is_live: L, connect: C) -> Result<V>
+    pub(super) async fn get_or_connect<L, C, Fut>(&self, is_live: L, connect: C) -> Result<V>
     where
         L: Fn(&V) -> bool,
         C: FnOnce() -> Fut,

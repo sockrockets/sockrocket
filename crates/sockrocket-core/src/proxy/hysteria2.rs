@@ -18,11 +18,18 @@ use crate::config::model::TlsConfig;
 
 use super::connector::{BoxProxyStream, Outbound};
 use super::quic_conn::{
-    QuicConnectionState, build_quic_client_config_pinned, ensure_quic_crypto_provider,
+    SingleFlight, build_quic_client_config_pinned, ensure_quic_crypto_provider,
     resolve_server_addrs,
 };
 
 const HY2_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7);
+// A WAN driver may advertise UDP segmentation and still reject a batch.
+// Send individual UDP datagrams on router builds to avoid losing the whole batch.
+const HY2_SEGMENTATION_OFFLOAD: bool = !cfg!(all(
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "arm", target_arch = "aarch64")
+));
 const HY2_CONNECT_ATTEMPTS_PER_ADDR: usize = 2;
 const HY2_CONNECT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 /// Stagger between concurrent per-address QUIC connect attempts
@@ -34,10 +41,11 @@ const HY2_ADDR_STAGGER: std::time::Duration = std::time::Duration::from_millis(5
 const HY2_ALPN_STAGGER: std::time::Duration = std::time::Duration::from_millis(500);
 
 struct AuthenticatedSession {
-    endpoint: quinn::Endpoint,
+    _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     alpn: String,
-    control: tokio::task::JoinSet<()>,
+    _control: tokio::task::JoinSet<()>,
+    udp_hub: std::sync::OnceLock<Arc<super::quic_datagram::Hub>>,
 }
 
 impl Hysteria2Outbound {
@@ -64,7 +72,10 @@ impl Hysteria2Outbound {
         mut endpoint: quinn::Endpoint,
         alpn: &str,
     ) -> Result<AuthenticatedSession> {
-        endpoint.set_default_client_config(self.build_client_config(alpn).await?);
+        endpoint.set_default_client_config(
+            self.build_client_config(alpn, HY2_SEGMENTATION_OFFLOAD)
+                .await?,
+        );
         let connecting = endpoint
             .connect(addr, &self.sni)
             .map_err(|e| anyhow::anyhow!("QUIC connect setup to {} failed: {}", addr, e))?;
@@ -95,10 +106,11 @@ impl Hysteria2Outbound {
             .await
             .map_err(|_| anyhow::anyhow!("Hysteria2 HTTP/3 authentication timed out"))??;
         Ok(AuthenticatedSession {
-            endpoint,
+            _endpoint: endpoint,
             connection,
             alpn: alpn.into(),
-            control,
+            _control: control,
+            udp_hub: Default::default(),
         })
     }
 }
@@ -123,9 +135,7 @@ pub struct Hysteria2Outbound {
     /// A previously authenticated ALPN goes to the front on reconnect.
     alpn_candidates: Vec<String>,
     working_alpn: std::sync::Mutex<Option<String>>,
-    h3_control: std::sync::Mutex<tokio::task::JoinSet<()>>,
-    conn_state: QuicConnectionState,
-    udp_hub: tokio::sync::Mutex<Option<Arc<super::quic_datagram::Hub>>>,
+    session: SingleFlight<Arc<AuthenticatedSession>>,
 }
 
 impl Hysteria2Outbound {
@@ -209,9 +219,7 @@ impl Hysteria2Outbound {
             fast_open: extra.get(HY2_FAST_OPEN).is_some_and(|v| v == "true"),
             alpn_candidates,
             working_alpn: std::sync::Mutex::new(None),
-            h3_control: Default::default(),
-            conn_state: QuicConnectionState::new(),
-            udp_hub: tokio::sync::Mutex::new(None),
+            session: SingleFlight::new(),
         })
     }
 
@@ -240,7 +248,11 @@ impl Hysteria2Outbound {
         Ok(())
     }
     /// Build a QUIC client config (TLS + transport) for a given ALPN.
-    async fn build_client_config(&self, alpn: &str) -> Result<quinn::ClientConfig> {
+    async fn build_client_config(
+        &self,
+        alpn: &str,
+        segmentation_offload: bool,
+    ) -> Result<quinn::ClientConfig> {
         let config_builder = if self.chrome_fingerprint {
             super::quic_fingerprint::client_config
         } else {
@@ -267,6 +279,7 @@ impl Hysteria2Outbound {
 
         // Transport config: BBR congestion control for Hysteria2
         let mut transport = quinn::TransportConfig::default();
+        transport.enable_segmentation_offload(segmentation_offload);
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
         transport.max_idle_timeout(Some(
@@ -281,26 +294,25 @@ impl Hysteria2Outbound {
         Ok(client_config)
     }
 
-    /// Get or create QUIC connection with authentication.
-    ///
-    /// Concurrent callers share a single QUIC session: the expensive
-    /// connect+authenticate path is serialized inside `QuicConnectionState`.
-    async fn get_connection(&self) -> Result<quinn::Connection> {
-        self.get_connection_with(&|addr| self.endpoint_for(addr))
-            .await
+    async fn get_session(&self) -> Result<Arc<AuthenticatedSession>> {
+        self.get_session_with(&|addr| self.endpoint_for(addr)).await
     }
 
-    async fn get_connection_with(
+    async fn get_session_with(
         &self,
         endpoint: &(impl Fn(std::net::SocketAddr) -> Result<quinn::Endpoint> + Sync),
-    ) -> Result<quinn::Connection> {
-        self.conn_state
-            .get_or_connect(|| async {
-                let session = self.create_connection(endpoint).await?;
-                *self.working_alpn.lock().unwrap() = Some(session.alpn);
-                *self.h3_control.lock().unwrap() = session.control;
-                Ok((session.endpoint, session.connection))
-            })
+    ) -> Result<Arc<AuthenticatedSession>> {
+        // A slow path can still carry active streams. Replace the session only
+        // after QUIC reports a terminal error.
+        self.session
+            .get_or_connect(
+                |session| session.connection.close_reason().is_none(),
+                || async {
+                    let session = self.create_connection(endpoint).await?;
+                    *self.working_alpn.lock().unwrap() = Some(session.alpn.clone());
+                    Ok(Arc::new(session))
+                },
+            )
             .await
     }
 
@@ -429,11 +441,11 @@ impl Outbound for Hysteria2Outbound {
             let addr_str = super::transport::format_host_port(&host, port);
 
             // Two attempts: handles the race where the cached QUIC connection
-            // dies between get_connection() and open_bi() (stale connection).
+            // dies between get_session() and open_bi() (stale connection).
             let mut last_err = anyhow::anyhow!("Hysteria2: no connection attempt made");
             for attempt in 1u8..=2 {
-                let conn = self.get_connection().await?;
-                let (mut send, recv) = match conn.open_bi().await {
+                let session = self.get_session().await?;
+                let (mut send, recv) = match session.connection.open_bi().await {
                     Ok(pair) => pair,
                     Err(e) => {
                         last_err = anyhow::anyhow!(
@@ -442,10 +454,6 @@ impl Outbound for Hysteria2Outbound {
                             e
                         );
                         tracing::debug!("{last_err} — will retry with fresh connection");
-                        // open_bi can fail while close_reason() is still empty.
-                        // Leaving that connection cached makes the retry, and
-                        // every later flow, reuse the same stuck session.
-                        conn.close(quinn::VarInt::from_u32(0), b"open_bi failed");
                         continue;
                     }
                 };
@@ -471,7 +479,11 @@ impl Outbound for Hysteria2Outbound {
                 } else {
                     Hy2Reader::Ready(response.await?)
                 };
-                let stream = Hy2BidiStream { send, recv: reader };
+                let stream = Hy2BidiStream {
+                    send,
+                    recv: reader,
+                    _session: session,
+                };
                 return Ok(super::hysteria2_bandwidth::stream(
                     Box::new(stream),
                     &self.upload,
@@ -488,15 +500,14 @@ impl Outbound for Hysteria2Outbound {
     ) -> super::datagram::DatagramFuture<'_, super::datagram::BoxDatagram> {
         let host = host.to_owned();
         Box::pin(async move {
-            let connection = self.get_connection().await?;
-            let mut hub = self.udp_hub.lock().await;
-            if hub.as_ref().is_none_or(|hub| !hub.matches(&connection)) {
-                *hub = Some(super::quic_datagram::Hub::new(
-                    connection,
+            let session = self.get_session().await?;
+            let hub = session.udp_hub.get_or_init(|| {
+                super::quic_datagram::Hub::new(
+                    session.connection.clone(),
                     super::quic_datagram::Protocol::Hysteria2,
-                ));
-            }
-            let datagram = hub.as_ref().unwrap().associate(&host, port)?;
+                )
+            });
+            let datagram = hub.associate_with_guard(&host, port, session.clone())?;
             Ok(super::hysteria2_bandwidth::datagram(datagram, &self.upload))
         })
     }
@@ -510,6 +521,8 @@ impl Outbound for Hysteria2Outbound {
 struct Hy2BidiStream {
     send: quinn::SendStream,
     recv: Hy2Reader,
+    // The HTTP/3 control streams must outlive every flow on this session.
+    _session: Arc<AuthenticatedSession>,
 }
 enum Hy2Reader {
     Ready(quinn::RecvStream),

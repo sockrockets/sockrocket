@@ -168,6 +168,14 @@ impl Hub {
             && self.connection.close_reason().is_none()
     }
     pub fn associate(self: &Arc<Self>, host: &str, port: u16) -> Result<BoxDatagram> {
+        self.associate_with_guard(host, port, ())
+    }
+    pub fn associate_with_guard(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        guard: impl Send + Sync + 'static,
+    ) -> Result<BoxDatagram> {
         ensure!(
             self.reliable || self.connection.max_datagram_size().is_some(),
             "Server did not enable QUIC datagrams"
@@ -188,6 +196,7 @@ impl Hub {
         sessions.insert(id, channel);
         Ok(Box::new(Session {
             hub: self.clone(),
+            _guard: guard,
             id,
             address,
             packet: AtomicU16::new(rand::random()),
@@ -205,14 +214,15 @@ fn deliver(registry: &Registry, protocol: Protocol, bytes: &[u8]) {
         }
     }
 }
-struct Session {
+struct Session<G> {
     hub: Arc<Hub>,
+    _guard: G,
     id: u32,
     address: Vec<u8>,
     packet: AtomicU16,
     received: tokio::sync::Mutex<mpsc::Receiver<QueuedDatagram>>,
 }
-impl Drop for Session {
+impl<G> Drop for Session<G> {
     fn drop(&mut self) {
         self.hub.sessions.lock().unwrap().remove(&self.id);
         if matches!(self.hub.protocol, Protocol::Tuic) {
@@ -276,7 +286,7 @@ impl Reassembler {
         Ok(None)
     }
 }
-impl Datagram for Session {
+impl<G: Send + Sync> Datagram for Session<G> {
     fn send<'a>(&'a self, packet: &'a [u8]) -> DatagramFuture<'a, ()> {
         Box::pin(async move {
             ensure!(packet.len() <= 65535, "UDP payload too large");
