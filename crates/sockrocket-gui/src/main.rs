@@ -439,8 +439,12 @@ fn main() {
             .expect("failed to load embedded fonts");
 
         gpui_component::init(cx);
-        // Match component inputs, menus and popovers to the Settings palette.
-        gpui_component::Theme::change(gpui_component::ThemeMode::Light, None, cx);
+        // Match component inputs, menus and popovers to the Settings palette,
+        // starting from the theme persisted in the config.
+        let persisted_theme = app::load_gui_state().map(|c| c.theme).unwrap_or_default();
+        let theme = crate::theme::parse_theme(&persisted_theme);
+        crate::theme::set_theme(theme);
+        gpui_component::Theme::change(crate::theme::component_theme_mode(), None, cx);
 
         // Application menu (macOS menu bar shows the first menu as the app name).
         // Without Quit here, the traffic-light close is the only exit path and

@@ -46,7 +46,7 @@ impl AppState {
             .gap_3()
             .child(self.page_header_v3(
                 "icons/nav-connections.svg",
-                ACCENT,
+                ACCENT(),
                 sockrocket_gui::i18n::t("nav.connections"),
                 sockrocket_gui::i18n::t("connections.subtitle"),
             ))
@@ -57,12 +57,12 @@ impl AppState {
                     .items_center()
                     .gap_2()
                     .pt_1()
-                    .child(mini_badge(format!("{} active", active_n), ACCENT))
+                    .child(mini_badge(format!("{} active", active_n), ACCENT()))
                     .child(
                         div()
                             .text_size(px(MICRO))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(format!("{} total", total_n)),
                     ),
             );
@@ -92,7 +92,7 @@ impl AppState {
             .px_3()
             .py(px(8.0))
             .border_b_1()
-            .border_color(rgba(with_alpha(BORDER, 0x99)))
+            .border_color(rgba(with_alpha(BORDER(), 0x99)))
             .child(head_col("proto", 32.0))
             .child(div().flex_1().min_w_0().child(head_text("destination")))
             .child(head_col("up", 56.0))
@@ -126,18 +126,18 @@ impl AppState {
                 // v2: proxied rows name the egress node; direct rows show "—".
                 let direct = !r.active && (active_node_name.is_none() || !self.proxy_running);
                 let (node_text, node_color) = if direct {
-                    ("—".to_string(), TEXT_MUTED)
+                    ("—".to_string(), TEXT_MUTED())
                 } else {
                     (
                         active_node_name.clone().unwrap_or_else(|| "—".to_string()),
-                        ACCENT,
+                        ACCENT(),
                     )
                 };
                 let rule_badge = if self.proxy_mode == sockrocket_core::ProxyMode::Direct || direct
                 {
-                    rule_badge("direct", SUCCESS)
+                    rule_badge("direct", SUCCESS())
                 } else {
-                    rule_badge("proxy", ACCENT)
+                    rule_badge("proxy", ACCENT())
                 };
                 let row = div()
                     .flex()
@@ -147,8 +147,8 @@ impl AppState {
                     .px_3()
                     .py_2()
                     .border_b_1()
-                    .border_color(rgba(with_alpha(BORDER, 0x66)))
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .border_color(rgba(with_alpha(BORDER(), 0x66)))
+                    .hover(|s| s.bg(rgb(BG_HOVER())))
                     .child(
                         // v2: proto is plain mono muted text
                         div()
@@ -156,7 +156,7 @@ impl AppState {
                             .flex_shrink_0()
                             .text_size(px(MICRO))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(r.proto),
                     )
                     .child(
@@ -170,19 +170,19 @@ impl AppState {
                             .child(
                                 div()
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(TEXT_PRIMARY()))
                                     .child(host),
                             )
                             .child(
                                 div()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child(port),
                             ),
                     )
-                    .child(data_col(format_bytes(r.bytes_up), 56.0, TEXT_MUTED))
-                    .child(data_col(format_bytes(r.bytes_down), 56.0, TEXT_MUTED))
+                    .child(data_col(format_bytes(r.bytes_up), 56.0, TEXT_MUTED()))
+                    .child(data_col(format_bytes(r.bytes_down), 56.0, TEXT_MUTED()))
                     .child(
                         div()
                             .w(px(80.0))
@@ -236,7 +236,7 @@ fn head_text(label: &str) -> Div {
     div()
         .text_size(px(MICRO))
         .font_family(MONO_FONT)
-        .text_color(rgb(TEXT_MUTED))
+        .text_color(rgb(TEXT_MUTED()))
         .child(label.to_uppercase())
 }
 

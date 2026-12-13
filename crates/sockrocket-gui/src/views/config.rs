@@ -2,7 +2,7 @@
 // Split impl block of `AppState` (moved from app.rs; behavior unchanged).
 // Continuous card flow per docs/design-system.md §6: every card starts with a
 // `section_label`, form rows are label-left / control-right, zones inside a
-// card are separated by a 1px BORDER hairline (no nested cards).
+// card are separated by a 1px BORDER() hairline (no nested cards).
 
 use crate::app::*;
 use crate::theme::*;
@@ -33,13 +33,13 @@ fn alert_kind_for(message: &str) -> AlertKind {
     }
 }
 
-/// 1px BORDER hairline separating zones inside a card.
+/// 1px BORDER() hairline separating zones inside a card.
 fn hairline() -> Div {
     div()
         .h(px(1.0))
         .w_full()
         .flex_shrink_0()
-        .bg(rgba(with_alpha(BORDER, 0x99)))
+        .bg(rgba(with_alpha(BORDER(), 0x99)))
 }
 
 /// Form row: SMALL muted label on the left, control on the right.
@@ -55,7 +55,7 @@ fn form_row(label: &str, control: impl IntoElement) -> Div {
             div()
                 .flex_shrink_0()
                 .text_size(px(SMALL))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(TEXT_MUTED()))
                 .child(label.to_string()),
         )
         .child(control)
@@ -105,13 +105,13 @@ impl AppState {
                 card()
                     .child(section_label("Import"))
                     .child(
-                        // Tab strip (tab_button style: ACCENT underline on active)
+                        // Tab strip (tab_button style: ACCENT() underline on active)
                         div()
                             .flex()
                             .flex_row()
                             .gap_1()
                             .border_b_1()
-                            .border_color(rgba(with_alpha(BORDER, 0x99)))
+                            .border_color(rgba(with_alpha(BORDER(), 0x99)))
                             .child(
                                 tab_button(
                                     "config-tab-import",
@@ -236,7 +236,7 @@ impl AppState {
                                             .overflow_x_hidden()
                                             .text_size(px(MICRO))
                                             .font_family(MONO_FONT)
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child(
                                                 "vless:// · vmess:// · ss:// · trojan:// · tuic:// · hy2://",
                                             ),
@@ -345,7 +345,7 @@ impl AppState {
             .child(
                 div()
                     .text_size(px(SMALL))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(TEXT_MUTED()))
                     .child("Probes the active node through the proxy; after repeated failures it switches to the lowest-latency reachable node without restarting the listeners."),
             )
     }

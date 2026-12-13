@@ -493,6 +493,7 @@ impl AppState {
         });
         let locale = sockrocket_gui::i18n::parse_locale(&persisted.locale);
         sockrocket_gui::i18n::set_locale(locale);
+        crate::theme::set_theme(crate::theme::parse_theme(&persisted.theme));
         // Startup cleanup of the persisted node list: URL-decode names, drop
         // cross-subscription fingerprint duplicates, and disambiguate display
         // names (names key group membership / selection restore, so they must
@@ -3611,6 +3612,7 @@ impl AppState {
             // subscription refreshes.
             groups: self.groups.clone(),
             locale: sockrocket_gui::i18n::current_locale().id().to_string(),
+            theme: crate::theme::current_theme().id().to_string(),
         }
     }
 
@@ -4150,9 +4152,9 @@ impl Render for AppState {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_APP))
+            .bg(rgb(BG_APP()))
             .font(ui_font())
-            .text_color(rgb(TEXT_PRIMARY))
+            .text_color(rgb(TEXT_PRIMARY()))
             .on_action(cx.listener(|this, _: &ToggleProxy, _, cx| {
                 this.toggle_proxy(cx);
             }))
@@ -4204,8 +4206,8 @@ impl Render for AppState {
                     div()
                         .px_4()
                         .py_2()
-                        .bg(rgb(0xffe8e6))
-                        .text_color(rgb(0x9d2924))
+                        .bg(rgba(with_alpha(DANGER(), 0x18)))
+                        .text_color(rgb(DANGER()))
                         .child(self.persistence_error.clone().unwrap_or_default()),
                 )
             })
@@ -4261,7 +4263,7 @@ impl AppState {
             .when(virtualized_page, |d| d.overflow_y_hidden())
             .px(px(28.0))
             .py(px(24.0))
-            .bg(rgb(BG_APP))
+            .bg(rgb(BG_APP()))
             .child(
                 div()
                     .w_full()
@@ -4301,7 +4303,7 @@ impl AppState {
             div()
                 .text_size(px(LARGE_TITLE))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(TEXT_PRIMARY))
+                .text_color(rgb(TEXT_PRIMARY()))
                 .child(title.to_string()),
         )
     }
@@ -4347,13 +4349,13 @@ impl AppState {
                         div()
                             .text_size(px(LARGE_TITLE))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(TEXT_PRIMARY()))
                             .child(title.to_string()),
                     )
                     .child(
                         div()
                             .text_size(px(SMALL))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(TEXT_SECONDARY()))
                             .child(subtitle.to_string()),
                     ),
             )

@@ -114,11 +114,11 @@ impl AppState {
                     }))
                 });
             if self.proxy_running {
-                btn.bg(rgba(with_alpha(DANGER, 0x28)))
-                    .text_color(rgb(DANGER))
+                btn.bg(rgba(with_alpha(DANGER(), 0x28)))
+                    .text_color(rgb(DANGER()))
                     .child(if busy { "Stopping…" } else { "Disconnect" })
             } else {
-                btn.bg(rgb(ACCENT))
+                btn.bg(rgb(ACCENT()))
                     .text_color(rgb(0xffffff))
                     .child(if busy { "Connecting…" } else { "Connect" })
             }
@@ -135,7 +135,7 @@ impl AppState {
             .h_full()
             .child(self.page_header_v3(
                 "icons/nav-dashboard.svg",
-                ACCENT,
+                ACCENT(),
                 sockrocket_gui::i18n::t("nav.dashboard"),
                 sockrocket_gui::i18n::t("home.subtitle"),
             ))
@@ -151,11 +151,11 @@ impl AppState {
                             .items_center()
                             .gap_4()
                             .child(status_dot(if connected {
-                                SUCCESS
+                                SUCCESS()
                             } else if busy {
-                                ACCENT
+                                ACCENT()
                             } else {
-                                TEXT_MUTED
+                                TEXT_MUTED()
                             }))
                             .child(
                                 div()
@@ -168,13 +168,13 @@ impl AppState {
                                         div()
                                             .text_size(px(HEADING))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(TEXT_PRIMARY()))
                                             .child(hero_status),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(TEXT_SECONDARY()))
                                             .child(
                                                 display_node
                                                     .map(|n| {
@@ -198,7 +198,7 @@ impl AppState {
                         d.child(
                             div()
                                 .text_size(px(SMALL))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(TEXT_MUTED()))
                                 .child(sockrocket_gui::i18n::t("home.select_node")),
                         )
                     })
@@ -209,8 +209,8 @@ impl AppState {
                             .flex_row()
                             .items_end()
                             .gap(px(20.0))
-                            .child(speed_block("↑", &up_val, &up_unit, TEXT_PRIMARY))
-                            .child(speed_block("↓", &down_val, &down_unit, TEXT_PRIMARY))
+                            .child(speed_block("↑", &up_val, &up_unit, TEXT_PRIMARY()))
+                            .child(speed_block("↓", &down_val, &down_unit, TEXT_PRIMARY()))
                             .child(
                                 div()
                                     .flex_1()
@@ -222,14 +222,14 @@ impl AppState {
                                 inline_metric(
                                     "Connections",
                                     format!("{active_conns}"),
-                                    TEXT_PRIMARY,
+                                    TEXT_PRIMARY(),
                                 )
                                 .ml_auto(),
                             )
                             .child(inline_metric(
                                 "Traffic",
                                 format_bytes(session_bytes),
-                                TEXT_PRIMARY,
+                                TEXT_PRIMARY(),
                             ))
                             .child(inline_metric(
                                 "Latency",
@@ -238,7 +238,7 @@ impl AppState {
                                     .unwrap_or_else(|| "—".into()),
                                 node_latency
                                     .map(|ms| latency_color(ms as u64))
-                                    .unwrap_or(TEXT_MUTED),
+                                    .unwrap_or(TEXT_MUTED()),
                             )),
                     ),
             )
@@ -292,7 +292,7 @@ impl AppState {
                             .items_center()
                             .gap_3()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .hover(|s| s.bg(rgb(BG_HOVER())))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_view(ActiveView::Rules, cx);
                             }))
@@ -306,13 +306,13 @@ impl AppState {
                                     .child(
                                         div()
                                             .text_size(px(BODY))
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(TEXT_PRIMARY()))
                                             .child("Rules"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(TEXT_SECONDARY()))
                                             .child(format!(
                                                 "{} rules configured",
                                                 self.rules.len()
@@ -322,7 +322,7 @@ impl AppState {
                             .child(
                                 div()
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(ACCENT))
+                                    .text_color(rgb(ACCENT()))
                                     .child("Open"),
                             ),
                     ),
@@ -379,13 +379,13 @@ fn pref_row(title: &str, subtitle: &str, control: impl IntoElement, _last: bool)
                 .child(
                     div()
                         .text_size(px(BODY))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(TEXT_PRIMARY()))
                         .child(title.to_string()),
                 )
                 .child(
                     div()
                         .text_size(px(SMALL))
-                        .text_color(rgb(TEXT_SECONDARY))
+                        .text_color(rgb(TEXT_SECONDARY()))
                         .child(subtitle.to_string()),
                 ),
         )
@@ -412,7 +412,7 @@ fn speed_block(arrow: &str, value: &str, unit: &str, color: u32) -> Div {
         .child(
             div()
                 .text_size(px(SMALL))
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(TEXT_SECONDARY()))
                 .child(arrow.to_string()),
         )
         .child(
@@ -425,7 +425,7 @@ fn speed_block(arrow: &str, value: &str, unit: &str, color: u32) -> Div {
         .child(
             div()
                 .text_size(px(TINY))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(TEXT_MUTED()))
                 .child(unit.to_string()),
         )
 }
@@ -461,5 +461,5 @@ fn hairline() -> Div {
         .h(px(1.0))
         .w_full()
         .flex_shrink_0()
-        .bg(rgba(with_alpha(BORDER, 0x99)))
+        .bg(rgba(with_alpha(BORDER(), 0x99)))
 }

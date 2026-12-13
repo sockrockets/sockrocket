@@ -32,9 +32,9 @@ fn group_type_label(t: GroupType) -> &'static str {
 
 fn group_type_color(t: GroupType) -> u32 {
     match t {
-        GroupType::Select => SUCCESS,
-        GroupType::UrlTest => ACCENT,
-        GroupType::Fallback => WARNING,
+        GroupType::Select => SUCCESS(),
+        GroupType::UrlTest => ACCENT(),
+        GroupType::Fallback => WARNING(),
     }
 }
 
@@ -77,13 +77,13 @@ fn type_chip(id: impl Into<ElementId>, label: &str, active: bool) -> Stateful<Di
         .font_family(MONO_FONT)
         .child(label.to_string());
     if active {
-        chip.bg(rgba(with_alpha(ACCENT, 0x1a)))
-            .border_color(rgba(with_alpha(ACCENT, 0x33)))
-            .text_color(rgb(ACCENT))
+        chip.bg(rgba(with_alpha(ACCENT(), 0x1a)))
+            .border_color(rgba(with_alpha(ACCENT(), 0x33)))
+            .text_color(rgb(ACCENT()))
     } else {
-        chip.border_color(rgba(with_alpha(BORDER, 0x99)))
-            .text_color(rgb(TEXT_MUTED))
-            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+        chip.border_color(rgba(with_alpha(BORDER(), 0x99)))
+            .text_color(rgb(TEXT_MUTED()))
+            .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
     }
 }
 
@@ -91,7 +91,7 @@ impl AppState {
     pub(crate) fn render_groups(&mut self, cx: &mut Context<Self>) -> Div {
         let mut page = div().flex().flex_col().gap_2().child(self.page_header_v3(
             "icons/nav-groups.svg",
-            PURPLE,
+            PURPLE(),
             "Proxy Groups",
             "select · url-test · fallback",
         ));
@@ -188,7 +188,7 @@ impl AppState {
                     div()
                         .text_size(px(BODY))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(TEXT_PRIMARY()))
                         .child(group.name.clone()),
                 )
                 .child(mini_badge(
@@ -200,7 +200,7 @@ impl AppState {
                 header = header.child(
                     div()
                         .text_size(px(MICRO))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(TEXT_MUTED()))
                         .child(format!("Current · {}", name)),
                 );
             }
@@ -212,7 +212,7 @@ impl AppState {
                 action_chip(
                     ("group-add-toggle", gi),
                     if add_open { "− Nodes" } else { "+ Nodes" },
-                    TEXT_SECONDARY,
+                    TEXT_SECONDARY(),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.group_add_open = if this.group_add_open == Some(gi) {
@@ -233,12 +233,12 @@ impl AppState {
                             .py_0p5()
                             .text_size(px(MICRO))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child("Testing…"),
                     );
                 } else {
                     header = header.child(
-                        action_chip(("group-test", gi), "Test Now", ACCENT).on_click(cx.listener(
+                        action_chip(("group-test", gi), "Test Now", ACCENT()).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 this.group_test_now(gi, cx);
                             },
@@ -250,7 +250,7 @@ impl AppState {
             // Inline rename: ✎ arms the edit row below the header.
             let current_name_for_rename = group.name.clone();
             header = header.child(
-                action_chip(("group-rename", gi), "✎", TEXT_SECONDARY).on_click(cx.listener(
+                action_chip(("group-rename", gi), "✎", TEXT_SECONDARY()).on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.editing_group_index = Some(gi);
                         let name = current_name_for_rename.clone();
@@ -271,7 +271,7 @@ impl AppState {
                     } else {
                         "✕"
                     },
-                    DANGER,
+                    DANGER(),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.group_delete_armed == Some(gi) && confirm_armed(&GROUP_DELETE_ARMED_AT)
@@ -329,13 +329,13 @@ impl AppState {
                     .text_size(px(SMALL));
 
                 chip = if is_current {
-                    chip.border_color(rgba(with_alpha(ACCENT, 0x66)))
-                        .bg(rgba(with_alpha(ACCENT, 0x14)))
-                        .text_color(rgb(TEXT_ACCENT))
+                    chip.border_color(rgba(with_alpha(ACCENT(), 0x66)))
+                        .bg(rgba(with_alpha(ACCENT(), 0x14)))
+                        .text_color(rgb(TEXT_ACCENT()))
                 } else {
-                    chip.border_color(rgba(with_alpha(BORDER, 0x99)))
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    chip.border_color(rgba(with_alpha(BORDER(), 0x99)))
+                        .text_color(rgb(TEXT_SECONDARY()))
+                        .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                 };
 
                 chip = chip.child(node.name.clone());
@@ -344,7 +344,7 @@ impl AppState {
                         div()
                             .text_size(px(TINY))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child("…"),
                     );
                 } else {
@@ -364,7 +364,7 @@ impl AppState {
                                     div()
                                         .text_size(px(TINY))
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(DANGER))
+                                        .text_color(rgb(DANGER()))
                                         .child("✗"),
                                 )
                             } else {
@@ -372,7 +372,7 @@ impl AppState {
                                     div()
                                         .text_size(px(TINY))
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child("—"),
                                 )
                             }
@@ -384,7 +384,7 @@ impl AppState {
                         div()
                             .text_size(px(TINY))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_ACCENT))
+                            .text_color(rgb(TEXT_ACCENT()))
                             .child("✓"),
                     );
                 }
@@ -399,8 +399,8 @@ impl AppState {
                         .cursor_pointer()
                         .text_size(px(TINY))
                         .font_family(MONO_FONT)
-                        .text_color(rgb(TEXT_MUTED))
-                        .hover(|s| s.text_color(rgb(DANGER)))
+                        .text_color(rgb(TEXT_MUTED()))
+                        .hover(|s| s.text_color(rgb(DANGER())))
                         .child("×")
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -417,7 +417,7 @@ impl AppState {
             let mut card_el = card().child(header).child(
                 div()
                     .text_size(px(MICRO))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(TEXT_MUTED()))
                     .child(desc),
             );
 
@@ -425,7 +425,7 @@ impl AppState {
                 card_el = card_el.child(
                     div()
                         .text_size(px(MICRO))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(TEXT_MUTED()))
                         .child("No members yet — click + Nodes to add nodes."),
                 );
             } else {
@@ -477,14 +477,14 @@ impl AppState {
                             .py_1()
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgba(with_alpha(BORDER, 0x99)))
+                            .border_color(rgba(with_alpha(BORDER(), 0x99)))
                             .cursor_pointer()
                             .text_size(px(MICRO))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .hover(|s| {
-                                s.bg(rgba(with_alpha(ACCENT, 0x14)))
-                                    .border_color(rgba(with_alpha(ACCENT, 0x40)))
-                                    .text_color(rgb(TEXT_ACCENT))
+                                s.bg(rgba(with_alpha(ACCENT(), 0x14)))
+                                    .border_color(rgba(with_alpha(ACCENT(), 0x40)))
+                                    .text_color(rgb(TEXT_ACCENT()))
                             })
                             .child(format!("+ {}", node.name))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -500,7 +500,7 @@ impl AppState {
                         .child(
                             div()
                                 .text_size(px(TINY))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(TEXT_MUTED()))
                                 .child("Click to add to group:"),
                         )
                         .child(if any {
@@ -509,7 +509,7 @@ impl AppState {
                             div().child(
                                 div()
                                     .text_size(px(MICRO))
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child("No nodes available to add (all nodes are already in this group)."),
                             )
                         }),
@@ -520,7 +520,7 @@ impl AppState {
         }
 
         page.child(
-            div().text_size(px(TINY)).text_color(rgb(TEXT_MUTED)).child(
+            div().text_size(px(TINY)).text_color(rgb(TEXT_MUTED())).child(
                 "Groups persist to gui-state.yaml; members are matched by node fingerprint.",
             ),
         )

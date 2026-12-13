@@ -101,10 +101,10 @@ fn icon_btn(id: impl Into<ElementId>) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .border_1()
-        .border_color(rgba(with_alpha(BORDER, 0x99)))
-        .text_color(rgb(TEXT_MUTED))
+        .border_color(rgba(with_alpha(BORDER(), 0x99)))
+        .text_color(rgb(TEXT_MUTED()))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+        .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
 }
 
 /// Two-bar pause glyph (no pause SVG asset; built from divs).
@@ -114,7 +114,7 @@ fn pause_glyph() -> Div {
             .w(px(2.0))
             .h(px(10.0))
             .rounded(px(1.0))
-            .bg(rgb(TEXT_MUTED))
+            .bg(rgb(TEXT_MUTED()))
     };
     div()
         .flex()
@@ -198,10 +198,10 @@ impl AppState {
         // Level chips (v2): always tinted per level; active = stronger tint.
         let level_tabs = {
             let levels: &[(&str, tracing::Level, u32)] = &[
-                ("Error", tracing::Level::ERROR, DANGER),
-                ("Warn", tracing::Level::WARN, WARNING),
-                ("Info", tracing::Level::INFO, ACCENT),
-                ("Debug", tracing::Level::DEBUG, TEXT_MUTED),
+                ("Error", tracing::Level::ERROR, DANGER()),
+                ("Warn", tracing::Level::WARN, WARNING()),
+                ("Info", tracing::Level::INFO, ACCENT()),
+                ("Debug", tracing::Level::DEBUG, TEXT_MUTED()),
             ];
             let mut row = div().flex().flex_row().gap_1p5();
             for &(label, level, color) in levels {
@@ -227,8 +227,8 @@ impl AppState {
                 } else {
                     chip.bg(rgba(with_alpha(color, 0x0d)))
                         .border_color(rgba(with_alpha(color, 0x1a)))
-                        .text_color(rgb(TEXT_MUTED))
-                        .hover(|s| s.text_color(rgb(TEXT_SECONDARY)))
+                        .text_color(rgb(TEXT_MUTED()))
+                        .hover(|s| s.text_color(rgb(TEXT_SECONDARY())))
                         .child(label)
                 });
             }
@@ -250,7 +250,7 @@ impl AppState {
                     .gap_3()
                     .child(self.page_header_v3(
                         "icons/nav-logs.svg",
-                        ACCENT,
+                        ACCENT(),
                         sockrocket_gui::i18n::t("nav.logs"),
                         &format!(
                             "{} · {} entries · {}",
@@ -271,10 +271,10 @@ impl AppState {
                             .flex_row()
                             .items_center()
                             .gap_1p5()
-                            .bg(rgba(with_alpha(BORDER, 0x66)))
+                            .bg(rgba(with_alpha(BORDER(), 0x66)))
                             .text_size(px(SMALL))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .text_color(rgb(TEXT_SECONDARY()))
+                            .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                             .child(
                                 Icon::empty()
                                     .path("icons/search.svg")
@@ -430,7 +430,7 @@ impl AppState {
                 .flex_shrink_0()
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(px(TINY))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(TEXT_MUTED()))
                 .child(text.to_string())
         };
         let table_head = div()
@@ -439,9 +439,9 @@ impl AppState {
             .items_center()
             .px_4()
             .py(px(8.0))
-            .bg(rgba(with_alpha(BG_HOVER, 0x4d)))
+            .bg(rgba(with_alpha(BG_HOVER(), 0x4d)))
             .border_b_1()
-            .border_color(rgba(with_alpha(BORDER, 0x99)))
+            .border_color(rgba(with_alpha(BORDER(), 0x99)))
             .child(hcell("Time", 100.0))
             .child(hcell("Level", 60.0))
             .child(hcell("Target", 120.0))
@@ -451,7 +451,7 @@ impl AppState {
                     .min_w_0()
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(TINY))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(TEXT_MUTED()))
                     .child("Message"),
             );
 
@@ -469,11 +469,11 @@ impl AppState {
             for (log_idx, entry) in filtered.iter().take(500).enumerate() {
                 // v2 level badges: ERROR red / WARN amber / INFO cyan / DEBUG muted
                 let (tag, tag_color) = match entry.level {
-                    tracing::Level::ERROR => ("ERROR", DANGER),
-                    tracing::Level::WARN => ("WARN", WARNING),
-                    tracing::Level::INFO => ("INFO", ACCENT),
-                    tracing::Level::DEBUG => ("DEBUG", TEXT_MUTED),
-                    tracing::Level::TRACE => ("TRACE", TEXT_MUTED),
+                    tracing::Level::ERROR => ("ERROR", DANGER()),
+                    tracing::Level::WARN => ("WARN", WARNING()),
+                    tracing::Level::INFO => ("INFO", ACCENT()),
+                    tracing::Level::DEBUG => ("DEBUG", TEXT_MUTED()),
+                    tracing::Level::TRACE => ("TRACE", TEXT_MUTED()),
                 };
 
                 // Shorten target: e.g. "sockrocket_core::proxy::tun" → "proxy::tun"
@@ -491,8 +491,8 @@ impl AppState {
 
                 // v2: ERROR / WARN rows carry a faint semantic row tint.
                 let row_tint = match entry.level {
-                    tracing::Level::ERROR => rgba(with_alpha(DANGER, 0x0d)),
-                    tracing::Level::WARN => rgba(with_alpha(WARNING, 0x0d)),
+                    tracing::Level::ERROR => rgba(with_alpha(DANGER(), 0x0d)),
+                    tracing::Level::WARN => rgba(with_alpha(WARNING(), 0x0d)),
                     _ => rgba(0x00000000u32),
                 };
                 body = body.child(
@@ -504,16 +504,16 @@ impl AppState {
                         .px_4()
                         .py(px(6.0))
                         .border_b_1()
-                        .border_color(rgba(with_alpha(BORDER, 0x4d)))
+                        .border_color(rgba(with_alpha(BORDER(), 0x4d)))
                         .bg(row_tint)
-                        .hover(|s| s.bg(rgba(with_alpha(BG_HOVER, 0x33))))
+                        .hover(|s| s.bg(rgba(with_alpha(BG_HOVER(), 0x33))))
                         .child(
                             div()
                                 .w(px(100.0))
                                 .flex_shrink_0()
                                 .text_size(px(TINY))
                                 .font_family(MONO_FONT)
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(TEXT_MUTED()))
                                 .child(entry.time_hms()),
                         )
                         .child(
@@ -529,7 +529,7 @@ impl AppState {
                                 .overflow_x_hidden()
                                 .text_size(px(TINY))
                                 .font_family(MONO_FONT)
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(ACCENT()))
                                 .child(target_text.to_string()),
                         )
                         .child(
@@ -539,7 +539,7 @@ impl AppState {
                                 .overflow_x_hidden()
                                 .text_size(px(TINY))
                                 .font_family(MONO_FONT)
-                                .text_color(rgb(TEXT_SECONDARY))
+                                .text_color(rgb(TEXT_SECONDARY()))
                                 .child(entry.message.clone()),
                         ),
                 );

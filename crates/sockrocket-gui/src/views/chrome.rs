@@ -39,14 +39,14 @@ fn vsep() -> Div {
         .w(px(1.0))
         .h(px(10.0))
         .flex_shrink_0()
-        .bg(rgba(with_alpha(BORDER, 0x99)))
+        .bg(rgba(with_alpha(BORDER(), 0x99)))
 }
 
 /// Quiet status bar meta item.
 fn statusbar_item(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(MICRO))
-        .text_color(rgb(TEXT_SECONDARY))
+        .text_color(rgb(TEXT_SECONDARY()))
         .child(text.into())
 }
 
@@ -127,7 +127,7 @@ fn window_control_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_color(rgb(TEXT_SECONDARY))
+        .text_color(rgb(TEXT_SECONDARY()))
         .child(
             Icon::empty()
                 .path(SharedString::from(icon_path.to_string()))
@@ -138,7 +138,7 @@ fn window_control_button(
         if is_close {
             s.bg(rgba(0xe81123ff)).text_color(rgba(0xffffffff))
         } else {
-            s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY))
+            s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY()))
         }
     });
     #[cfg(not(target_os = "windows"))]
@@ -229,9 +229,9 @@ impl AppState {
             // macOS traffic lights sit over the title bar; keep brand clear.
             .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
             .when(!cfg!(target_os = "macos"), |el| el.pl_3())
-            .bg(rgb(BG_SIDEBAR))
+            .bg(rgb(BG_SIDEBAR()))
             .border_b_1()
-            .border_color(rgba(with_alpha(BORDER, 0xcc)))
+            .border_color(rgba(with_alpha(BORDER(), 0xcc)))
             // ── Left: quiet brand mark ────────────────────────────────
             .child(
                 div()
@@ -245,7 +245,7 @@ impl AppState {
                             .w(px(22.0))
                             .h(px(22.0))
                             .rounded(px(6.0))
-                            .bg(rgb(ACCENT))
+                            .bg(rgb(ACCENT()))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -260,7 +260,7 @@ impl AppState {
                         div()
                             .text_size(px(PAGE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(TEXT_PRIMARY()))
                             .child(sockrocket_gui::i18n::t("chrome.brand")),
                     ),
             )
@@ -341,7 +341,7 @@ impl AppState {
                             .py_0p5()
                             .rounded(px(6.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .hover(|s| s.bg(rgb(BG_HOVER())))
                             .tooltip(|window, cx| {
                                 gpui_component::tooltip::Tooltip::new(sockrocket_gui::i18n::t(
                                     "chrome.node_tip",
@@ -351,11 +351,11 @@ impl AppState {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_view(ActiveView::Nodes, cx);
                             }))
-                            .child(status_dot(if connected { SUCCESS } else { TEXT_MUTED }))
+                            .child(status_dot(if connected { SUCCESS() } else { TEXT_MUTED() }))
                             .child(
                                 div()
                                     .text_size(px(MICRO))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(TEXT_PRIMARY()))
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
@@ -366,7 +366,7 @@ impl AppState {
                                 this.child(
                                     div()
                                         .text_size(px(TINY))
-                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .text_color(rgb(TEXT_SECONDARY()))
                                         .child(latency),
                                 )
                             })
@@ -409,9 +409,9 @@ impl AppState {
             .items_center()
             .justify_between()
             .px_4()
-            .bg(rgb(BG_SIDEBAR))
+            .bg(rgb(BG_SIDEBAR()))
             .border_t_1()
-            .border_color(rgba(with_alpha(BORDER, 0xcc)))
+            .border_color(rgba(with_alpha(BORDER(), 0xcc)))
             // ── Left: language · status · node summary ─────────────────
             .child(
                 div()
@@ -425,9 +425,9 @@ impl AppState {
                         div()
                             .id("statusbar-language")
                             .text_size(px(MICRO))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TEXT_SECONDARY)))
+                            .hover(|s| s.text_color(rgb(TEXT_SECONDARY())))
                             .tooltip(|window, cx| {
                                 gpui_component::tooltip::Tooltip::new(sockrocket_gui::i18n::t(
                                     "settings.language",
@@ -453,7 +453,7 @@ impl AppState {
                                 div()
                                     .text_size(px(MICRO))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(TEXT_PRIMARY()))
                                     .child(kind.label()),
                             ),
                     )
@@ -461,7 +461,7 @@ impl AppState {
                         div()
                             .min_w_0()
                             .text_size(px(MICRO))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(TEXT_SECONDARY()))
                             .child(node_summary),
                     ),
             )
@@ -495,7 +495,7 @@ impl AppState {
                         .h(px(1.0))
                         .mx_2()
                         .my_2()
-                        .bg(rgba(with_alpha(BORDER, 0xaa))),
+                        .bg(rgba(with_alpha(BORDER(), 0xaa))),
                 );
             }
             let label = sockrocket_gui::i18n::t(key);
@@ -508,9 +508,9 @@ impl AppState {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG_SIDEBAR))
+            .bg(rgb(BG_SIDEBAR()))
             .border_r_1()
-            .border_color(rgba(with_alpha(BORDER, 0xcc)))
+            .border_color(rgba(with_alpha(BORDER(), 0xcc)))
             .child(
                 div()
                     .id("sidebar-search")
@@ -519,26 +519,26 @@ impl AppState {
                     .px_2()
                     .py_2()
                     .rounded(px(8.0))
-                    .bg(rgba(0xffffff99))
+                    .bg(rgba(with_alpha(BG_PANEL(), 0x99)))
                     .border_1()
-                    .border_color(rgba(with_alpha(BORDER, 0x99)))
+                    .border_color(rgba(with_alpha(BORDER(), 0x99)))
                     .flex()
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgb(BG_PANEL)))
-                    .child(nav_icon("icons/search.svg", TEXT_SECONDARY))
+                    .hover(|d| d.bg(rgb(BG_PANEL())))
+                    .child(nav_icon("icons/search.svg", TEXT_SECONDARY()))
                     .child(
                         div()
                             .flex_1()
                             .text_size(px(SMALL))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(TEXT_SECONDARY()))
                             .child(sockrocket_gui::i18n::t("chrome.search")),
                     )
                     .child(
                         div()
                             .text_size(px(MICRO))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(if cfg!(target_os = "macos") {
                                 "⌘K"
                             } else {
@@ -581,8 +581,8 @@ impl AppState {
             .flex_row()
             .items_center()
             .gap_2()
-            .when(is_active, |d| d.bg(rgb(ACCENT)))
-            .when(!is_active, |d| d.hover(|s| s.bg(rgb(BG_HOVER))))
+            .when(is_active, |d| d.bg(rgb(ACCENT())))
+            .when(!is_active, |d| d.hover(|s| s.bg(rgb(BG_HOVER()))))
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(tooltip_text.clone()).build(window, cx)
             })
@@ -597,7 +597,7 @@ impl AppState {
                     .items_center()
                     .justify_center()
                     .bg(rgb(match id_key {
-                        "nav.dashboard" => ACCENT,
+                        "nav.dashboard" => ACCENT(),
                         "nav.nodes" => 0x34a853,
                         "nav.groups" => 0x8856d9,
                         "nav.connections" => 0x00a3a3,
@@ -615,7 +615,7 @@ impl AppState {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(rgb(if is_active { 0xffffff } else { TEXT_PRIMARY }))
+                    .text_color(rgb(if is_active { 0xffffff } else { TEXT_PRIMARY() }))
                     .child(label.to_string()),
             )
     }

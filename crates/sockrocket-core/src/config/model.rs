@@ -134,10 +134,17 @@ pub struct AppConfig {
     /// interpreted as English by the GUI.
     #[serde(default = "default_locale")]
     pub locale: String,
+    /// UI theme id (`light` / `dark`). Unknown values are interpreted as light.
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 fn default_locale() -> String {
     "en".to_string()
+}
+
+fn default_theme() -> String {
+    "light".to_string()
 }
 
 impl Default for AppConfig {
@@ -164,6 +171,7 @@ impl Default for AppConfig {
             health_check: HealthCheckConfig::default(),
             groups: Vec::new(),
             locale: default_locale(),
+            theme: default_theme(),
         }
     }
 }

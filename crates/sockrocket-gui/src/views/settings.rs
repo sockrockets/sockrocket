@@ -3,13 +3,13 @@
 //
 // Layout per ui-prototype-v2 §page-settings: vertical flow of three cards
 // (PROXY / SYSTEM / ABOUT), each opened by a `section_label`. Form rows are
-// label-left (SMALL TEXT_SECONDARY) / control-right; zones inside a card are
-// separated by a 1px BORDER hairline (no nested cards).
+// label-left (SMALL TEXT_SECONDARY()) / control-right; zones inside a card are
+// separated by a 1px BORDER() hairline (no nested cards).
 //
 // v2 elements intentionally omitted (unsupported by this app, no fakes):
 //   - "Auto-start on login" / "Minimize to tray" toggles
 //   - Keyboard Shortcuts card (shortcuts live in tooltips)
-//   - Theme picker (app uses the light Settings palette) — shown as a static ghost label
+//   - Theme picker (light/dark) is implemented via a segmented control below
 
 use crate::app::*;
 use crate::theme::*;
@@ -33,22 +33,32 @@ fn alert_kind_for(message: &str) -> AlertKind {
     }
 }
 
-/// 1px BORDER hairline separating zones inside a card.
+/// 1px BORDER() hairline separating zones inside a card.
 fn hairline() -> Div {
     div()
         .h(px(1.0))
         .w_full()
         .flex_shrink_0()
-        .bg(rgba(with_alpha(BORDER, 0x99)))
+        .bg(rgba(with_alpha(BORDER(), 0x99)))
 }
 
 fn dns_button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     primary_button(id, label)
-        .bg(rgba(with_alpha(ACCENT, 0x15)))
-        .text_color(rgb(ACCENT))
+        .bg(rgba(with_alpha(ACCENT(), 0x15)))
+        .text_color(rgb(ACCENT()))
 }
 
 impl AppState {
+    pub(crate) fn set_theme(&mut self, theme: AppTheme, cx: &mut Context<Self>) {
+        if current_theme() == theme {
+            return;
+        }
+        crate::theme::set_theme(theme);
+        gpui_component::Theme::change(component_theme_mode(), None, cx);
+        self.schedule_persist(cx);
+        cx.notify();
+    }
+
     pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
         let listen_addr_input = self.listen_addr_input.clone();
         let socks_port_input = self.socks_port_input.clone();
@@ -63,7 +73,7 @@ impl AppState {
             .gap(px(16.0))
             .child(self.page_header_v3(
                 "icons/nav-settings.svg",
-                ACCENT,
+                ACCENT(),
                 sockrocket_gui::i18n::t("settings.title"),
                 sockrocket_gui::i18n::t("settings.section.system"),
             ))
@@ -104,7 +114,7 @@ impl AppState {
                     }),
             )
             .child(card().child(section_label("DNS"))
-                .child(div().text_size(px(SMALL)).text_color(rgb(TEXT_SECONDARY)).child("One endpoint per line. Direct: UDP / TCP / TLS / HTTPS. Proxy: TCP / TLS / HTTPS."))
+                .child(div().text_size(px(SMALL)).text_color(rgb(TEXT_SECONDARY())).child("One endpoint per line. Direct: UDP / TCP / TLS / HTTPS. Proxy: TCP / TLS / HTTPS."))
                 .child(div().text_size(px(SMALL)).child("Direct DNS (required)"))
                 .child(gpui_component::input::Input::new(&self.dns_direct_input).xsmall())
                 .child(div().text_size(px(SMALL)).child("Proxy DNS (required)"))
@@ -119,8 +129,8 @@ impl AppState {
                     .child(dns_button("dns-cache",if self.dns_draft.cache_enabled{"Cache: On"}else{"Cache: Off"}).on_click(cx.listener(|this,_,_,cx|{this.dns_draft.cache_enabled = !this.dns_draft.cache_enabled;cx.notify();})))
                     .child(primary_button("dns-save","Apply DNS").on_click(cx.listener(|this,_,_,cx|{this.apply_dns_settings(cx);})))
                     .child(dns_button("dns-reload","Reload saved DNS").on_click(cx.listener(|this,_,window,cx|{this.reload_dns_form(window,cx);}))))
-                .child(div().text_size(px(MICRO)).text_color(rgb(TEXT_MUTED)).child("Encrypted DNS verifies certificates. Applying DNS preserves the current proxy and TUN state; new lookups use the saved policy.")))
-            // === SYSTEM card (v2: System Proxy toggle + static Theme label) ===
+                .child(div().text_size(px(MICRO)).text_color(rgb(TEXT_MUTED())).child("Encrypted DNS verifies certificates. Applying DNS preserves the current proxy and TUN state; new lookups use the saved policy.")))
+            // === SYSTEM card (v2: System Proxy toggle + Theme picker) ===
             .child(
                 card()
                     .child(section_label(sockrocket_gui::i18n::t(
@@ -143,7 +153,7 @@ impl AppState {
                                     .child(
                                         div()
                                             .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(TEXT_SECONDARY()))
                                             .child(sockrocket_gui::i18n::t(
                                                 "settings.system_proxy",
                                             )),
@@ -151,7 +161,7 @@ impl AppState {
                                     .child(
                                         div()
                                             .text_size(px(MICRO))
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child(system_proxy_status.clone()),
                                     ),
                             )
@@ -187,13 +197,13 @@ impl AppState {
                                     .child(
                                         div()
                                             .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(TEXT_SECONDARY()))
                                             .child("TUN Mode"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(MICRO))
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child(self.tun_status.clone()),
                                     ),
                             )
@@ -224,28 +234,39 @@ impl AppState {
                             .child(
                                 div()
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_color(rgb(TEXT_SECONDARY()))
                                     .child(sockrocket_gui::i18n::t("settings.theme")),
                             )
-                            // Static ghost label: the app uses the light Settings palette, so the
-                            // v2 theme dropdown is rendered non-interactive.
+                            // Interactive Light/Dark picker (v2 theme selector).
                             .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(rgba(with_alpha(BORDER, 0x99)))
-                                    .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(sockrocket_gui::i18n::t("settings.theme.light")),
+                                seg_group()
+                                    .child(
+                                        seg_button(
+                                            "theme-light",
+                                            sockrocket_gui::i18n::t("settings.theme.light"),
+                                            current_theme() == AppTheme::Light,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_theme(AppTheme::Light, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        seg_button(
+                                            "theme-dark",
+                                            sockrocket_gui::i18n::t("settings.theme.dark"),
+                                            current_theme() == AppTheme::Dark,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_theme(AppTheme::Dark, cx);
+                                        })),
+                                    ),
                             ),
                     ),
             )
             .child(card().child(section_label("Network capabilities"))
-                .child(div().text_size(px(SMALL)).text_color(rgb(TEXT_SECONDARY))
+                .child(div().text_size(px(SMALL)).text_color(rgb(TEXT_SECONDARY()))
                     .child("HTTP/HTTPS · SOCKS5 TCP and UDP · TUN TCP and UDP"))
-                .child(div().text_size(px(MICRO)).text_color(rgb(TEXT_MUTED))
+                .child(div().text_size(px(MICRO)).text_color(rgb(TEXT_MUTED()))
                     .child("UDP requires a compatible node. SOCKS BIND is unsupported. Merlin offers IPv4 compatibility and opt-in dual-stack routing. Firmware and LAN acceptance checks are required for IPv6.")))
             // === ABOUT card (v2: gradient logo + name/version + GitHub) ===
             .child(
@@ -265,7 +286,7 @@ impl AppState {
                                     .h(px(40.0))
                                     .rounded(px(12.0))
                                     .flex_shrink_0()
-                                    .bg(rgb(ACCENT))
+                                    .bg(rgb(ACCENT()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -285,13 +306,13 @@ impl AppState {
                                         div()
                                             .text_size(px(BODY))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(TEXT_PRIMARY()))
                                             .child(sockrocket_gui::i18n::t("settings.about.name")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(MICRO))
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child(format!(
                                                 "v{} · Rust + GPUI",
                                                 env!("CARGO_PKG_VERSION")
@@ -315,11 +336,11 @@ impl AppState {
                                     .py(px(6.0))
                                     .rounded(px(8.0))
                                     .border_1()
-                                    .border_color(rgba(with_alpha(BORDER, 0x99)))
+                                    .border_color(rgba(with_alpha(BORDER(), 0x99)))
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_color(rgb(TEXT_SECONDARY()))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .hover(|s| s.bg(rgb(BG_HOVER())))
                                     .child(sockrocket_gui::i18n::t("settings.about.github"))
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.open_url("https://github.com/sockrockets/sockrocket");
@@ -334,11 +355,11 @@ impl AppState {
                                     .py(px(6.0))
                                     .rounded(px(8.0))
                                     .border_1()
-                                    .border_color(rgba(with_alpha(BORDER, 0x99)))
+                                    .border_color(rgba(with_alpha(BORDER(), 0x99)))
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_color(rgb(TEXT_SECONDARY()))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .hover(|s| s.bg(rgb(BG_HOVER())))
                                     .child(sockrocket_gui::i18n::t("settings.about.check_update"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.check_for_updates(cx);
@@ -352,13 +373,13 @@ impl AppState {
                                     .px_3()
                                     .py(px(6.0))
                                     .rounded(px(8.0))
-                                    .bg(rgba(with_alpha(ACCENT, 0x22)))
+                                    .bg(rgba(with_alpha(ACCENT(), 0x22)))
                                     .border_1()
-                                    .border_color(rgba(with_alpha(ACCENT, 0x66)))
+                                    .border_color(rgba(with_alpha(ACCENT(), 0x66)))
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_ACCENT))
+                                    .text_color(rgb(TEXT_ACCENT()))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(with_alpha(ACCENT, 0x33))))
+                                    .hover(|s| s.bg(rgba(with_alpha(ACCENT(), 0x33))))
                                     .child(sockrocket_gui::i18n::t("settings.about.open_download"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_update_download(cx);
@@ -370,7 +391,7 @@ impl AppState {
                             div()
                                 .mt_2()
                                 .text_size(px(TINY))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(TEXT_MUTED()))
                                 .child(self.settings_status.clone()),
                         )
                     } else {
@@ -380,14 +401,14 @@ impl AppState {
                         div()
                             .mt_1()
                             .text_size(px(TINY))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(sockrocket_gui::i18n::t("settings.about.update_keep_config"))
                     })),
             )
     }
 
-    /// v2 setting row: SMALL TEXT_SECONDARY label on the left, input in a
-    /// 160px (w-40) BG_HOVER + BORDER rounded-lg well on the right.
+    /// v2 setting row: SMALL TEXT_SECONDARY() label on the left, input in a
+    /// 160px (w-40) BG_HOVER() + BORDER() rounded-lg well on the right.
     pub(crate) fn setting_row(&self, label: &str, input: &Entity<InputState>) -> Div {
         div()
             .flex()
@@ -398,7 +419,7 @@ impl AppState {
             .child(
                 div()
                     .text_size(px(SMALL))
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(TEXT_SECONDARY()))
                     .child(label.to_string()),
             )
             .child(
@@ -407,8 +428,8 @@ impl AppState {
                     .flex_shrink_0()
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgba(with_alpha(BORDER, 0x99)))
-                    .bg(rgb(BG_HOVER))
+                    .border_color(rgba(with_alpha(BORDER(), 0x99)))
+                    .bg(rgb(BG_HOVER()))
                     .px_2()
                     .child(gpui_component::input::Input::new(input).xsmall()),
             )

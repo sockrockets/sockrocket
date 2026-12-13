@@ -143,11 +143,11 @@ fn short_target(target: &str, nodes: &[Node]) -> String {
 /// Group enable control: full / mixed / off (Mac checkbox-ish mark).
 fn quiet_mark(id: impl Into<ElementId>, on: bool, partial: bool) -> Stateful<Div> {
     let fill = if on {
-        rgb(SUCCESS)
+        rgb(SUCCESS())
     } else if partial {
-        rgba(with_alpha(SUCCESS, 0x66))
+        rgba(with_alpha(SUCCESS(), 0x66))
     } else {
-        rgba(with_alpha(TEXT_MUTED, 0x55))
+        rgba(with_alpha(TEXT_MUTED(), 0x55))
     };
     div()
         .id(id)
@@ -185,9 +185,9 @@ fn display_pattern(rule: &RoutingRule) -> String {
 
 fn target_color(target: &str) -> u32 {
     match target {
-        "direct" => SUCCESS,
-        "reject" => DANGER,
-        _ => ACCENT,
+        "direct" => SUCCESS(),
+        "reject" => DANGER(),
+        _ => ACCENT(),
     }
 }
 
@@ -205,7 +205,7 @@ fn text_action(
         .text_size(px(SMALL))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(color))
-        .hover(|s| s.bg(rgb(BG_HOVER)))
+        .hover(|s| s.bg(rgb(BG_HOVER())))
         .child(label.into())
 }
 
@@ -242,7 +242,7 @@ impl AppState {
                 .gap_3()
                 .child(self.page_header_v3(
                     "icons/nav-rules.svg",
-                    ACCENT,
+                    ACCENT(),
                     sockrocket_gui::i18n::t("rules.title"),
                     sockrocket_gui::i18n::t("rules.subtitle"),
                 ))
@@ -270,7 +270,7 @@ impl AppState {
                         self.rules.iter().filter(|r| r.enabled).count(),
                         sockrocket_gui::i18n::t("rules.enabled")
                     ),
-                    TEXT_SECONDARY,
+                    TEXT_SECONDARY(),
                 ))
                 .child(div().flex_1())
                 .when(rule_count > 0, |row| {
@@ -305,7 +305,7 @@ impl AppState {
                     .child(
                         div()
                             .text_size(px(MICRO))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(sockrocket_gui::i18n::t("rules.manage.hint")),
                     )
                     .child(
@@ -318,7 +318,7 @@ impl AppState {
                                 text_action(
                                     "rules-export",
                                     sockrocket_gui::i18n::t("rules.export"),
-                                    TEXT_SECONDARY,
+                                    TEXT_SECONDARY(),
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
@@ -334,7 +334,7 @@ impl AppState {
                                     } else {
                                         sockrocket_gui::i18n::t("rules.clear")
                                     },
-                                    if clear_armed { DANGER } else { TEXT_SECONDARY },
+                                    if clear_armed { DANGER() } else { TEXT_SECONDARY() },
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
@@ -385,7 +385,7 @@ impl AppState {
                                 text_action(
                                     "rules-reset-search",
                                     sockrocket_gui::i18n::t("rules.search.clear"),
-                                    TEXT_SECONDARY,
+                                    TEXT_SECONDARY(),
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -410,7 +410,7 @@ impl AppState {
                                     } else {
                                         "rules.collapse"
                                     }),
-                                    TEXT_SECONDARY,
+                                    TEXT_SECONDARY(),
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
@@ -491,7 +491,7 @@ impl AppState {
                                 text_action(
                                     "cancel-new-rule-group",
                                     sockrocket_gui::i18n::t("rules.cancel"),
-                                    TEXT_SECONDARY,
+                                    TEXT_SECONDARY(),
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -542,7 +542,7 @@ impl AppState {
                                 .child(
                                     div()
                                         .text_size(px(MICRO))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child(sockrocket_gui::i18n::t("rules.empty.or_preset")),
                                 )
                                 .into_any_element(),
@@ -613,7 +613,7 @@ impl AppState {
                     .gap_0()
                     .group(header_group.clone())
                     .when(batch_here || adding_here, |d| {
-                        d.border_1().border_color(rgba(with_alpha(ACCENT, 0x55)))
+                        d.border_1().border_color(rgba(with_alpha(ACCENT(), 0x55)))
                     })
                     .child(
                         div()
@@ -640,17 +640,17 @@ impl AppState {
                                         div()
                                             .w(px(16.0))
                                             .text_size(px(TINY))
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child(if !expanded { "▸" } else { "▾" }),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(BODY))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(TEXT_PRIMARY()))
                                             .child(title),
                                     )
-                                    .child(mini_badge(count_label, TEXT_MUTED)),
+                                    .child(mini_badge(count_label, TEXT_MUTED())),
                             ),
                     )
                     .when(expanded, |section| {
@@ -665,7 +665,7 @@ impl AppState {
                                 .child(
                                     div()
                                         .text_size(px(MICRO))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child(sockrocket_gui::i18n::t("rules.group.outlet")),
                                 )
                                 .child(self.render_group_outlet(gkey_outlet, cx))
@@ -674,9 +674,9 @@ impl AppState {
                                         SharedString::from(format!("grp-add-{gkey}")),
                                         sockrocket_gui::i18n::t("rules.group.add"),
                                         if adding_here {
-                                            TEXT_ACCENT
+                                            TEXT_ACCENT()
                                         } else {
-                                            TEXT_SECONDARY
+                                            TEXT_SECONDARY()
                                         },
                                     )
                                     .on_click(cx.listener(
@@ -697,9 +697,9 @@ impl AppState {
                                             SharedString::from(format!("grp-edit-{gkey}")),
                                             sockrocket_gui::i18n::t("rules.batch.mode"),
                                             if batch_here {
-                                                TEXT_ACCENT
+                                                TEXT_ACCENT()
                                             } else {
-                                                TEXT_SECONDARY
+                                                TEXT_SECONDARY()
                                             },
                                         )
                                         .on_click(
@@ -720,7 +720,7 @@ impl AppState {
                                 .child(
                                     div()
                                         .text_size(px(MICRO))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child(sockrocket_gui::i18n::t("rules.group.enable_all")),
                                 )
                                 .child(
@@ -744,7 +744,7 @@ impl AppState {
                                             } else {
                                                 sockrocket_gui::i18n::t("rules.group.delete")
                                             },
-                                            if del_armed { DANGER } else { TEXT_SECONDARY },
+                                            if del_armed { DANGER() } else { TEXT_SECONDARY() },
                                         )
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
@@ -767,7 +767,7 @@ impl AppState {
                     section = section.child(
                         div()
                             .border_t_1()
-                            .border_color(rgba(with_alpha(BORDER, 0x40)))
+                            .border_color(rgba(with_alpha(BORDER(), 0x40)))
                             .child(self.render_batch_editor(cx)),
                     );
                 } else if expanded {
@@ -775,7 +775,7 @@ impl AppState {
                         .flex()
                         .flex_col()
                         .border_t_1()
-                        .border_color(rgba(with_alpha(BORDER, 0x40)));
+                        .border_color(rgba(with_alpha(BORDER(), 0x40)));
                     let show_footer = adding_here;
                     let last = *shown.last().unwrap_or(&0);
                     for (pos, &i) in shown.iter().enumerate() {
@@ -816,7 +816,7 @@ impl AppState {
                         .p_0()
                         .gap_0()
                         .border_1()
-                        .border_color(rgba(with_alpha(ACCENT, 0x55)))
+                        .border_color(rgba(with_alpha(ACCENT(), 0x55)))
                         .child(
                             div()
                                 .flex()
@@ -830,7 +830,7 @@ impl AppState {
                                         .flex_1()
                                         .text_size(px(BODY))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(TEXT_PRIMARY()))
                                         .child(title),
                                 )
                                 .child(
@@ -839,7 +839,7 @@ impl AppState {
                                             "orphan-cancel-{mode}-{name_cancel}"
                                         )),
                                         sockrocket_gui::i18n::t("rules.cancel"),
-                                        TEXT_SECONDARY,
+                                        TEXT_SECONDARY(),
                                     )
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
@@ -851,7 +851,7 @@ impl AppState {
                         .child(
                             div()
                                 .border_t_1()
-                                .border_color(rgba(with_alpha(BORDER, 0x40)))
+                                .border_color(rgba(with_alpha(BORDER(), 0x40)))
                                 .child(if mode == "add" {
                                     self.render_add_composer(cx)
                                 } else {
@@ -867,7 +867,7 @@ impl AppState {
                         div()
                             .py_2()
                             .text_size(px(SMALL))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(sockrocket_gui::i18n::t("rules.filter.empty")),
                     ),
                 );
@@ -891,13 +891,13 @@ impl AppState {
                         div()
                             .text_size(px(MICRO))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(TEXT_SECONDARY()))
                             .child(sockrocket_gui::i18n::t("rules.scenes.title")),
                     )
                     .child(
                         div()
                             .text_size(px(MICRO))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(sockrocket_gui::i18n::t("rules.scenes.hint")),
                     ),
             )
@@ -976,9 +976,9 @@ impl AppState {
             .overflow_y_scroll()
             .py_1()
             .rounded(px(8.0))
-            .bg(rgb(BG_PANEL))
+            .bg(rgb(BG_PANEL()))
             .border_1()
-            .border_color(rgba(with_alpha(BORDER, 0x88)))
+            .border_color(rgba(with_alpha(BORDER(), 0x88)))
             .shadow_md()
             .occlude();
         for (target, label) in choices {
@@ -997,9 +997,9 @@ impl AppState {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(rgb(if active { TEXT_ACCENT } else { TEXT_SECONDARY }))
-                    .when(active, |row| row.bg(rgba(with_alpha(ACCENT, 0x14))))
-                    .hover(|row| row.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .text_color(rgb(if active { TEXT_ACCENT() } else { TEXT_SECONDARY() }))
+                    .when(active, |row| row.bg(rgba(with_alpha(ACCENT(), 0x14))))
+                    .hover(|row| row.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                     .child(label)
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -1026,11 +1026,11 @@ impl AppState {
                     .py(px(3.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
-                    .bg(rgba(with_alpha(BORDER, 0x55)))
+                    .bg(rgba(with_alpha(BORDER(), 0x55)))
                     .text_size(px(MICRO))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .hover(|row| row.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .text_color(rgb(TEXT_SECONDARY()))
+                    .hover(|row| row.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                     .child(format!("{current} ▾"))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -1078,9 +1078,9 @@ impl AppState {
             .py_1()
             .min_w(px(120.0))
             .rounded(px(8.0))
-            .bg(rgb(BG_PANEL))
+            .bg(rgb(BG_PANEL()))
             .border_1()
-            .border_color(rgba(with_alpha(BORDER, 0x88)))
+            .border_color(rgba(with_alpha(BORDER(), 0x88)))
             .shadow_md()
             .occlude()
             .when(menu == RuleMenu::Target, |panel| {
@@ -1103,9 +1103,9 @@ impl AppState {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(rgb(if active { TEXT_ACCENT } else { TEXT_SECONDARY }))
-                    .when(active, |d| d.bg(rgba(with_alpha(ACCENT, 0x14))))
-                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .text_color(rgb(if active { TEXT_ACCENT() } else { TEXT_SECONDARY() }))
+                    .when(active, |d| d.bg(rgba(with_alpha(ACCENT(), 0x14))))
+                    .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                     .child(sockrocket_gui::i18n::t(key).to_string())
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -1184,11 +1184,11 @@ impl AppState {
                     .py(px(3.0))
                     .rounded(px(6.0))
                     .cursor_pointer()
-                    .bg(rgba(with_alpha(BORDER, 0x55)))
+                    .bg(rgba(with_alpha(BORDER(), 0x55)))
                     .text_size(px(MICRO))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .text_color(rgb(TEXT_SECONDARY()))
+                    .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                     .child(format!("{current} ▾"))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -1219,11 +1219,11 @@ impl AppState {
             .flex()
             .flex_col()
             .gap_2()
-            .bg(rgba(with_alpha(ACCENT, 0x0a)))
+            .bg(rgba(with_alpha(ACCENT(), 0x0a)))
             .child(
                 div()
                     .text_size(px(MICRO))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(TEXT_MUTED()))
                     .child(sockrocket_gui::i18n::t("rules.batch.hint").to_string()),
             )
             .child(
@@ -1245,7 +1245,7 @@ impl AppState {
                         text_action(
                             "batch-cancel",
                             sockrocket_gui::i18n::t("rules.cancel"),
-                            TEXT_SECONDARY,
+                            TEXT_SECONDARY(),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_edit_rule(window, cx);
@@ -1280,7 +1280,7 @@ impl AppState {
             .flex()
             .flex_col()
             .gap_1p5()
-            .bg(rgba(with_alpha(ACCENT, 0x0c)))
+            .bg(rgba(with_alpha(ACCENT(), 0x0c)))
             .child(
                 div()
                     .flex()
@@ -1290,7 +1290,7 @@ impl AppState {
                     .child(
                         div()
                             .text_size(px(SMALL))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(TEXT_SECONDARY()))
                             .child(sockrocket_gui::i18n::t("rules.field.type")),
                     )
                     .child(self.render_rule_menu(RuleMenu::Type, cx)),
@@ -1298,14 +1298,14 @@ impl AppState {
             .child(
                 div()
                     .text_size(px(SMALL))
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(TEXT_SECONDARY()))
                     .child(sockrocket_gui::i18n::t("rules.field.pattern")),
             )
             .when_some(hint_key, |d, key| {
                 d.child(
                     div()
                         .text_size(px(MICRO))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(TEXT_MUTED()))
                         .child(sockrocket_gui::i18n::t(key).to_string()),
                 )
             })
@@ -1319,7 +1319,7 @@ impl AppState {
                         div()
                             .flex_1()
                             .text_size(px(SMALL))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(sockrocket_gui::i18n::t("rules.match.label"))
                             .into_any_element()
                     } else {
@@ -1343,7 +1343,7 @@ impl AppState {
                     .child(
                         div()
                             .text_size(px(SMALL))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(TEXT_SECONDARY()))
                             .child(sockrocket_gui::i18n::t("rules.field.target")),
                     )
                     .child(self.render_rule_menu(RuleMenu::Target, cx)),
@@ -1358,7 +1358,7 @@ impl AppState {
                         text_action(
                             SharedString::from(format!("{id_prefix}-cancel")),
                             sockrocket_gui::i18n::t("rules.cancel"),
-                            TEXT_SECONDARY,
+                            TEXT_SECONDARY(),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_edit_rule(window, cx);
@@ -1399,7 +1399,7 @@ impl AppState {
         let type_label = short_type(&rule.rule_type).to_string();
         let target_label = short_target(&rule.target, &self.nodes);
         let tgt_color = target_color(&rule.target);
-        let pattern_color = if is_enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+        let pattern_color = if is_enabled { TEXT_PRIMARY() } else { TEXT_MUTED() };
         let del_armed = delete_confirm_armed(index);
         let weak = cx.entity().downgrade();
         let row_group = SharedString::from(format!("rule-row-{index}"));
@@ -1414,9 +1414,9 @@ impl AppState {
             .px_3()
             .py(px(8.0))
             .when(!is_last, |d| {
-                d.border_b_1().border_color(rgba(with_alpha(BORDER, 0x28)))
+                d.border_b_1().border_color(rgba(with_alpha(BORDER(), 0x28)))
             })
-            .hover(|s| s.bg(rgba(with_alpha(BG_HOVER, 0x55))))
+            .hover(|s| s.bg(rgba(with_alpha(BG_HOVER(), 0x55))))
             .on_hover(move |is_hovered, _window, cx| {
                 let next = if *is_hovered { Some(index) } else { None };
                 if hovered_rule() != next {
@@ -1439,13 +1439,13 @@ impl AppState {
                         this.start_edit_rule(index, window, cx);
                     })),
             )
-            .child(mini_badge(type_label, TEXT_MUTED))
+            .child(mini_badge(type_label, TEXT_MUTED()))
             .child(mini_badge(target_label, tgt_color))
             .child(
                 text_action(
                     ("rule-edit", index),
                     sockrocket_gui::i18n::t("rules.edit"),
-                    TEXT_SECONDARY,
+                    TEXT_SECONDARY(),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.start_edit_rule(index, window, cx);
@@ -1469,7 +1469,7 @@ impl AppState {
                 text_action(
                     ("rule-del-confirm", index),
                     sockrocket_gui::i18n::t("rules.delete.confirm"),
-                    DANGER,
+                    DANGER(),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     disarm_delete_confirm();
@@ -1488,12 +1488,12 @@ impl AppState {
                     .cursor_pointer()
                     .invisible()
                     .group_hover(row_group, |s| s.visible())
-                    .hover(|s| s.bg(rgba(with_alpha(DANGER, 0x18))))
+                    .hover(|s| s.bg(rgba(with_alpha(DANGER(), 0x18))))
                     .child(
                         Icon::empty()
                             .path("icons/trash-2.svg")
                             .with_size(gpui_component::Size::Size(px(12.0)))
-                            .text_color(rgb(TEXT_MUTED)),
+                            .text_color(rgb(TEXT_MUTED())),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         DELETE_CONFIRM_INDEX.store(index, Ordering::Relaxed);
