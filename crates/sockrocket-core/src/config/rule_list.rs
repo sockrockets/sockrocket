@@ -5,7 +5,9 @@ use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use super::rules_batch::{format_rule_clash_line, parse_batch_rules_in_group};
+#[cfg(test)]
+use super::rules_batch::parse_batch_rules_in_group;
+use super::rules_batch::{format_rule_clash_line, parse_document};
 
 // Keep downloaded and normalized text bounded on Merlin; the editable RPC envelope has a separate budget.
 pub const MAX_RULE_LIST_BYTES: usize = 2 * 1024 * 1024;
@@ -36,36 +38,8 @@ pub fn validate_rule_list_url(input: &str) -> Result<()> {
 /// redirect an import to another group. Nothing is persisted here.
 pub fn preview_rule_list(text: &str, target: &str, group: &str) -> Result<RuleListPreview> {
     ensure!(text.len() <= MAX_RULE_LIST_BYTES, "规则列表超过 2 MiB 限制");
-    let text = text.trim_start_matches('\u{feff}');
-    ensure!(
-        text.lines()
-            .filter(|line| {
-                let line = line.trim();
-                !line.is_empty() && !line.starts_with('#')
-            })
-            .take(MAX_RULE_LIST_RULES + 1)
-            .count()
-            <= MAX_RULE_LIST_RULES,
-        "一次最多导入 32768 条规则"
-    );
-    // Keep original line numbers for errors, and keep omissions visible in the
-    // editable preview even for clients that only display its text.
     let mut skipped = std::collections::BTreeMap::new();
-    let mut preview_input = String::with_capacity(text.len());
-    for line in text.lines() {
-        let unsupported = line.split_once(',').and_then(|(kind, _)| {
-            ["IP-ASN", "PROCESS-NAME"]
-                .into_iter()
-                .find(|name| kind.trim().eq_ignore_ascii_case(name))
-        });
-        if let Some(kind) = unsupported {
-            *skipped.entry(kind).or_insert(0) += 1;
-        } else {
-            preview_input.push_str(line);
-        }
-        preview_input.push('\n');
-    }
-    let parsed = parse_batch_rules_in_group(&preview_input, target, group);
+    let parsed = parse_document(text, target, group, Some(&mut skipped));
     if let Some(error) = parsed.errors.first() {
         anyhow::bail!(
             "第 {} 行无法解析：{}；未导入任何规则",
@@ -81,14 +55,14 @@ pub fn preview_rule_list(text: &str, target: &str, group: &str) -> Result<RuleLi
     if parsed.rules.is_empty() && !skipped.is_empty() {
         anyhow::bail!("没有可导入的规则；当前不支持 {omissions}");
     }
-    ensure!(!parsed.rules.is_empty(), "链接中没有可导入的规则");
+    ensure!(!parsed.rules.is_empty(), "没有可导入的规则");
     ensure!(
         parsed.rules.len() <= MAX_RULE_LIST_RULES,
         "一次最多导入 32768 条规则"
     );
     ensure!(
         parsed.rules.iter().all(|r| r.is_global_destination()),
-        "规则组链接只支持目的规则；设备来源和默认出口请在绑定处配置"
+        "规则组导入只支持目的规则；设备来源和默认出口请在绑定处配置"
     );
     let text = parsed
         .rules
@@ -218,6 +192,171 @@ mod tests {
                 .contains("第 2 行")
         );
         assert!(preview_rule_list("PROCESS-NAME,example", "proxy", "Messaging").is_err());
+    }
+
+    #[test]
+    fn provider_patterns_keep_their_scope_through_preview_and_routing() {
+        use crate::router::{RouteAction, Router, RuleSet};
+        let yaml = "\u{feff}# list\r\npayload:\r\n  - 'Api.Example.org'  # exact\r\n  - '+.example.net'\n  - '*.one.test'\n  - '.sub.test'\n  - '*.*.two.test'\n  - '+.例子.测试'\n  - 2001:db8::5\n  - '192.0.2.0/24'\n";
+        let preview = preview_rule_list(yaml, "direct", "MyList").unwrap();
+        assert_eq!(preview.count, 8);
+        assert_eq!(
+            preview.text.lines().next().unwrap(),
+            "DOMAIN,api.example.org,DIRECT"
+        );
+        assert!(
+            preview
+                .text
+                .contains("DOMAIN-SUFFIX,xn--fsqu00a.xn--0zwm56d,DIRECT")
+        );
+        assert!(preview.text.contains("IP-CIDR,2001:db8::5/128,DIRECT"));
+        let parsed = parse_batch_rules_in_group(&preview.text, "proxy", "MyList");
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        assert_eq!(parsed.rules.len(), preview.count);
+        let router = Router::new(RuleSet::from_config(&parsed.rules));
+        for host in [
+            "api.example.org",
+            "example.net",
+            "deep.a.example.net",
+            "a.one.test",
+            "a.sub.test",
+            "a.b.sub.test",
+            "x.y.two.test",
+            "192.0.2.255",
+            "2001:db8::5",
+        ] {
+            assert_eq!(router.route(host, 443), RouteAction::Direct, "{host}");
+        }
+        for host in [
+            "inner.api.example.org",
+            "notexample.net",
+            "one.test",
+            "a.b.one.test",
+            "sub.test",
+            "a.two.test",
+            "x.y.z.two.test",
+            "192.0.3.0",
+            "2001:db8::6",
+        ] {
+            assert_eq!(router.route(host, 443), RouteAction::Proxy, "{host}");
+        }
+        let unquoted = preview_rule_list(
+            "payload:\n  - *.one.test  # host\n  - 'DOMAIN,other.test,HK#1'",
+            "direct",
+            "List",
+        )
+        .unwrap();
+        assert_eq!(
+            unquoted.text,
+            "DOMAIN-PATTERN,*.one.test,DIRECT\nDOMAIN,other.test,DIRECT"
+        );
+        let plain = preview_rule_list("a.test\n+.b.test\n*.one.test", "direct", "List").unwrap();
+        assert!(
+            plain
+                .text
+                .starts_with("DOMAIN,a.test,DIRECT\nDOMAIN-SUFFIX,b.test,DIRECT")
+        );
+        assert_eq!(
+            preview_rule_list("a.test", "direct", "List").unwrap().text,
+            "DOMAIN-SUFFIX,a.test,DIRECT"
+        );
+    }
+
+    #[test]
+    fn full_clash_profile_extracts_only_destinations_and_reports_omissions() {
+        let text = r#"mixed-port: 7890
+proxies:
+  - { name: local, password: private-value, type: ss }
+rules:
+  - DOMAIN-WILDCARD,api-?.*.Example.org,节点选择
+  - "DOMAIN,deny.example,REJECT-DROP"
+  - IP-CIDR6,2001:db8::/32,DIRECT,no-resolve
+  - GEOIP,private,no-resolve
+  - DST-PORT,80/443/8000-8010,REJECT
+  - PROCESS-NAME,app,DIRECT
+  - GEOSITE,cn,DIRECT
+  - IP-CIDR,10.0.0.0/8,PROXY,src
+  - RULE-SET,foreign,PROXY
+  - AND,((NETWORK,UDP),(DST-PORT,443)),DIRECT
+  - MATCH,节点选择
+proxy-groups:
+  - {name: group, type: select, proxies: [local]}
+"#;
+        let p = preview_rule_list(text, "group:Video", "Test").unwrap();
+        assert_eq!(
+            p.text,
+            "DOMAIN-WILDCARD,api-?.*.example.org,group:Video\nDOMAIN,deny.example,REJECT\nIP-CIDR,2001:db8::/32,DIRECT\nGEOIP,PRIVATE,group:Video\nDST-PORT,80,REJECT\nDST-PORT,443,REJECT\nDST-PORT,8000-8010,REJECT"
+        );
+        assert_eq!(p.count, 7);
+        for key in ["PROCESS-NAME", "GEOSITE", "src", "RULE-SET", "AND", "MATCH"] {
+            assert_eq!(p.skipped[key], 1, "{key}");
+        }
+        let batch = parse_batch_rules_in_group(&p.text, "proxy", "Test");
+        assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+        assert!(
+            batch
+                .rules
+                .iter()
+                .all(|r| r.group == "Test" && crate::router::validate_rule(r).is_ok())
+        );
+        assert!(
+            preview_rule_list("rules: ['GEOSITE,cn', 'MATCH,DIRECT']", "proxy", "Test")
+                .unwrap_err()
+                .to_string()
+                .contains("GEOSITE")
+        );
+    }
+
+    #[test]
+    fn clash_lists_report_bad_rows_and_reject_ambiguous_or_truncated_data() {
+        let bad = "proxies: [{password: secret-value}]\nrules:\n  - GEOSITE,cn\n  # comment\n  - DOMAIN,,DIRECT";
+        let error = preview_rule_list(bad, "direct", "Test")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("第 5 行"), "{error}");
+        let nested = "rule-providers:\n  list:\n    payload:\n      - ignored.test\nrules:\n  - DOMAIN,,PROXY";
+        assert!(
+            preview_rule_list(nested, "proxy", "G")
+                .unwrap_err()
+                .to_string()
+                .contains("第 6 行")
+        );
+        for text in [
+            "payload: [DOMAIN,example.org,DIRECT]",
+            "payload: ['DOMAIN-KEYWORD,word#suffix,PROXY']",
+            "rules: ['DOMAIN,ok.test', 'TYPO,secret-value,DIRECT']",
+            "payload: [\"DOMAIN,ok.test\\nMATCH,DIRECT\"]",
+            "payload: [ {password: secret-value} ]",
+            "proxies: [{password: secret-value}]",
+            "payload:\n  - DOMAIN,ok.test\n  - 'unclosed",
+            "payload: ['DOMAIN,ok.test']\nrules: ['DOMAIN,other.test']",
+            "DOMAIN,ok.test\nDOMAIN,,DIRECT",
+            "DOMAIN,ok.test\nIP-CIDR,192.0.2.0/24,DIRECT,typo",
+            "DOMAIN,ok.test\nDST-PORT,443/0,PROXY",
+        ] {
+            let error = preview_rule_list(text, "direct", "Test")
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("secret-value"));
+        }
+        let oversized = format!("DST-PORT,{}443,DIRECT", "80/".repeat(MAX_RULE_LIST_RULES));
+        assert!(preview_rule_list(&oversized, "proxy", "Test").is_err());
+    }
+
+    #[test]
+    fn yaml_flow_lists_and_bare_sequences_support_quoted_rules() {
+        for input in [
+            "payload: ['DOMAIN,a.test', 'IP-CIDR,192.0.2.0/24,no-resolve']",
+            "rules: [\"DOMAIN,a.test\", 'IP-CIDR,192.0.2.0/24,no-resolve']",
+            "---\n- 'DOMAIN,a.test'\n- IP-CIDR,192.0.2.0/24,no-resolve\n...",
+            " # header\n'DOMAIN,a.test'\n\"IP-CIDR,192.0.2.0/24,no-resolve\"",
+        ] {
+            let preview = preview_rule_list(input, "group:Local", "Test").unwrap();
+            assert_eq!(
+                preview.text,
+                "DOMAIN,a.test,group:Local\nIP-CIDR,192.0.2.0/24,group:Local"
+            );
+        }
     }
 
     #[test]

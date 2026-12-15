@@ -412,7 +412,12 @@ body.bg {min-width:0!important}
           </div>
           <div class="chip"><span class="dot acc"></span>WAN 地址 <b id="sr-wan-ip">—</b></div>
         </div>
-
+        <div class="toolbar" id="sr-auto-switch-control" style="margin-bottom:0" hidden>
+          <button type="button" class="chip toggle" id="sr-chip-auto-switch" aria-describedby="sr-auto-switch-hint" onclick="toggleAutoSwitch()" disabled>
+            <span class="dot" id="sr-auto-switch-dot"></span>故障自动切换 <b id="sr-auto-switch-state">—</b>
+          </button>
+          <span class="hint" id="sr-auto-switch-hint" style="flex:1 1 280px;margin-top:0">开启后会检查全局节点。仅当连续探测失败、复查仍未恢复时，才切到本轮 HTTPS 延迟最低的可用节点。关闭后仍可查看健康检查结果。</span>
+        </div>
 </div>
         <div class="toolbar" style="margin-top:12px">
           <button class="btn btn-accent btn-sm" id="sr-home-lat-check" onclick="runSpeedtest()">测出口延迟</button>
@@ -661,14 +666,14 @@ body.bg {min-width:0!important}
             <div id="sr-rule-import-panel" hidden>
               <div class="fg"><label for="sr-rule-import-url">规则列表链接</label><input type="url" id="sr-rule-import-url" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="https://example.com/rules.list"></div>
               <div class="toolbar" style="margin-top:8px"><button type="button" class="btn btn-accent" id="sr-rule-import-fetch" onclick="fetchRuleList()">读取并预览</button><span class="hint" id="sr-rule-import-state" role="status" aria-live="polite"></span></div>
-              <p class="hint">支持文本列表和 Mihomo MRS（域名、IP 网段）直链。读取后可修改并预览，再追加到当前组。未指定出口的规则使用下方所选出口；注释和空行忽略，重复规则跳过。仅导入本次内容，不自动更新。</p>
+              <p class="hint">支持文本、Clash YAML（rules、payload 或列表）和 Mihomo MRS（域名、IP 网段）直链。未指定出口或策略名无法识别时，使用下方所选出口。预览会列出跳过的类型和数量。确认后追加到当前组，重复规则跳过，不自动更新。</p>
             </div>
           <div class="form-grid adaptive-form" id="sr-rule-default-fields">
             <div class="fg"><label for="sr-rule-type">类型</label>
               <select id="sr-rule-type" onchange="ruleTypeChanged()">
                 <option value="domain-suffix">域名后缀</option>
                 <option value="domain">完整域名</option>
-                <option value="domain-keyword">域名关键词</option><option value="domain-set">域名集合</option>
+                <option value="domain-keyword">域名关键词</option><option value="domain-wildcard">域名通配符</option><option value="domain-pattern">域名分段匹配</option><option value="domain-set">域名集合</option>
                 <option value="ip-cidr">IP 网段</option>
                 <option value="geoip">地区</option>
                 <option value="dst-port">端口</option>
@@ -702,13 +707,13 @@ body.bg {min-width:0!important}
             <textarea id="sr-rule-batch" aria-label="待导入或批量编辑的规则" rows="5" spellcheck="false" placeholder="DOMAIN-SUFFIX,example.invalid,PROXY&#10;GEOIP,CN,DIRECT"></textarea>
             <div class="toolbar" style="margin-top:8px">
               <div class="spacer"></div>
-              <span class="hint">域名、网段、地区可每行一个值；混合规则使用 TYPE,内容,ACTION。</span>
-              <button class="btn btn-success btn-sm" onclick="previewRuleChanges()">预览规则</button>
+              <span class="hint">支持 Clash YAML（rules、payload 或列表）。无法识别的策略名使用所选出口。请勿粘贴密钥。</span>
+              <button class="btn btn-success btn-sm" id="sr-rule-bulk-preview" onclick="previewRuleChanges()">预览规则</button>
             </div>
           </div>
           </div>
           </div>
-<section hidden class="rule-inline-editor" id="sr-rule-edit-panel" aria-labelledby="sr-rule-edit-title"><h3 id="sr-rule-edit-title">编辑规则</h3><p class="hint">可直接修改优先级，数字越大越先匹配。运行中的服务会重启以应用规则。</p><div class="form-grid"><div class="fg"><label for="sr-edit-rule-group">分组</label><input type="text" id="sr-edit-rule-group" list="sr-rule-group-list"></div><div class="fg"><label for="sr-edit-rule-type">类型</label><select id="sr-edit-rule-type" onchange="editRuleTypeChanged()"><option value="domain">完整域名</option><option value="domain-suffix">域名后缀</option><option value="domain-keyword">域名关键词</option><option value="domain-set">域名集合</option><option value="ip-cidr">IP 网段</option><option value="geoip">地区</option><option value="dst-port">端口</option></select></div><div class="fg"><label for="sr-edit-rule-pattern">匹配内容</label><input type="text" id="sr-edit-rule-pattern" spellcheck="false"></div><div class="fg"><label for="sr-edit-rule-source">设备来源 IP / 网段</label><input id="sr-edit-rule-source" type="text" placeholder="留空作为组内规则" autocomplete="off"></div><div class="fg"><label for="sr-edit-rule-priority">优先级（数字越大越先匹配）</label><input type="number" id="sr-edit-rule-priority" step="1" min="-2147483648" max="2147483647"></div><div class="fg"><label for="sr-edit-rule-target">处理方式</label><select id="sr-edit-rule-target"><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select></div></div><label><input type="checkbox" id="sr-edit-rule-enabled"> 启用此规则</label><div class="dialog-actions"><button class="btn" onclick="cancelRuleEditor()">取消</button><button class="btn btn-accent" id="sr-rule-edit-save" onclick="saveRuleEdit()">保存修改</button></div></section>
+<section hidden class="rule-inline-editor" id="sr-rule-edit-panel" aria-labelledby="sr-rule-edit-title"><h3 id="sr-rule-edit-title">编辑规则</h3><p class="hint">可直接修改优先级，数字越大越先匹配。运行中的服务会重启以应用规则。</p><div class="form-grid"><div class="fg"><label for="sr-edit-rule-group">分组</label><input type="text" id="sr-edit-rule-group" list="sr-rule-group-list"></div><div class="fg"><label for="sr-edit-rule-type">类型</label><select id="sr-edit-rule-type" onchange="editRuleTypeChanged()"><option value="domain">完整域名</option><option value="domain-suffix">域名后缀</option><option value="domain-keyword">域名关键词</option><option value="domain-wildcard">域名通配符</option><option value="domain-pattern">域名分段匹配</option><option value="domain-set">域名集合</option><option value="ip-cidr">IP 网段</option><option value="geoip">地区</option><option value="dst-port">端口</option></select></div><div class="fg"><label for="sr-edit-rule-pattern">匹配内容</label><input type="text" id="sr-edit-rule-pattern" spellcheck="false"></div><div class="fg"><label for="sr-edit-rule-source">设备来源 IP / 网段</label><input id="sr-edit-rule-source" type="text" placeholder="留空作为组内规则" autocomplete="off"></div><div class="fg"><label for="sr-edit-rule-priority">优先级（数字越大越先匹配）</label><input type="number" id="sr-edit-rule-priority" step="1" min="-2147483648" max="2147483647"></div><div class="fg"><label for="sr-edit-rule-target">处理方式</label><select id="sr-edit-rule-target"><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select></div></div><label><input type="checkbox" id="sr-edit-rule-enabled"> 启用此规则</label><div class="dialog-actions"><button class="btn" onclick="cancelRuleEditor()">取消</button><button class="btn btn-accent" id="sr-rule-edit-save" onclick="saveRuleEdit()">保存修改</button></div></section>
           <div id="sr-rule-list-panel">
           <input type="text" id="sr-rule-search" autocomplete="off" spellcheck="false" aria-label="搜索规则" placeholder="查找组内规则（域名、IP 或名称）" oninput="renderRules()">
           <details id="sr-rule-filter-panel"><summary>更多筛选</summary><div class="rule-filters"><select id="sr-rule-filter-target" aria-label="筛选处理方式" onchange="renderRules()"><option value="">全部处理方式</option><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select><select id="sr-rule-filter-scope" aria-label="筛选规则来源" onchange="renderRules()"><option value="">全部来源</option><option value="global">全局规则</option><option value="device">设备专属规则</option></select><select id="sr-rule-filter-state" aria-label="筛选状态" onchange="renderRules()"><option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select></div><button class="btn btn-sm" onclick="changeRuleGroup(RULE_SELECTED_GROUP)">清除筛选</button></details><p class="hint" id="sr-rule-count" aria-live="polite"></p>
@@ -936,7 +941,7 @@ function probeGet(url, timeout, cb) {
   } catch (e) { finish(false); }
 }
 
-function srApi(action, data, cb, errCb, timeoutMs) {
+function srApi(action, data, cb, errCb, timeoutMs, onProgress) {
   var deadline = Date.now() + (timeoutMs || 15000);
   function attempt() {
     var remaining = deadline - Date.now();
@@ -948,7 +953,7 @@ function srApi(action, data, cb, errCb, timeoutMs) {
         setTimeout(attempt, 300 + Math.floor(Math.random() * 300));
       } else if (errCb) errCb(error);
     }
-    if (TRANSPORT === 'ksc') return apiKsc(action, data, cb, failed, remaining);
+    if (TRANSPORT === 'ksc') return apiKsc(action, data, cb, failed, remaining, onProgress);
     return apiXhr(action, data, cb, failed, remaining);
   }
   if (!TRANSPORT) return probeTransport(attempt);
@@ -998,7 +1003,7 @@ function apiXhr(action, data, cb, errCb, timeoutMs) {
 
 var kscQueue = [];
 var kscBusy = false;
-function apiKsc(action, data, cb, errCb, timeoutMs) {
+function apiKsc(action, data, cb, errCb, timeoutMs, onProgress) {
   // Stop must remain usable while a subscription fetch is queued/running.
   if (action === 'stop' || action === 'speedtest_node') return apiKscRequest(action, data, cb, errCb, timeoutMs);
   if (kscQueue.length >= 16) {
@@ -1011,7 +1016,7 @@ function apiKsc(action, data, cb, errCb, timeoutMs) {
     var background = ['stats', 'sysinfo', 'node_details', 'update_status', 'subscription_job'];
     while (index > 0 && background.indexOf(kscQueue[index - 1][0]) !== -1) index--;
   }
-  kscQueue.splice(index, 0, [action, data, cb, errCb, timeoutMs]);
+  kscQueue.splice(index, 0, [action, data, cb, errCb, timeoutMs, onProgress]);
   drainKscQueue();
 }
 function drainKscQueue() {
@@ -1024,7 +1029,7 @@ function drainKscQueue() {
     finally { drainKscQueue(); }
   }
   apiKscRequest(request[0], request[1], function (d) { finish(request[2], d); },
-    function (e) { finish(request[3], e); }, request[4]);
+    function (e) { finish(request[3], e); }, request[4], request[5]);
 }
 function newRequestId() {
   var bytes = new Uint8Array(16);
@@ -1033,10 +1038,10 @@ function newRequestId() {
 }
 function srRequestBodyLimit(action) {
   if (action === 'save_config' || action === 'import_nodes') return 8 * 1024 * 1024;
-  if (action === 'batch_add_rules' || action === 'replace_rule_group') return 4 * 1024 * 1024;
+  if (action === 'batch_add_rules' || action === 'replace_rule_group' || action === 'preview_rule_list') return 4 * 1024 * 1024;
   return 1024 * 1024;
 }
-function apiKscRequest(action, data, cb, errCb, timeoutMs) {
+function apiKscRequest(action, data, cb, errCb, timeoutMs, onProgress) {
   var seq;
   try { seq = newRequestId(); }
   catch (e) {
@@ -1066,37 +1071,43 @@ function apiKscRequest(action, data, cb, errCb, timeoutMs) {
     fields: fields
   };
   var deadline = Date.now() + (timeoutMs || 45000) + (chunked ? Math.ceil(encoded.length / 2048) * 1000 : 0);
-  function sendPacket(packet, done) {
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', '/_api/', true);
-    xhr.setRequestHeader('X-Sockrocket-Request', '1');
-    xhr.setRequestHeader('Content-Type', 'application/json');
-    xhr.timeout = chunked ? Math.max(1, deadline - Date.now()) : (timeoutMs || 45000);
-    xhr.onload = function () {
-      if (xhr.status !== 200) {
-        srShowMsg('路由器接口请求失败（' + xhr.status + ')', 'err');
-        if (errCb) errCb({ error_code: 'http_error' });
+  function sendPacket(packet, done, retry) {
+    var staging = packet.params[0] === 'rpc_rule_part';
+    function failed(code, message) {
+      // Only the last staged part can be replayed. A missing commit ACK
+      // may mean the configuration has already been written and applied.
+      if (staging && retry < 2 && Date.now() + 500 < deadline) {
+        packet.id = Math.floor(Math.random() * 999999) + 1;
+        setTimeout(function () { sendPacket(packet, done, retry + 1); }, 250 * (retry + 1));
         return;
       }
-      try {
-        var ack = JSON.parse(xhr.responseText);
-        if (String(ack.result) !== String(packet.id)) throw new Error('dispatch rejected');
-      } catch (e) {
-        srShowMsg('路由器拒绝了接口请求', 'err');
-        if (errCb) errCb({ error_code: 'dispatch_error' });
-        return;
-      }
-      done();
-    };
-    xhr.ontimeout = function () {
-      srShowMsg('路由器接口请求超时', 'err');
-      if (errCb) errCb({ error_code: 'timeout' });
-    };
-    xhr.onerror = function () {
-      srShowMsg('无法连接路由器接口', 'err');
-      if (errCb) errCb({ error_code: 'network_error' });
-    };
-    xhr.send(JSON.stringify(packet));
+      srShowMsg(message, 'err');
+      if (errCb) errCb({error_code:code, staging:staging});
+    }
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/_api/', true);
+      xhr.setRequestHeader('X-Sockrocket-Request', '1');
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.timeout = staging ? Math.max(1, Math.min(10000, deadline - Date.now())) : (timeoutMs || 45000);
+      xhr.onload = function () {
+        if (xhr.status !== 200) {
+          failed('http_error', '路由器接口请求失败（' + xhr.status + '）');
+          return;
+        }
+        try {
+          var ack = JSON.parse(xhr.responseText);
+          if (String(ack.result) !== String(packet.id)) throw new Error('dispatch rejected');
+        } catch (e) {
+          failed('dispatch_error', '路由器拒绝了接口请求');
+          return;
+        }
+        done();
+      };
+      xhr.ontimeout = function () { failed('timeout', '路由器接口请求超时'); };
+      xhr.onerror = function () { failed('network_error', '无法连接路由器接口'); };
+      xhr.send(JSON.stringify(packet));
+    } catch (e) { failed('network_error', '无法发送路由器请求'); }
   }
   function commit() {
     sendPacket(job, function () { pollKscResult(seq, 0, cb, errCb, Date.now() + (timeoutMs || 80000)); });
@@ -1105,14 +1116,15 @@ function apiKscRequest(action, data, cb, errCb, timeoutMs) {
   // Only the final request dispatches the complete body to the backend.
   job.params.push(String(encoded.length));
   function stage(offset) {
+    if (onProgress) onProgress(Math.floor(offset * 100 / encoded.length));
     if (offset === encoded.length) { commit(); return; }
-    if (Date.now() >= deadline) { if (errCb) errCb({error_code:'timeout'}); return; }
+    if (Date.now() >= deadline) { if (errCb) errCb({error_code:'timeout', staging:true}); return; }
     var part = encoded.slice(offset, offset + 2048);
     var values = {};
     values['sockrocket_rpc_b64_' + seq] = part;
     sendPacket({id:Math.floor(Math.random()*999999)+1, method:job.method,
       params:['rpc_rule_part',seq,String(offset),action], fields:values},
-      function () { stage(offset + part.length); });
+      function () { stage(offset + part.length); }, 0);
   }
   stage(0);
 }
@@ -1126,7 +1138,8 @@ function pollKscResult(seq, tries, cb, errCb, deadline) {
   }
   var xhr = new XMLHttpRequest();
   xhr.open('GET', '/_temp/sockrocket_rpc_' + seq + '.json?_=' + Math.random(), true);
-  xhr.timeout = 5000;
+  // A large configuration may need more than five seconds to download.
+  xhr.timeout = Math.min(30000, Math.max(1, deadline - Date.now()));
   function retry() {
     setTimeout(function () { pollKscResult(seq, tries + 1, cb, errCb, deadline); }, 200);
   }
@@ -1159,16 +1172,39 @@ function acknowledgeKscResult(seq) {
   } catch (e) { /* server expiry remains active */ }
 }
 
-function b64utf8(b64) {
-  try {
-    var bin = atob(b64 || '');
-    var bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder('utf-8').decode(bytes);
-  } catch (e) { return ''; }
+function srBase64Bytes(b64) {
+  var bin = atob(b64 || '');
+  var bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
 }
-function utf8b64(s) {
-  return srBytesBase64(new TextEncoder().encode(s));
+function b64utf8(b64) {
+  try { return new TextDecoder('utf-8').decode(srBase64Bytes(b64)); }
+  catch (e) { return ''; }
+}
+// Compress the original file before JSON/base64 wrapping. Older browsers
+// can still submit the original request format within the same wire limit.
+async function srFileBody(action, text, revision) {
+  var bytes = new TextEncoder().encode(text);
+  var limit = srRequestBodyLimit(action);
+  if (bytes.length > limit) throw new Error('文件超过 8 MiB，请缩小后重试。');
+  var data = {expected_revision:revision};
+  if (bytes.length >= 4096 && typeof CompressionStream === 'function') {
+    try {
+      var stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+      var gzip = new Uint8Array(await new Response(stream).arrayBuffer());
+      var plainLength = action === 'save_config' ? 4 * Math.ceil(bytes.length / 3) : bytes.length;
+      if (4 * Math.ceil(gzip.length / 3) < plainLength) data.file_gzip = srBytesBase64(gzip);
+    } catch (e) { /* Compression is optional. */ }
+  }
+  if (!data.file_gzip) {
+    if (action === 'save_config') data.config = srBytesBase64(bytes);
+    else data.content = text;
+  }
+  if (new TextEncoder().encode(JSON.stringify(data)).length > limit) {
+    throw new Error('上传请求超过 8 MiB，请使用支持 gzip 压缩的浏览器或缩小文件。');
+  }
+  return data;
 }
 function srBytesBase64(bytes) {
   var chunks = [];
@@ -1673,14 +1709,14 @@ function renderChrome() {
   // health check line: probe latency / failure streak / failover history
   var hh = srElement('hero-health');
   var health = st.health;
-  if (running && health && health.current_node_name) {
-    var hp = ['最近探测 ' + (health.last_probe_ms != null ? health.last_probe_ms + 'ms' : '—')];
+  if (running && st.health_check_enabled !== false && health && health.current_node_name) {
+    var hp = ['最近 HTTPS 探测 ' + (health.last_probe_ms != null ? health.last_probe_ms + 'ms' : '—')];
     if (health.consecutive_failures > 0) hp.push(health.consecutive_failures + ' 次连续失败');
     if (health.switch_count > 0 && health.last_switch) {
       var swd = new Date(health.last_switch.at * 1000);
       var swt = ('0' + swd.getHours()).slice(-2) + ':' + ('0' + swd.getMinutes()).slice(-2);
-      hp.push('自动切换 ' + health.switch_count + ' 次（最近 → ' + health.last_switch.node_name + ' ' + swt + ')');
-    } else {
+      hp.push('本次运行自动切换 ' + health.switch_count + ' 次（最近 → ' + health.last_switch.node_name + ' ' + swt + ')');
+    } else if (st.auto_switch !== false) {
       hp.push('尚未自动切换');
     }
     hh.textContent = '⚡ ' + hp.join(' · ');
@@ -1721,8 +1757,20 @@ function setChip(id, on) {
 function networkControlsBusy() {
   return !!servicePending || networkPending;
 }
+function supportsAutoSwitch(st) {
+  return typeof st.auto_switch === 'boolean' && typeof st.health_check_enabled === 'boolean';
+}
 function renderNetworkControls() {
   var st=SR_STATE.status||{},online=SR_STATE.statusKnown&&!!st.running,busy=networkControlsBusy();
+  var auto=srElement('chip-auto-switch'),supported=supportsAutoSwitch(st);
+  srElement('auto-switch-control').hidden=!supported;
+  auto.disabled=!supported||!SR_STATE.statusKnown||busy;
+  auto.classList.toggle('pending',networkPending);
+  if(supported){
+    setChip('auto-switch',st.auto_switch);
+    auto.setAttribute('aria-pressed',String(st.auto_switch));
+    if(!SR_STATE.statusKnown)srElement('auto-switch-state').textContent='待确认';
+  }
   ['chip-dns','chip-fw'].forEach(function(id){srElement(id).disabled=!online||busy;srElement(id).classList.toggle('pending',networkPending);});
   setChip('dns',online&&st.dns_hijack);setChip('fw',online&&st.transparent_proxy);
   var cn=srElement('chip-cn'),globalMode=st.proxy_mode==='global';
@@ -1736,7 +1784,7 @@ function renderNetworkControls() {
   srElement('chip-fw').title=!online?'服务已停止，TUN 透明代理已关闭；启动服务时默认开启。':st.transparent_proxy?'透明代理已开启；单独关闭它会保留 DNS 接管':'透明代理已关闭，DNS 接管由单独开关控制';
 }
 
-function applyNetworkToggles(body) {
+function applyNetworkToggles(body, action) {
   networkPending=true;statusGeneration++;renderNetworkControls();
   function reconcile(reply,failed) {
     var generation=++statusGeneration;
@@ -1749,7 +1797,12 @@ function applyNetworkToggles(body) {
       srShowMsg('设置后的状态读取失败，请等待刷新；不要重复点击。','err');
     });
   }
-  srApi('set_toggles',body,function(d){reconcile(d,false);},function(d){reconcile(d,true);},60000);
+  srApi(action||'set_toggles',body,function(d){reconcile(d,false);},function(d){reconcile(d,true);},60000);
+}
+function toggleAutoSwitch() {
+  var st=SR_STATE.status;
+  if (!SR_STATE.statusKnown || networkControlsBusy() || !supportsAutoSwitch(st)) return;
+  applyNetworkToggles({auto_switch:!st.auto_switch},'set_auto_switch');
 }
 function toggleCnDirect() {
   if (!SR_STATE.statusKnown || networkControlsBusy() || SR_STATE.status.proxy_mode==='global') return;
@@ -2181,26 +2234,26 @@ async function importNodeFile(input) {
   var limit = srRequestBodyLimit('import_nodes');
   if (file.size > limit) { srShowMsg('节点文件超过 8 MiB，请拆分后导入。', 'err'); return; }
   button.disabled = true;
+  var label = button.textContent, data;
+  function done() { button.disabled = false; button.textContent = label; }
   try {
     var content = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer());
-    var data = {content:content};
-    if (new TextEncoder().encode(JSON.stringify(data)).length > limit) {
-      button.disabled = false;
-      srShowMsg('编码后的导入请求超过 8 MiB，请拆分文件。', 'err');
-      return;
-    }
-    srApi('import_nodes', data, function (result) {
-      button.disabled = false;
-      toastResp(result);
-      if (result.ok && (result.added || result.updated)) { refreshNodeCatalogs(); refreshStatus(); }
-    }, function () {
-      button.disabled = false;
-      srShowMsg('未能确认导入结果，请刷新节点列表后核对。', 'err');
-    }, 60000);
+    data = await srFileBody('import_nodes', content);
   } catch (error) {
-    button.disabled = false;
-    srShowMsg('无法读取文件，请选择 UTF-8 编码的节点配置。', 'err');
+    done();
+    srShowMsg(error.name === 'TypeError' ? '无法读取文件，请选择 UTF-8 编码的节点配置。' : error.message, 'err');
+    return;
   }
+  srApi('import_nodes', data, function (result) {
+    done();
+    toastResp(result);
+    if (result.ok && (result.added || result.updated)) { refreshNodeCatalogs(); refreshStatus(); }
+  }, function (error) {
+    done();
+    srShowMsg(error && error.staging ? '上传中断，节点尚未导入，请重试。' : '未能确认导入结果，请刷新节点列表后核对。', 'err');
+  }, 60000, function (percent) {
+    button.textContent = percent < 100 ? '正在上传 ' + percent + '%' : '正在导入节点…';
+  });
 }
 function delNode(i) {
   var node = SR_STATE.nodes[i];
@@ -2913,7 +2966,7 @@ function saveDevicePolicy() {
 }
 
 /* ══ Routing rules ═════════════════════════════════════════════════ */
-var RULE_TYPE_LABEL = { 'domain': '完整域名', 'domain-suffix': '域名后缀', 'domain-keyword': '域名关键词', 'domain-set': '域名集合', 'ip-cidr': 'IP 网段', 'geoip': '地区', 'dst-port': '端口', 'port': '端口', 'final': '最终规则', 'match': '最终规则' };
+var RULE_TYPE_LABEL = { 'domain': '完整域名', 'domain-suffix': '域名后缀', 'domain-keyword': '域名关键词', 'domain-wildcard': '域名通配符', 'domain-pattern': '域名分段匹配', 'domain-set': '域名集合', 'ip-cidr': 'IP 网段', 'geoip': '地区', 'dst-port': '端口', 'port': '端口', 'final': '最终规则', 'match': '最终规则' };
 function rulePatternSummary(rule) {
   return rule.rule_type === 'domain-set' ? rule.pattern.split('|').length+' 个域名' : rule.pattern;
 }
@@ -2922,26 +2975,39 @@ var RULE_PATTERN_HINT = {
   'domain': 'www.example.invalid',
   'domain-suffix': 'example.invalid',
   'domain-keyword': 'google',
+  'domain-wildcard': 'api-?.*.example.com',
+  'domain-pattern': '*.example.com',
   'domain-set': 'www.example.com|+.example.org',
   'ip-cidr': '10.0.0.0/8',
-  'geoip': '地区代码，例如 CN、HK、US、JP',
+  'geoip': '地区代码（如 CN、HK）或 PRIVATE',
   'dst-port': '443 或 1000-2000',
   'final': '无需填写'
 };
-var RULE_GEOIP_HINT = '填写地区代码，例如 CN、HK、TW、US、JP、KR、SG；内置数据库覆盖 CN。';
+var RULE_SINGLE_HINT = {
+  'geoip': '填写地区代码（如 CN、HK）或 PRIVATE（私有地址）。内置地区数据库覆盖 CN。',
+  'domain-wildcard': '例如 api-?.*.example.com，* 可跨点匹配任意字符，? 匹配单个字符。',
+  'domain-pattern': '例如 *.example.com 匹配一级子域名，.example.com 匹配任意层级的子域名。'
+};
 var RULE_BULK_HINT = {
   'domain': 'Clash 格式，每行一条： DOMAIN,host,ACTION',
   'domain-suffix': 'Clash 格式，每行一条： DOMAIN-SUFFIX,domain,ACTION',
   'domain-keyword': 'Clash 格式，每行一条： DOMAIN-KEYWORD,word,ACTION',
+  'domain-set': '域名集合示例 DOMAIN-SET,www.example.com|+.example.org,PROXY。',
+  'dst-port': '端口可组合，例如 DST-PORT,80/443/8000-8002,DIRECT。',
+  'domain-wildcard': 'DOMAIN-WILDCARD，' + RULE_SINGLE_HINT['domain-wildcard'],
+  'domain-pattern': 'DOMAIN-PATTERN，' + RULE_SINGLE_HINT['domain-pattern'],
   'ip-cidr': 'Clash 格式，每行一条： IP-CIDR,cidr,ACTION',
-  'geoip': 'Clash 格式，每行一条： GEOIP,CC,ACTION (e.g. GEOIP,CN,DIRECT)'
+  'geoip': '例如 GEOIP,CN,DIRECT 或 GEOIP,PRIVATE,DIRECT。'
 };
 var RULE_BULK_PLACEHOLDER = {
   'domain': 'DOMAIN,www.example.invalid,PROXY\nDOMAIN,api.example.invalid,PROXY',
   'domain-suffix': 'DOMAIN-SUFFIX,example.invalid,PROXY\nDOMAIN-SUFFIX,media.example.invalid,PROXY\nDOMAIN-SUFFIX,code.example.invalid,PROXY',
   'domain-keyword': 'DOMAIN-KEYWORD,google,PROXY\nDOMAIN-KEYWORD,openai,PROXY',
+  'domain-set': 'DOMAIN-SET,www.example.com|+.example.org,PROXY',
+  'domain-wildcard': 'DOMAIN-WILDCARD,api-?.*.example.com,PROXY',
+  'domain-pattern': 'DOMAIN-PATTERN,*.example.com,DIRECT\nDOMAIN-PATTERN,.example.org,PROXY',
   'ip-cidr': 'IP-CIDR,10.0.0.0/8,DIRECT\nIP-CIDR,192.168.0.0/16,DIRECT',
-  'geoip': 'GEOIP,CN,DIRECT\nGEOIP,HK,DIRECT\nGEOIP,US,PROXY',
+  'geoip': 'GEOIP,CN,DIRECT\nGEOIP,PRIVATE,DIRECT\nGEOIP,US,PROXY',
   'dst-port': 'DST-PORT,443,PROXY\nDST-PORT,1000-2000,DIRECT',
   'final': 'MATCH,PROXY'
 };
@@ -2967,13 +3033,17 @@ function ruleTypeChanged() {
   if (ta) ta.placeholder = RULE_IMPORT_MODE ? '读取链接后，可在这里查看和编辑待导入的规则。' : RULE_BULK_PLACEHOLDER[t] || '';
   var hint = srElement('rule-input-hint');
   if (hint) {
-    hint.textContent = bulk
-      ? (RULE_EDIT_GROUP !== null ? '编辑整个分组：每行 TYPE,内容,ACTION；设备规则保留 SOURCE,来源, 前缀。每行 ACTION 决定出口，未填写时使用上方默认处理。失效出口请在对应行中修正。' : ((RULE_BULK_HINT[t] || '每行一条 TYPE,内容,ACTION。') + ' 也可粘贴混合类型的完整规则。'))
-      : (t === 'final'
-          ? '处理未命中的流量，无需填写匹配内容'
-          : (t === 'geoip'
-              ? RULE_GEOIP_HINT
-              : (RULE_PATTERN_HINT[t] ? ('示例：' + RULE_PATTERN_HINT[t]) : '')));
+    if (RULE_EDIT_GROUP !== null) {
+      hint.textContent = '整组编辑时每行填写 TYPE,内容,ACTION，设备规则保留 SOURCE,来源, 前缀。未填写 ACTION 时使用上方默认处理。遇到不支持的规则会停止替换，原分组保持不变。';
+    } else if (RULE_IMPORT_MODE) {
+      hint.textContent = '下方是待追加的规则。每行已写明出口。如需更换出口，请选择后重新读取链接，或直接修改各行。';
+    } else if (bulk) {
+      hint.textContent = (RULE_BULK_HINT[t] || '每行一条 TYPE,内容,ACTION。') +
+        (t === 'dst-port' || t === 'domain-set' ? '' : ' 也可每行填一个值。') + ' 可粘贴混合类型的完整规则。';
+    } else {
+      hint.textContent = t === 'final' ? '处理未命中的流量，无需填写匹配内容'
+        : RULE_SINGLE_HINT[t] || (RULE_PATTERN_HINT[t] ? ('示例：' + RULE_PATTERN_HINT[t]) : '');
+    }
   }
   // Keep the fallback action editable even when editing a mixed-type group.
   srElement('rule-default-fields').hidden = false;
@@ -2981,7 +3051,6 @@ function ruleTypeChanged() {
   srElement('rule-target').parentElement.hidden = false;
   srElement('rule-target-label').textContent = RULE_IMPORT_MODE ? '导入出口（默认代理、指定节点或节点组）' : RULE_EDIT_GROUP !== null ? '默认处理（未填写 ACTION 时使用）' : '处理方式';
   srElement('rule-source').disabled = RULE_EDIT_GROUP !== null;
-  if(RULE_IMPORT_MODE && hint)hint.textContent='下方是待追加的规则。每行已写明出口；如需更换导入出口，请选择后重新读取链接，或直接修改各行。';
   var dup = srElement('rule-dup');
   if (dup && dup.parentElement) dup.parentElement.style.display = bulk ? '' : 'none';
 }
@@ -2989,7 +3058,7 @@ var RULE_SELECTED_GROUP = null, RULE_LOCAL_GROUPS = [], RULE_WORKSPACE_MODE = 'l
 var RULE_ADD_BASELINE = null, RULE_ROW_BASELINE = null;
 var RULE_PRESET_GROUP = null;
 var RULE_IMPORT_MODE = false, RULE_IMPORT_PENDING = false, RULE_IMPORT_GENERATION = 0;
-var ruleImportCache = null;
+var ruleImportCache = null, ruleImportSkipped = '';
 function saveBuiltinRoute(target) {
   if(ruleWorkspaceLocked() || !SR_STATE.builtinRoute)return;
   if(!confirm('修改内置国内 / 局域网的处理方式？')){renderRules(false);return;}
@@ -3050,7 +3119,7 @@ function syncRuleWorkspace() {
   srElement('rule-list-panel').hidden=!srElement('rule-create-menu').hidden || RULE_ADD_BASELINE!==null || RULE_ROW_BASELINE!==null || RULE_PRESET_GROUP!==null;
   ['rule-add-panel','rule-edit-panel'].forEach(function(id){var el=srElement(id);if(el.querySelectorAll)Array.prototype.forEach.call(el.querySelectorAll('input,select,textarea,button'),function(input){input.disabled=locked;});});
   if(!locked){ruleTypeChanged();editRuleTypeChanged();}
-  srElement('rule-import-fetch').disabled=locked || RULE_IMPORT_PENDING;
+  syncRuleImportButtons();
   if(RULE_PRESET_GROUP!==null)renderRulePreset();
 }
 function changeRuleGroup(key,scope) {
@@ -3141,6 +3210,23 @@ function startRuleAddition(method) {
   srElement(importing?'rule-import-url':'rule-type').focus();
 }
 function startRuleImport() {startRuleAddition('url');}
+function syncRuleImportButtons() {
+  var disabled=ruleWorkspaceLocked() || RULE_IMPORT_PENDING;
+  srElement('rule-import-fetch').disabled=disabled;
+  srElement('rule-bulk-preview').disabled=disabled;
+  srElement('rule-bulk-preview').textContent=RULE_IMPORT_PENDING?'正在读取规则…':'预览规则';
+}
+function cachedRulePreview(d) {
+  return typeof d.preview_token === 'string' && /^[0-9a-f]{96}$/.test(d.preview_token)
+    ? {token:d.preview_token, text:d.text} : null;
+}
+function skippedRuleCounts(d) {
+  return Object.keys(d.skipped||{}).map(function(kind){return kind+' × '+d.skipped[kind];}).join('、');
+}
+function skippedRuleMessage(d) {
+  var counts=skippedRuleCounts(d);
+  return counts?'已跳过以下规则：'+counts+'。':'';
+}
 function fetchRuleList() {
   if(!RULE_IMPORT_MODE || ruleWorkspaceLocked() || RULE_IMPORT_PENDING)return;
   var url=srElement('rule-import-url').value.trim();
@@ -3148,22 +3234,21 @@ function fetchRuleList() {
   catch(e){srShowMsg('请填写有效的 HTTP 或 HTTPS 规则列表链接。','err');return;}
   if(srElement('rule-batch').value.trim() && !confirm('重新读取会替换下方待导入内容，已保存的规则保持不变。继续？'))return;
   var generation=++RULE_IMPORT_GENERATION,draft=ruleEditorSnapshot();
-  RULE_IMPORT_PENDING=true;srElement('rule-import-fetch').disabled=true;
+  RULE_IMPORT_PENDING=true;syncRuleImportButtons();
   srElement('rule-import-state').textContent='正在读取规则链接…';
   function finish(d) {
     if(generation!==RULE_IMPORT_GENERATION || !RULE_IMPORT_MODE)return;
-    RULE_IMPORT_PENDING=false;srElement('rule-import-fetch').disabled=ruleWorkspaceLocked();
+    RULE_IMPORT_PENDING=false;syncRuleImportButtons();
     if(draft!==ruleEditorSnapshot()) {srElement('rule-import-state').textContent='读取期间内容或出口已变化，未覆盖草稿；请重新读取。';return;}
     if(!d || d.ok===false || typeof d.text!=='string' || !d.text.trim()) {srElement('rule-import-state').textContent=d&&(d.msg||d.error_message)||'读取失败，请检查链接后重试；现有规则未改变。';return;}
     var editor = srElement('rule-batch');
     editor.value = d.text;
-    ruleImportCache = typeof d.preview_token === 'string' && /^[0-9a-f]{96}$/.test(d.preview_token)
-      ? {token:d.preview_token, text:editor.value} : null;
+    ruleImportCache = cachedRulePreview(d);
     editor.focus();
     editor.selectionStart = editor.selectionEnd = 0;
     editor.scrollTop = 0;
-    var skipped=Object.keys(d.skipped||{}).map(function(kind){return kind+' × '+d.skipped[kind];});
-    srElement('rule-import-state').textContent='已读取 '+Number(d.count||0)+' 条待导入规则。'+(d.packed_domains?'域名集合共包含 '+Number(d.packed_domains)+' 个域名。':'')+(skipped.length?'已跳过不支持的类型：'+skipped.join('、')+'。':'')+'请检查预览后确认添加。';
+    ruleImportSkipped=skippedRuleMessage(d);
+    srElement('rule-import-state').textContent='已读取 '+Number(d.count||0)+' 条待导入规则。'+(d.packed_domains?'域名集合共包含 '+Number(d.packed_domains)+' 个域名。':'') + ruleImportSkipped + '请检查预览后确认添加。';
     previewRuleChanges();
   }
   srApi('fetch_rule_list',{url:url,cache_preview:true,target:srElement('rule-target').value,group:RULE_SELECTED_GROUP},finish,finish,40000);
@@ -3967,7 +4052,7 @@ function resetRuleEditor() {
   RULE_OPTIONS_OPEN=false;
   closeRuleCreateMenu();srElement('rule-group-creator').hidden=true;
   RULE_EDIT_GROUP=null;RULE_EDIT_REVISION=null;RULE_EDIT_ROW=null;RULE_ADD_BASELINE=null;RULE_ROW_BASELINE=null;RULE_WORKSPACE_MODE='list';
-  ruleImportCache=null;
+  ruleImportCache=null;ruleImportSkipped='';rulePreviewSnapshot=null;
   RULE_IMPORT_MODE=false;RULE_IMPORT_PENDING=false;RULE_IMPORT_GENERATION++;RULE_PRESET_GROUP=null;renderRuleAddMethod('manual');
   srElement('rule-import-panel').hidden=true;srElement('rule-import-url').value='';srElement('rule-import-state').textContent='';
   srElement('rule-add-panel').hidden=true;srElement('rule-edit-panel').hidden=true;
@@ -3983,7 +4068,56 @@ function readRulePriority(id) {
   if (!/^-?\d+$/.test(text)) return false;
   var value=Number(text); return Number.isInteger(value) && value>=-2147483648 && value<=2147483647 ? value : false;
 }
+// A full document and a pasted list of Clash selectors use the same
+// read-only parser as a link. Preserve native comments and device scopes.
+function isClashRuleYaml(text) {
+  var first=text.match(/^[ \t\uFEFF]*([^\s#].*)/m);
+  return !!(first && /^(?:-\s|---(?:\s|$)|\[|\{)/.test(first[1])) ||
+    /^[ \t\uFEFF]*["']?(?:payload|rules)["']?[ \t]*:/m.test(text);
+}
+function isPastedClashList(text) {
+  if(RULE_IMPORT_MODE || RULE_EDIT_GROUP!==null)return false;
+  var found=false;
+  var valid=text.split(/\r?\n/).every(function(raw) {
+    var line=raw.trim();
+    if(!line || /^(?:;|\/\/)/.test(line))return true;
+    if(line[0]==='#')return !/^#+\s*@group/i.test(line);
+    if(line.includes('#') || /^SOURCE\s*,/i.test(line) || !/^[A-Z][A-Z0-9-]{2,}\s*,/.test(line))return false;
+    found=true;
+    return true;
+  });
+  return valid && found;
+}
+function previewPastedRuleList() {
+  // Reuse the append-only token only where it preserves the selected
+  // duplicate policy, group and device scope.
+  var group=srElement('rule-group').value.trim();
+  var cache=RULE_EDIT_GROUP===null && !!group && !srElement('rule-source').value.trim() &&
+    (RULE_IMPORT_MODE || srElement('rule-dup').value!=='replace');
+  var generation=++RULE_IMPORT_GENERATION,draft=ruleEditorSnapshot();
+  RULE_IMPORT_PENDING=true;syncRuleImportButtons();
+  function finish(d) {
+    if(generation!==RULE_IMPORT_GENERATION)return;
+    RULE_IMPORT_PENDING=false;syncRuleImportButtons();
+    if(draft!==ruleEditorSnapshot()){srShowMsg('编辑内容已变化，请重新预览。','err');return;}
+    if(!d || d.ok!==true || typeof d.text!=='string' || !d.text.trim()){
+      srShowMsg(d&&(d.msg||d.error_message)||'无法解析规则，草稿已保留。','err');return;
+    }
+    if(RULE_EDIT_GROUP!==null && Object.keys(d.skipped||{}).length){
+      srShowMsg('整组替换不能跳过规则（'+skippedRuleCounts(d)+'）。请修正后再试，原分组保持不变。','err');return;
+    }
+    showRulePreview(true,d.text,d,cache ? cachedRulePreview(d) : null);
+  }
+  srApi('preview_rule_list',{
+    text:srElement('rule-batch').value,target:srElement('rule-target').value,group:group,cache_preview:cache
+  },finish,finish,60000,function(percent) {
+    if(generation===RULE_IMPORT_GENERATION && RULE_IMPORT_PENDING)
+      srElement('rule-bulk-preview').textContent=percent<100?'正在上传 '+percent+'%':'正在解析规则…';
+  });
+}
 function previewRuleChanges() {
+  if(RULE_IMPORT_PENDING)return;
+  rulePreviewSnapshot=null;
   if (readRulePriority('rule-priority') === false) {srShowMsg('优先级必须是有效的整数。','err');return;}
 
   var bulk = RULE_EDIT_GROUP !== null || srElement('rule-entry-mode').value === 'bulk';
@@ -3993,7 +4127,16 @@ function previewRuleChanges() {
     srElement(bulk ? 'rule-batch' : 'rule-pattern').focus();
     return;
   }
-  rulePreviewSnapshot = ruleEditorSnapshot();
+  if(bulk && (isClashRuleYaml(text) || isPastedClashList(text))) {previewPastedRuleList();return;}
+  if(bulk && /^[ \t]*["']?(?:proxies|proxy-groups|proxy-providers|rule-providers|mixed-port|secret|password|authentication)["']?[ \t]*:/mi.test(text)){
+    srShowMsg('未找到 rules 或 payload，请仅粘贴规则。','err');return;
+  }
+  showRulePreview(bulk,text,null);
+}
+function showRulePreview(bulk,text,pastedPreview,cache) {
+  // The draft guards against edits and stays in the editor. Only the
+  // normalized rule lines from an import preview may be sent for saving.
+  rulePreviewSnapshot = {draft:ruleEditorSnapshot(), normalizedText:pastedPreview ? text : null, cache:cache};
   srElement('rule-preview-title').textContent = RULE_EDIT_GROUP !== null ? '确认替换整个分组' : '确认添加规则';
   srElement('rule-preview-apply').textContent = RULE_EDIT_GROUP !== null ? '保存整组修改' : RULE_IMPORT_MODE ? '添加这 '+text.split(/\r?\n/).filter(function(line){return line.trim() && !/^\s*[#;]/.test(line);}).length+' 条规则' : '添加到「'+(RULE_SELECTED_GROUP||'未分组')+'」';
   // The editor retains every member for inspection and submission. Keep the
@@ -4003,17 +4146,22 @@ function previewRuleChanges() {
     return '域名集合（'+members.length+' 个域名） '+members.slice(0,2).join('、')+(members.length>2?' 等':'')+' → '+target;
   });
   srElement('rule-preview-text').textContent = display || 'MATCH,' + srElement('rule-target').value.toUpperCase();
-  srElement('rule-preview-summary').textContent = '分组：' + (srElement('rule-group').value.trim() || '未分组') + (RULE_EDIT_GROUP !== null ? '。这会替换整个分组，并将其集中到首次出现的位置；未修改规则的启用状态和优先级会保留。' : '。类型：' + (RULE_IMPORT_MODE ? '链接规则，以每行类型与出口为准' : RULE_TYPE_LABEL[srElement('rule-type').value] || '混合') + '；默认处理：' + (RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value) + (RULE_IMPORT_MODE ? '。' : '。现有规则按所选重复处理方式保留或替换。'));
+  srElement('rule-preview-summary').textContent = '分组：' + (srElement('rule-group').value.trim() || '未分组') + (RULE_EDIT_GROUP !== null ? '。这会替换整个分组，并将其集中到首次出现的位置；未修改规则的启用状态和优先级会保留。' : '。类型：' + (pastedPreview ? 'Clash 规则' : RULE_IMPORT_MODE ? '链接规则，以每行类型与出口为准' : RULE_TYPE_LABEL[srElement('rule-type').value] || '混合') + '；默认处理：' + (RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value) + (RULE_IMPORT_MODE ? '。' : '。现有规则按所选重复处理方式保留或替换。'));
   srElement('rule-preview-summary').textContent += ' 优先级：'+(readRulePriority('rule-priority') === null ? (RULE_EDIT_GROUP !== null ? '保留原值，新规则沿用分组优先级' : '保留原值，新规则为 0') : readRulePriority('rule-priority'))+'（数字越大越先匹配）。';
   srElement('rule-preview-summary').textContent += ' 来源：'+(RULE_EDIT_GROUP !== null ? '保留每行 SOURCE 或原分组来源' : srElement('rule-source').value.trim() || (RULE_IMPORT_MODE?'由组绑定决定':'按组绑定、规则来源或兜底设置生效'))+'。';
   if (RULE_EDIT_GROUP !== null) srElement('rule-preview-summary').textContent += ' 未填写 ACTION 的行默认处理：'+(RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value)+'。';
   if(RULE_IMPORT_MODE)srElement('rule-preview-summary').textContent+=' 本次追加到当前组；当前组内同类型、匹配内容和来源的已有规则跳过，不替换现有规则。';
+  if(pastedPreview)srElement('rule-preview-summary').textContent+=' 共 '+Number(pastedPreview.count)+' 条可导入规则。'+skippedRuleMessage(pastedPreview);
+  else if(RULE_IMPORT_MODE)srElement('rule-preview-summary').textContent+=ruleImportSkipped;
   srElement('rule-preview-effect').textContent = bulk ? '保存后热加载，新连接使用更新后的规则。' : '运行中的服务会重启以应用规则，可能短暂影响连接。';
   srElement('rule-preview-dialog').showModal();
 }
 function applyRulePreview() {
-  if (rulePreviewSnapshot !== ruleEditorSnapshot()) { srShowMsg('编辑内容已变化，请重新预览。','err'); srElement('rule-preview-dialog').close(); return; }
-  srElement('rule-preview-dialog').close(); addRule();
+  var preview=rulePreviewSnapshot;
+  rulePreviewSnapshot=null;
+  srElement('rule-preview-dialog').close();
+  if (!preview || preview.draft !== ruleEditorSnapshot()) { srShowMsg('编辑内容已变化，请重新预览。','err'); return; }
+  addRule(preview.normalizedText,preview.cache);
 }
 var RULE_EDIT_GROUP = null;
 var RULE_EDIT_REVISION = null;
@@ -4039,6 +4187,7 @@ function editRuleGroup(enc) {
   function clashLine(r) {
     var T = {
       'domain': 'DOMAIN', 'domain-suffix': 'DOMAIN-SUFFIX', 'domain-keyword': 'DOMAIN-KEYWORD',
+      'domain-wildcard': 'DOMAIN-WILDCARD', 'domain-pattern': 'DOMAIN-PATTERN',
       'ip-cidr': 'IP-CIDR', 'geoip': 'GEOIP', 'dst-port': 'DST-PORT', 'port': 'DST-PORT',
       'match': 'MATCH', 'final': 'MATCH'
     };
@@ -4054,7 +4203,7 @@ function editRuleGroup(enc) {
   srElement('rule-pattern').value = '';
   RULE_ADD_BASELINE=ruleEditorSnapshot();renderRules(false);
 }
-function addRule() {
+function addRule(normalizedText,pastedCache) {
   var priority = readRulePriority('rule-priority');
   if (priority === false) {srShowMsg('优先级必须是有效的整数。','err');return;}
   function withPriority(data) {if(priority !== null)data.priority=priority;if(RULE_EDIT_GROUP === null && srElement('rule-source').value.trim())data.source=srElement('rule-source').value.trim();return data;}
@@ -4064,7 +4213,7 @@ function addRule() {
   var replace = srElement('rule-dup').value === 'replace';
   if (RULE_EDIT_GROUP !== null) {
     if (!grp && RULE_EDIT_GROUP) { srShowMsg('请输入分组名称', 'err'); return; }
-    var editText = srElement('rule-batch').value.trim();
+    var editText = (normalizedText || srElement('rule-batch').value).trim();
     if (t !== 'final' && !editText) { srShowMsg('请输入至少一条规则，每行一条。', 'err'); return; }
     var oldGroup = RULE_EDIT_GROUP, draft = ruleEditorSnapshot();
     ruleApi('replace_rule_group', withPriority({
@@ -4079,10 +4228,10 @@ function addRule() {
   }
   if (RULE_SELECTED_GROUP === null) { srShowMsg('请先选择或新建分组。', 'err'); return; }
   if (srElement('rule-entry-mode').value === 'bulk') {
-    var text = srElement('rule-batch').value, batchDraft=ruleEditorSnapshot();
+    var text = normalizedText || srElement('rule-batch').value, batchDraft=ruleEditorSnapshot();
     if (!text.trim()) { srShowMsg('请输入至少一条规则，每行一条。', 'err'); return; }
-    var cached = RULE_IMPORT_MODE && ruleImportCache && text === ruleImportCache.text ? ruleImportCache : null;
-    var body = withPriority({ destinations_only:true, target:g, group:grp, rule_type:t, replace:RULE_IMPORT_MODE ? false : replace, group_only:RULE_IMPORT_MODE });
+    var cached = pastedCache || (RULE_IMPORT_MODE && ruleImportCache && text === ruleImportCache.text ? ruleImportCache : null);
+    var body = withPriority({ destinations_only:true, target:g, group:grp, rule_type:t, replace:RULE_IMPORT_MODE ? false : replace, group_only:RULE_IMPORT_MODE || !!cached });
     if (cached) body.preview_token = cached.token;
     else body.text = text;
     ruleApi('batch_add_rules', body, function (d) {
@@ -4152,8 +4301,7 @@ function srDownloadConfig() {
   srApi('config', null, function (d) {
     if (d.ok === false || typeof d.config_base64 !== 'string') { failed(d); return; }
     try {
-      var binary = atob(d.config_base64);
-      var bytes = Uint8Array.from(binary, function (ch) { return ch.charCodeAt(0); });
+      var bytes = srBase64Bytes(d.config_base64);
       var url = URL.createObjectURL(new Blob([bytes], {type:'application/yaml'}));
       var link = document.createElement('a');
       link.href = url;
@@ -4163,19 +4311,13 @@ function srDownloadConfig() {
       finally { link.remove(); setTimeout(function () { URL.revokeObjectURL(url); }, 1000); }
       button.disabled = false;
     } catch (e) { failed(); }
-  }, failed);
-}
-function srConfigFits(base64Length) {
-  var envelope = JSON.stringify({config:'', expected_revision:savedConfigRevision});
-  if (base64Length + envelope.length <= srRequestBodyLimit('save_config')) return true;
-  srShowMsg('配置过大，编码后的保存请求超过 8 MiB。', 'err');
-  return false;
+  }, failed, 60000);
 }
 async function srImportConfig(input) {
   var file = input.files[0];
   input.value = '';
   if (!file || savedConfigText === null || configSaving) return;
-  if (!srConfigFits(4 * Math.ceil(file.size / 3))) return;
+  if (file.size > srRequestBodyLimit('save_config')) { srShowMsg('配置文件超过 8 MiB，请缩小后重试。', 'err'); return; }
   var editor = srElement('config-text'), before = editor.value;
   var generation = ++configReadGeneration;
   var text;
@@ -4188,6 +4330,16 @@ async function srImportConfig(input) {
   }
   if (generation !== configReadGeneration) return;
   if (!text.trim()) { srShowMsg('配置文件为空。', 'err'); return; }
+  // When only the compressed form can fit, verify it before replacing a draft.
+  var envelope = JSON.stringify({config:'', expected_revision:savedConfigRevision});
+  if (4 * Math.ceil(file.size / 3) + envelope.length > srRequestBodyLimit('save_config')) {
+    try { await srFileBody('save_config', text, savedConfigRevision); }
+    catch (error) {
+      if (generation === configReadGeneration) srShowMsg(error.message, 'err');
+      return;
+    }
+    if (generation !== configReadGeneration) return;
+  }
   if (editor.value !== before) { srShowMsg('读取文件期间已有新修改，请重新选择文件。', 'info'); return; }
   if (before !== savedConfigText && !confirm('用导入文件替换编辑框中未保存的修改？')) return;
   editor.value = text;
@@ -4216,23 +4368,32 @@ function srLoadConfig() {
     if (generation !== configReadGeneration) return;
     if (d.ok === false || typeof d.config_base64 !== 'string') { failed(d); return; }
     if (el.value !== before) { srShowMsg('加载期间已有新修改，未覆盖编辑内容；如需替换请重新加载。', 'info'); return; }
+    try { el.value = new TextDecoder('utf-8', {fatal:true}).decode(srBase64Bytes(d.config_base64)); }
+    catch (e) { failed({msg:'配置解码失败，请重新加载或下载原文件检查。'}); return; }
     savedConfigRevision = d.revision;
-    el.value = b64utf8(d.config_base64); savedConfigText = el.value; el.disabled = false; configEdited();
-  }, failed);
+    savedConfigText = el.value; el.disabled = false; configEdited();
+  }, failed, 60000);
 }
-function srSaveConfig() {
+async function srSaveConfig() {
   if (configSaving) return;
   if (savedConfigText === null) { srShowMsg('请先加载现有配置，再编辑保存。','err'); return; }
   var text = srElement('config-text').value;
   if (text === savedConfigText) return;
-  var encoded = utf8b64(text);
-  if (!srConfigFits(encoded.length)) return;
   // Reads begun before this write are no longer an authoritative snapshot.
   ++configReadGeneration;
   configSaving = true; configEdited();
-  srElement('config-state').textContent = '正在校验并保存…';
   function done() { configSaving = false; configEdited(); }
-  srApi('save_config', { config: encoded, expected_revision: savedConfigRevision }, function (d) {
+  srElement('config-state').textContent = '正在准备配置…';
+  var data;
+  try { data = await srFileBody('save_config', text, savedConfigRevision); }
+  catch (error) {
+    done();
+    srElement('config-state').textContent = error.message;
+    srShowMsg(error.message, 'err');
+    return;
+  }
+  srElement('config-state').textContent = '正在校验并保存…';
+  srApi('save_config', data, function (d) {
     if (d.ok !== false || d.saved) {
       savedConfigText = text;
       savedConfigRevision = d.revision;
@@ -4245,14 +4406,20 @@ function srSaveConfig() {
     done();
     if (d.ok === false) srElement('config-state').textContent = d.msg || '保存失败，请检查配置。';
     toastResp(d); setTimeout(refreshStatus, 800);
-  }, function () {
+  }, function (error) {
     done();
+    if (error && error.staging) {
+      srElement('config-state').textContent = '上传中断，配置尚未提交。草稿已保留，请重试。';
+      return;
+    }
     SR_STATE.statusKnown = false; renderChrome();
     var message = '保存请求未完成，可能超时或暂时无法连接路由器管理接口；保存结果未确认。请保留草稿，通过路由器局域网 IP 检查连接，恢复后重新加载核对，勿重复保存。';
     srElement('config-state').textContent = message;
     srElement('status-freshness').textContent = message;
     srShowMsg(message, 'err');
-  }, 60000);
+  }, 120000, function (percent) {
+    srElement('config-state').textContent = percent < 100 ? '正在上传配置 ' + percent + '%' : '正在校验并保存…';
+  });
 }
 window.addEventListener('beforeunload', function (event) {
   if (dnsPolicyDirty || ruleWorkspaceDirty() || srElement('config-text').value !== (savedConfigText === null ? '' : savedConfigText)) { event.preventDefault(); event.returnValue = ''; }

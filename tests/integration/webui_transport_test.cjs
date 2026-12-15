@@ -11,9 +11,9 @@ class XHR {
   reply(status, body) { this.status = status; this.responseText = body; this.onload(); }
 }
 const context = vm.createContext({XMLHttpRequest: XHR, Math, Date, JSON, Uint8Array,
-  window: {crypto: webcrypto}, TextEncoder, btoa, location: {hostname: 'router'}, srShowMsg() {},
+  window: {crypto: webcrypto}, TextEncoder, TextDecoder, atob, btoa, location: {hostname: 'router'}, srShowMsg() {},
   setTimeout() { throw Error('unexpected retry'); }});
-vm.runInContext(source.slice(source.indexOf('var TRANSPORT ='), source.indexOf('function b64utf8')) + source.slice(source.indexOf('function utf8b64'),source.indexOf('function srEsc')), context);
+vm.runInContext(source.slice(source.indexOf('var TRANSPORT ='), source.indexOf('function srEsc')), context);
 const messages = [], probeResults = [];
 context.srShowMsg = message => messages.push(message);
 context.probeTransport(() => probeResults.push(context.TRANSPORT));
@@ -154,51 +154,51 @@ for (const [action,payload] of [
 }
 console.log('PASS: rule and config requests are staged in order before commit');
 
-const configElements = {};
-const configRequests = [];
-let beforeUnload, catalogRefreshes = 0;
-const config = vm.createContext({
-  srElement: id => configElements[id] ||= { value: '' },
-  srApi: (...args) => configRequests.push(args), srRequestBodyLimit: context.srRequestBodyLimit,
-  b64utf8: value => Buffer.from(value, 'base64').toString(),
-  utf8b64: value => Buffer.from(value).toString('base64'),
-  window: { addEventListener: (_, callback) => { beforeUnload = callback; } },
-  ruleWorkspaceDirty: () => false, dnsPolicyDirty: false, SR_PAGE_LOADED: {network:true}, SR_STATE: {page:'config'},
-  refreshNodeCatalogs() { catalogRefreshes++; },
-  srShowMsg() {}, toastResp() {}, setTimeout() {}, refreshStatus() {}
-});
-vm.runInContext(source.slice(source.indexOf('var savedConfigText'), source.indexOf('function srCheckUpdate()')), config);
-config.srLoadConfig();
-configRequests.shift()[2]({ok: false, msg: '读取失败'});
-assert.equal(configElements['config-state'].textContent, '读取失败');
-config.srLoadConfig();
-configRequests.shift()[2]({config_base64: Buffer.from('first').toString('base64'), revision: 'r1'});
-config.srSaveConfig();
-assert.equal(configRequests.length, 0, 'unchanged save cannot restart a service');
-const editor = configElements['config-text'];
-editor.value = 'draft';
-config.configEdited();
-config.srSaveConfig();
-const staleSave = configRequests.shift();
-assert.equal(staleSave[1].expected_revision, 'r1');
-staleSave[2]({ok: false, msg: '配置已被其他操作更新'});
-assert.equal(editor.value, 'draft');
-assert.equal(config.savedConfigText, 'first');
-assert.equal(catalogRefreshes, 0, 'rejected edits do not invalidate saved data');
-config.srSaveConfig();
-configRequests.shift()[2]({ok: false, saved: true, revision: 'r2', msg: '服务重启失败'});
-assert.equal(config.savedConfigRevision, 'r2');
-assert.equal(config.savedConfigText, 'draft');
-assert.equal(catalogRefreshes, 1, 'persisted configuration invalidates node, group and subscription catalogs even after apply failure');
-assert.equal(config.SR_PAGE_LOADED.network, false);
-assert.match(configElements['config-state'].textContent, /重启失败/);
-config.dnsPolicyDirty = true;
-let prevented = false;
-beforeUnload({preventDefault() { prevented = true; }});
-assert.equal(prevented, true, 'unloading the page protects unsaved DNS edits');
-console.log('PASS: config read errors, no-op save, stale revisions, apply failure and DNS draft protection');
-
 async function testConfigFiles() {
+  const configElements = {};
+  const configRequests = [];
+  let beforeUnload, catalogRefreshes = 0;
+  const config = vm.createContext({
+    srElement: id => configElements[id] ||= { value: '' },
+    srApi: (...args) => configRequests.push(args), srRequestBodyLimit: context.srRequestBodyLimit,
+    TextDecoder, srBase64Bytes: context.srBase64Bytes,
+    srFileBody: context.srFileBody,
+    window: { addEventListener: (_, callback) => { beforeUnload = callback; } },
+    ruleWorkspaceDirty: () => false, dnsPolicyDirty: false, SR_PAGE_LOADED: {network:true}, SR_STATE: {page:'config'},
+    refreshNodeCatalogs() { catalogRefreshes++; },
+    srShowMsg() {}, toastResp() {}, setTimeout() {}, refreshStatus() {}
+  });
+  vm.runInContext(source.slice(source.indexOf('var savedConfigText'), source.indexOf('function srCheckUpdate()')), config);
+  config.srLoadConfig();
+  configRequests.shift()[2]({ok: false, msg: '读取失败'});
+  assert.equal(configElements['config-state'].textContent, '读取失败');
+  config.srLoadConfig();
+  configRequests.shift()[2]({config_base64: Buffer.from('first').toString('base64'), revision: 'r1'});
+  await config.srSaveConfig();
+  assert.equal(configRequests.length, 0, 'unchanged save cannot restart a service');
+  const editor = configElements['config-text'];
+  editor.value = 'draft';
+  config.configEdited();
+  await config.srSaveConfig();
+  const staleSave = configRequests.shift();
+  assert.equal(staleSave[1].expected_revision, 'r1');
+  staleSave[2]({ok: false, msg: '配置已被其他操作更新'});
+  assert.equal(editor.value, 'draft');
+  assert.equal(config.savedConfigText, 'first');
+  assert.equal(catalogRefreshes, 0, 'rejected edits do not invalidate saved data');
+  await config.srSaveConfig();
+  configRequests.shift()[2]({ok: false, saved: true, revision: 'r2', msg: '服务重启失败'});
+  assert.equal(config.savedConfigRevision, 'r2');
+  assert.equal(config.savedConfigText, 'draft');
+  assert.equal(catalogRefreshes, 1, 'persisted configuration invalidates node, group and subscription catalogs even after apply failure');
+  assert.equal(config.SR_PAGE_LOADED.network, false);
+  assert.match(configElements['config-state'].textContent, /重启失败/);
+  config.dnsPolicyDirty = true;
+  let prevented = false;
+  beforeUnload({preventDefault() { prevented = true; }});
+  assert.equal(prevented, true, 'unloading the page protects unsaved DNS edits');
+  console.log('PASS: config read errors, no-op save, stale revisions, apply failure and DNS draft protection');
+
   const routerBytes = Buffer.from('\uFEFF# 节点\r\nnodes: []\r\n');
   const notices = [];
   let blob, downloaded, revoked;
@@ -225,7 +225,7 @@ async function testConfigFiles() {
   assert.equal(input.value, '');
   assert.equal(editor.value, 'local edits');
   config.confirm = () => true;
-  for (const file of [new Blob([]), new Blob([Uint8Array.of(0xff)]), {size:6*1024*1024}]) {
+  for (const file of [new Blob([]), new Blob([Uint8Array.of(0xff)]), {size:8*1024*1024+1}]) {
     await config.srImportConfig({files:[file]});
     assert.equal(editor.value, 'local edits');
   }
@@ -241,7 +241,7 @@ async function testConfigFiles() {
   await config.srImportConfig(input);
   assert.equal(editor.value, '# 节点\r\nnodes: []\r\n');
   assert.equal(configRequests.length, 0);
-  config.srSaveConfig();
+  await config.srSaveConfig();
   const [saveAction, body, restoreSmall] = configRequests.shift();
   assert.equal(saveAction, 'save_config');
   assert.equal(body.expected_revision, 'r2');
@@ -255,10 +255,84 @@ async function testConfigFiles() {
   assert.deepEqual(Buffer.from(await blob.arrayBuffer()), large);
   await config.srImportConfig({files:[blob],value:'selected'});
   assert.equal(editor.value, large.toString());
-  config.srSaveConfig();
-  const restore=configRequests.shift();
-  assert.equal(restore[0], 'save_config');
-  assert.deepEqual(Buffer.from(restore[1].config,'base64'), large);
+  // Legacy browsers retain the original wire format, including size checks.
+  const plain = await context.srFileBody('save_config', editor.value, 'small');
+  assert.deepEqual(Buffer.from(plain.config, 'base64'), large);
+  const oversizedPlain = new Blob(['x'.repeat(6*1024*1024)]);
+  await config.srImportConfig({files:[oversizedPlain]});
+  assert.match(notices.at(-1), /8 MiB/);
+  assert.equal(editor.value, large.toString(), 'an unuploadable import cannot replace a draft');
+  Object.assign(context, {CompressionStream, Response, Blob});
+  const saving = config.srSaveConfig();
+  assert.equal(config.configSaving, true, 'lock before asynchronous compression');
+  await config.srSaveConfig();
+  editor.value = 'newer draft';
+  await saving;
+  assert.equal(configRequests.length, 1);
+  const [operation, data, complete, , , progress] = configRequests.shift();
+  assert.equal(operation, 'save_config');
+  assert.equal(data.expected_revision, 'small');
+  assert.equal(data.config, undefined);
+  const {gunzipSync} = require('node:zlib');
+  assert.deepEqual(gunzipSync(Buffer.from(data.file_gzip, 'base64')), large);
+
+  // Drive the real KSC sender. Lose a part ACK, then lose the commit ACK.
+  const reports = [], errors = [], retries = [];
+  context.setTimeout = fn => retries.push(fn);
+  context.apiKscRequest(operation, data, assert.fail, e => errors.push(e), 60000,
+    n => { progress(n); reports.push(n); });
+  let staged = '', parts = 0;
+  while (true) {
+    const xhr = requests.at(-1), packet = JSON.parse(xhr.body);
+    if (packet.params[0] === 'save_config') {
+      assert.equal(packet.params[2], String(staged.length));
+      xhr.ontimeout();
+      break;
+    }
+    assert.equal(packet.params[0], 'rpc_rule_part');
+    assert.equal(packet.params[2], String(staged.length));
+    assert.ok(xhr.timeout <= 10000);
+    if (parts === 1) {
+      xhr.ontimeout();
+      assert.equal(retries.length, 1);
+      retries.shift()();
+      const retry = JSON.parse(requests.at(-1).body);
+      assert.deepEqual(retry.params, packet.params);
+      assert.deepEqual(retry.fields, packet.fields);
+    }
+    const part = JSON.parse(requests.at(-1).body);
+    staged += Object.values(part.fields)[0];
+    requests.at(-1).reply(200, JSON.stringify({result:part.id}));
+    parts++;
+  }
+  const plainParts = Math.ceil(Buffer.from(JSON.stringify(plain)).toString('base64').length / 2048);
+  assert.ok(parts < plainParts / 10);
+  assert.deepEqual(JSON.parse(Buffer.from(staged, 'base64').toString()), {...data});
+  assert.equal(reports[0], 0);
+  assert.equal(reports.at(-1), 100);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].staging, false);
+  assert.equal(retries.length, 0, 'a commit is never replayed after timeout');
+  console.log('PASS: large config upload reduced from', plainParts, 'to', parts, 'parts, retries only staging');
+  complete({ok:true, saved:true, revision:'large'});
+  assert.equal(config.savedConfigText, large.toString());
+  assert.equal(editor.value, 'newer draft');
+  assert.equal(configElements['config-save'].disabled, false);
+
+  context.apiKscRequest(operation, data, assert.fail, e => errors.push(e));
+  for (let i = 0; i < 3; i++) {
+    assert.equal(JSON.parse(requests.at(-1).body).params[0], 'rpc_rule_part');
+    requests.at(-1).onerror();
+    if (i < 2) retries.shift()();
+  }
+  assert.equal(retries.length, 0);
+  assert.equal(errors.length, 2);
+  assert.equal(errors[1].staging, true);
+  const max = 'x'.repeat(8 * 1024 * 1024);
+  await config.srImportConfig({files:[new Blob([max])]});
+  assert.equal(editor.value.length, max.length);
+  assert.ok((await context.srFileBody('save_config', max, 'rev')).file_gzip);
+  await assert.rejects(context.srFileBody('save_config', max + 'x', 'rev'), /8 MiB/);
   console.log('PASS: file download, staged import, large rule backup restore, invalid files and concurrent edits');
 }
 testConfigFiles().catch(error => { console.error(error); process.exitCode = 1; });

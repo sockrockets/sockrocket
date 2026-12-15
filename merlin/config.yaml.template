@@ -130,17 +130,14 @@ dns_direct_domains:
   - "vivo.com.cn"
 
 # -- Health check --------------------------------------------------------------
-# Probe the active node and auto-switch on failure so a dead exit does not
-# leave the LAN stuck on a blackholed proxy path. At start the monitor runs two
-# quick probes (~3s apart) before settling into interval_secs, so a dead exit
-# after boot / TUN re-enable fails over within seconds.
+# Monitor the selected global node without changing it by default.
 health_check:
   enabled: true
   interval_secs: 60
-  # Keep the selected global node while it works. Each failed check is retried;
-  # require two consecutive failed rounds before looking for a replacement.
+  # With failover enabled, retry each failed check and require consecutive
+  # failed rounds. Recheck the selected node before switching.
   failure_threshold: 2
-  auto_switch: true
+  auto_switch: false
 
 # -- Routing rules -------------------------------------------------------------
 # Evaluation: higher `priority` first; equal priority keeps list order.

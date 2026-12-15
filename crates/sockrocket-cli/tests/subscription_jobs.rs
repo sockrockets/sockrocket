@@ -127,6 +127,65 @@ fn large_rule_backup_roundtrips_through_cgi() {
     assert_eq!(fs::read_to_string(path).unwrap(), yaml);
 }
 
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn compressed_upload_preserves_large_yaml_and_rejects_invalid_files_before_writing() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("config.yaml");
+    let initial = fs::read(&path).unwrap();
+    let revision = fixture.call("config", json!({}))["revision"].clone();
+    let mut yaml = initial.clone();
+    yaml.extend_from_slice("# 中文备注\r\ncustom_key: keep\n# ".as_bytes());
+    yaml.resize(8 * 1024 * 1024, b'x');
+    let compressed = gzip(&yaml);
+    let save = |data: &[u8], expected: &Value| {
+        fixture.call(
+            "save_config",
+            json!({"file_gzip":B64.encode(data), "expected_revision":expected}),
+        )
+    };
+    let mut oversized = yaml.clone();
+    oversized.push(b'x');
+    let mut corrupt = compressed.clone();
+    let crc = corrupt.len() - 8;
+    corrupt[crc] ^= 1;
+    for invalid in [
+        gzip(&oversized),
+        corrupt,
+        compressed[..compressed.len() - 1].to_vec(),
+        [compressed.as_slice(), b"extra"].concat(),
+        gzip(b"nodes: ["),
+        gzip(&[0xff]),
+    ] {
+        assert_eq!(save(&invalid, &revision)["ok"], false);
+        assert_eq!(fs::read(&path).unwrap(), initial);
+    }
+    let saved = save(&compressed, &revision);
+    assert_eq!(saved["saved"], true, "{saved}");
+    assert_eq!(fs::read(path.with_extension("yaml.bak")).unwrap(), initial);
+    assert_eq!(fs::read(&path).unwrap(), yaml);
+    assert_eq!(save(&gzip(&initial), &revision)["ok"], false);
+    assert_eq!(fs::read(&path).unwrap(), yaml);
+}
+
+#[test]
+fn compressed_node_import_uses_the_same_deduplication_as_plain_text() {
+    let fixture = Fixture::new();
+    let nodes = "[Proxy]\n东京 = trojan, node.example.invalid, 443, password=test-only\n";
+    let imported = fixture.call(
+        "import_nodes",
+        json!({"file_gzip":B64.encode(gzip(nodes.as_bytes()))}),
+    );
+    assert_eq!(imported["added"], 1, "{imported}");
+    let repeat = fixture.call("import_nodes", json!({"content":nodes}));
+    assert_eq!(repeat["duplicates"], 1, "{repeat}");
+}
+
 #[cfg(unix)]
 #[test]
 fn saved_nodes_are_available_while_apply_is_still_running() {

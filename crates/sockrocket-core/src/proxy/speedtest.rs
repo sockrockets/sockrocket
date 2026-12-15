@@ -389,17 +389,29 @@ async fn http_latency_probe(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTP probe timed out")))
 }
 
+/// Staggering targets saves requests. Its delay counts against the shared
+/// deadline, but only the actual HTTPS exchange contributes to the score.
+async fn timed_health_probe(
+    delay_ms: u64,
+    exchange: impl Future<Output = Result<()>>,
+) -> Result<u32> {
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+    let start = tokio::time::Instant::now();
+    exchange.await?;
+    Ok(start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32)
+}
+
 /// Health probes exercise destination TLS, with one deadline including connect.
 pub(crate) async fn https_health_probe(outbound: &SharedOutbound, seconds: u64) -> Result<u32> {
-    let start = tokio::time::Instant::now();
     let mut probes = tokio::task::JoinSet::new();
     for (i, host) in ["www.gstatic.com", "cp.cloudflare.com"]
         .into_iter()
         .enumerate()
     {
         let outbound = outbound.clone();
-        probes.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(i as u64 * 750)).await;
+        probes.spawn(timed_health_probe(i as u64 * 750, async move {
             let stream = outbound.connect(host, 443).await?;
             // Explicit HTTP/1.1: the response parser below does not speak HTTP/2.
             let config = crate::config::model::TlsConfig {
@@ -412,13 +424,13 @@ pub(crate) async fn https_health_probe(outbound: &SharedOutbound, seconds: u64) 
             let name = rustls_pki_types::ServerName::try_from(host.to_string())?;
             let stream = connector.connect(name, stream).await?;
             probe_response(Box::new(stream), host, "GET").await
-        });
+        }));
     }
     tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
         let mut last = anyhow::anyhow!("HTTPS health probe failed");
         while let Some(result) = probes.join_next().await {
             match result {
-                Ok(Ok(())) => return Ok(start.elapsed().as_millis().max(1) as u32),
+                Ok(Ok(ms)) => return Ok(ms),
                 Ok(Err(e)) => last = e,
                 Err(e) => last = e.into(),
             }
@@ -598,6 +610,20 @@ mod tests {
         let error = measure_tcp_latency(resolve, dial, 3).await.unwrap_err();
         assert_eq!(classify_probe_error(&error), ProbeFailureKind::Timeout);
         assert_eq!(start.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn https_score_excludes_fallback_start_delay() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let score = timed_health_probe(750, async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(score, 40);
+        assert_eq!(start.elapsed(), Duration::from_millis(790));
     }
 
     #[tokio::test(start_paused = true)]

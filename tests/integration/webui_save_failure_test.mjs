@@ -2,17 +2,17 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const page = fs.readFileSync(new URL('../../merlin/webui/sockrocket.asp', import.meta.url), 'utf8');
-const save = page.slice(page.indexOf('function srSaveConfig()'), page.indexOf("window.addEventListener('beforeunload'"));
+const save = page.slice(page.indexOf('async function srSaveConfig()'), page.indexOf("window.addEventListener('beforeunload'"));
 for (const error_code of ['timeout', 'network_error']) {
   const elements = new Map();
   const messages = [];
   const ctx = vm.createContext({
     configSaving:false, savedConfigText:'old', savedConfigRevision:'revision', configReadGeneration:0,
-    SR_STATE:{statusKnown:true}, utf8b64:s=>s, srConfigFits:()=>true, configEdited:()=>{}, renderChrome:()=>{},
+    SR_STATE:{statusKnown:true}, srFileBody:async()=>({config:'draft'}), configEdited:()=>{}, renderChrome:()=>{},
     srElement:name=>{if (!elements.has(name)) elements.set(name,{value:'new'}); return elements.get(name);},
     srApi:(_action,_body,_ok,fail)=>fail({error_code}), srShowMsg:message=>messages.push(message),
   });
-  vm.runInContext(save+'\nsrSaveConfig();',ctx);
+  await vm.runInContext(save+'\nsrSaveConfig();',ctx);
   assert.equal(ctx.savedConfigText,'old');
   assert.equal(ctx.configSaving,false);
   assert.equal(ctx.SR_STATE.statusKnown,false);

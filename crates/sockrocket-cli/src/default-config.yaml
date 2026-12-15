@@ -15,6 +15,6 @@ health_check:
   enabled: false
   interval_secs: 60
   failure_threshold: 2
-  auto_switch: true
+  auto_switch: false
 groups: []
 locale: en

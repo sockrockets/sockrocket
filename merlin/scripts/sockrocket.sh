@@ -174,19 +174,21 @@ do_softcenter_status() {
 }
 
 publish_web_page() {
-    local source="$SOCKROCKET_DIR/webui/sockrocket.asp" target="$1" pending
+    local source="$SOCKROCKET_DIR/webui/sockrocket.asp" target="$1" staging rc=1
     [ -s "$source" ] && [ ! -d "$target" ] || return 1
     mkdir -p "${target%/*}" || return 1
     if [ -f "$target" ] && cmp -s "$source" "$target" 2>/dev/null; then
         chmod 644 "$target"
         return
     fi
-    pending=$(mktemp "${target}.XXXXXX") || return 1
-    if cp "$source" "$pending" && chmod 644 "$pending" && mv -f "$pending" "$target"; then
-        return 0
+    # Some Merlin builds omit mktemp. Stage privately on the target filesystem.
+    staging="$target.install.$$"
+    (umask 077; mkdir "$staging") || return 1
+    if cp "$source" "$staging/page" && chmod 644 "$staging/page" && mv -f "$staging/page" "$target"; then
+        rc=0
     fi
-    rm -f "$pending"
-    return 1
+    rm -rf "$staging"
+    return "$rc"
 }
 
 publish_merlin_page() (

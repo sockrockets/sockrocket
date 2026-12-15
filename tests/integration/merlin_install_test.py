@@ -452,9 +452,14 @@ with tempfile.TemporaryDirectory(prefix='sockrocket-web-boot-') as directory:
     (root / 'koolshare/scripts').mkdir(parents=True)
     (root / 'koolshare/scripts/base.sh').touch()
     (root / 'softcenter_module_sockrocket_name').write_text('Sockrocket')
+    stale = root / 'koolshare/webs/Module_sockrocket.asp'
+    stale.parent.mkdir()
+    stale.write_text('old page')
+    os.link(stale, root / 'previous-page')
     restore = shell_function('publish_web_page', 'do_api_start')
     restore = re.sub(r'/tmp/var/wwwext|/www|/jffs|/koolshare', lambda match: str(root) + match[0], restore)
     script = '''
+mktemp() { return 127; }
 ensure_nat_hook() { :; }
 sync_softcenter_state() { :; }
 api_is_running() { return 0; }
@@ -475,4 +480,6 @@ dbus() {
     assert page.name == (root / 'softcenter_module_sockrocket_indexpage').read_text()
     for entry in (page, root / 'www/ext/sockrocket/sockrocket.asp'):
         assert entry.read_text() == 'fixture page' and entry.stat().st_mode & 0o777 == 0o644
+        assert not list(entry.parent.glob(entry.name + '.install.*'))
+    assert (root / 'previous-page').read_text() == 'old page', 'existing readers must keep the old page'
     assert (root / 'stopped').exists()

@@ -43,3 +43,4 @@ if (( bytes > max_bytes )); then
   echo "Merlin ARM64 CLI is $bytes bytes; the package limit is $max_bytes." >&2
   exit 1
 fi
+printf 'Merlin ARM64 CLI size: %d / %d bytes\n' "$bytes" "$max_bytes"

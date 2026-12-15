@@ -105,9 +105,21 @@ Types: `domain`, `domain-suffix`, `domain-keyword`, `ip-cidr`, `geoip`, `final`.
 
 ## 5. Health check
 
-`health_check:` — `enabled`, `interval_secs` (≥5), `failure_threshold`, `auto_switch`. Probes `www.gstatic.com/generate_204` through current node; on failure switches to best latency node and persists `active_node` in `config.yaml`. State: `/tmp/sockrocket_health.json`.
+New Merlin installations monitor the selected global node and keep it selected even if probes fail. **概览 → 网络设置 → 故障自动切换** enables failover. Turning it off leaves health checks running. Upgrades preserve an existing `auto_switch: true` setting.
 
-On start the monitor runs two probes about 3s apart, then settles into `interval_secs`. Merlin template uses `failure_threshold: 2`. Each failed check is retried after 2s; only two consecutive failed rounds trigger a replacement search. The active global node is checked again after the search and retained if it recovered. Healthy nodes are never replaced merely for lower latency; there is no automatic switch back.
+```yaml
+health_check:
+  enabled: true
+  interval_secs: 60
+  failure_threshold: 2
+  auto_switch: false
+```
+
+The monitor checks HTTPS through the selected node twice at startup, about three seconds apart, then every `interval_secs` (5 to 3600 seconds). When failover is enabled, it retries a failed probe after two seconds. Two consecutive failed rounds by default trigger a candidate search. A final check keeps the original node if it has recovered.
+
+The search runs up to four probes at a time for 20 seconds. The lowest measured HTTPS latency among successful candidates wins. This includes connecting through the proxy and receiving a valid 204 response. Node-list TCP latency and download throughput measure different things. Large lists may take more than one round to cover. The daemon saves the new `active_node` in `config.yaml`. It never switches back just because another node becomes faster. Fixed rule targets and explicit group policies are independent.
+
+Runtime status is in `/tmp/sockrocket_health.json`.
 
 ### TUN / DNS toggles
 
