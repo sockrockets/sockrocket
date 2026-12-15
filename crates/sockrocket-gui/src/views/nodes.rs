@@ -55,7 +55,10 @@ pub(crate) fn confirm_armed(slot: &AtomicU64) -> bool {
 
 /// 1px hairline divider (design-system §3: nested sections use a divider, not a card).
 fn hairline() -> Div {
-    div().w_full().h(px(1.0)).bg(rgba(with_alpha(BORDER(), 0x99)))
+    div()
+        .w_full()
+        .h(px(1.0))
+        .bg(rgba(with_alpha(BORDER(), 0x99)))
 }
 
 /// Soft action button for toolbar ("Test All" / "Connect").
@@ -1017,6 +1020,8 @@ impl AppState {
                         };
                         let checkbox_border = if is_checked {
                             rgb(ACCENT())
+                        } else if current_theme() == AppTheme::Dark {
+                            rgb(TEXT_MUTED())
                         } else {
                             rgba(with_alpha(BORDER(), 0x99))
                         };

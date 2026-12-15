@@ -479,8 +479,8 @@ impl AppState {
         cx: &mut Context<Self>,
         tokio_handle: tokio::runtime::Handle,
         log_buffer: SharedLogBuffer,
+        loaded: Option<AppConfig>,
     ) -> Self {
-        let loaded = load_gui_state();
         let config_unavailable =
             loaded.is_none() && gui_state_path().is_some_and(|path| path.exists());
         let mut persisted = loaded.unwrap_or_else(|| {
@@ -493,7 +493,6 @@ impl AppState {
         });
         let locale = sockrocket_gui::i18n::parse_locale(&persisted.locale);
         sockrocket_gui::i18n::set_locale(locale);
-        crate::theme::set_theme(crate::theme::parse_theme(&persisted.theme));
         // Startup cleanup of the persisted node list: URL-decode names, drop
         // cross-subscription fingerprint duplicates, and disambiguate display
         // names (names key group membership / selection restore, so they must
@@ -3612,7 +3611,7 @@ impl AppState {
             // subscription refreshes.
             groups: self.groups.clone(),
             locale: sockrocket_gui::i18n::current_locale().id().to_string(),
-            theme: crate::theme::current_theme().id().to_string(),
+            theme: current_theme().name().to_owned(),
         }
     }
 
@@ -4000,7 +3999,22 @@ impl AppState {
                 self.persist_on_exit = true;
                 self.persistence_error = None;
                 let new_config = reloaded.config;
-                let restart_fields = reloaded.requires_restart.clone();
+                let restart_fields = reloaded.requires_restart;
+                let theme = sockrocket_gui::appearance::theme_for(&new_config);
+                if theme != current_theme() {
+                    let only_theme = restart_fields.is_empty()
+                        && sockrocket_gui::appearance::only_theme_changed(
+                            self.snapshot_config(),
+                            &new_config,
+                        );
+                    apply_theme(theme, cx);
+                    if only_theme {
+                        // Preserve live connections, pending probes and selections.
+                        self.settings_status = "✓ Theme reloaded from disk".to_string();
+                        cx.notify();
+                        return;
+                    }
+                }
 
                 // The node list is replaced wholesale: index-keyed state
                 // (latency spinners/fail marks, batch checkboxes) would point

@@ -9,7 +9,6 @@
 // v2 elements intentionally omitted (unsupported by this app, no fakes):
 //   - "Auto-start on login" / "Minimize to tray" toggles
 //   - Keyboard Shortcuts card (shortcuts live in tooltips)
-//   - Theme picker (light/dark) is implemented via a segmented control below
 
 use crate::app::*;
 use crate::theme::*;
@@ -53,8 +52,7 @@ impl AppState {
         if current_theme() == theme {
             return;
         }
-        crate::theme::set_theme(theme);
-        gpui_component::Theme::change(component_theme_mode(), None, cx);
+        apply_theme(theme, cx);
         self.schedule_persist(cx);
         cx.notify();
     }

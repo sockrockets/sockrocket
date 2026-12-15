@@ -238,11 +238,11 @@ impl AppState {
                     );
                 } else {
                     header = header.child(
-                        action_chip(("group-test", gi), "Test Now", ACCENT()).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        action_chip(("group-test", gi), "Test Now", ACCENT()).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.group_test_now(gi, cx);
-                            },
-                        )),
+                            }),
+                        ),
                     );
                 }
             }
@@ -520,9 +520,12 @@ impl AppState {
         }
 
         page.child(
-            div().text_size(px(TINY)).text_color(rgb(TEXT_MUTED())).child(
-                "Groups persist to gui-state.yaml; members are matched by node fingerprint.",
-            ),
+            div()
+                .text_size(px(TINY))
+                .text_color(rgb(TEXT_MUTED()))
+                .child(
+                    "Groups persist to gui-state.yaml; members are matched by node fingerprint.",
+                ),
         )
     }
 }

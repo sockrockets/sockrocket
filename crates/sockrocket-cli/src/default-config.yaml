@@ -18,3 +18,4 @@ health_check:
   auto_switch: true
 groups: []
 locale: en
+theme: light

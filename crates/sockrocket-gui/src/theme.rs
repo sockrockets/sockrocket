@@ -11,61 +11,23 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use std::sync::atomic::{AtomicU8, Ordering};
+pub(crate) use gpui_component::ThemeMode as AppTheme;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-// === Semantic colors ===
-// Palette values are resolved at render time from the active [`AppTheme`].
+// Custom views read the same appearance that GPUI components use. Applying
+// a startup or disk preference must never schedule a configuration write.
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
 
-/// Active UI theme. Mirrors the i18n `Locale` switch: a process-wide atomic
-/// that the render tree reads on every frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum AppTheme {
-    Light = 0,
-    Dark = 1,
-}
-
-static ACTIVE_THEME: AtomicU8 = AtomicU8::new(AppTheme::Light as u8);
-
-impl AppTheme {
-    /// Persisted config id (`light` / `dark`).
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            AppTheme::Light => "light",
-            AppTheme::Dark => "dark",
-        }
-    }
-
-    fn from_u8(v: u8) -> AppTheme {
-        match v {
-            1 => AppTheme::Dark,
-            _ => AppTheme::Light,
-        }
-    }
-}
-
-/// Map a persisted theme id to a known [`AppTheme`]. Unknown values → light.
-pub(crate) fn parse_theme(raw: &str) -> AppTheme {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "dark" => AppTheme::Dark,
-        _ => AppTheme::Light,
-    }
-}
-
-pub(crate) fn set_theme(theme: AppTheme) {
-    ACTIVE_THEME.store(theme as u8, Ordering::Relaxed);
+pub(crate) fn apply_theme(theme: AppTheme, cx: &mut App) {
+    DARK_MODE.store(theme.is_dark(), Ordering::Relaxed);
+    gpui_component::Theme::change(theme, None, cx);
 }
 
 pub(crate) fn current_theme() -> AppTheme {
-    AppTheme::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
-}
-
-/// gpui-component theme mode matching the active palette, so inputs, menus and
-/// popovers stay consistent with the custom chrome.
-pub(crate) fn component_theme_mode() -> gpui_component::ThemeMode {
-    match current_theme() {
-        AppTheme::Light => gpui_component::ThemeMode::Light,
-        AppTheme::Dark => gpui_component::ThemeMode::Dark,
+    if DARK_MODE.load(Ordering::Relaxed) {
+        AppTheme::Dark
+    } else {
+        AppTheme::Light
     }
 }
 
@@ -329,7 +291,8 @@ pub(crate) fn tab_button(
         .border_b_2()
         .text_size(px(BODY));
     let btn = if active {
-        btn.border_color(rgb(ACCENT())).text_color(rgb(TEXT_PRIMARY()))
+        btn.border_color(rgb(ACCENT()))
+            .text_color(rgb(TEXT_PRIMARY()))
     } else {
         btn.border_color(rgba(0x00000000))
             .text_color(rgb(TEXT_MUTED()))
@@ -444,6 +407,15 @@ pub(crate) fn proto_badge_color(short: &str) -> u32 {
     }
 }
 
+/// Check marks and switch thumbs need a dark foreground on the bright
+/// green and gray control fills used in dark mode.
+pub(crate) fn control_mark() -> Rgba {
+    match current_theme() {
+        AppTheme::Light => rgb(0xffffff),
+        AppTheme::Dark => rgb(BG_APP()),
+    }
+}
+
 /// iOS / macOS toggle switch.
 pub(crate) fn toggle_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     let track = div()
@@ -455,6 +427,8 @@ pub(crate) fn toggle_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div>
         .cursor_pointer()
         .bg(if on {
             rgb(SUCCESS())
+        } else if current_theme() == AppTheme::Dark {
+            rgb(TEXT_MUTED())
         } else {
             rgba(with_alpha(TEXT_MUTED(), 0x66))
         });
@@ -465,7 +439,7 @@ pub(crate) fn toggle_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div>
             .rounded_full()
             .mt(px(2.0))
             .ml(if on { px(18.0) } else { px(2.0) })
-            .bg(rgb(0xffffff)),
+            .bg(control_mark()),
     )
 }
 

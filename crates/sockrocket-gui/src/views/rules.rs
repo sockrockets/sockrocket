@@ -142,10 +142,13 @@ fn short_target(target: &str, nodes: &[Node]) -> String {
 
 /// Group enable control: full / mixed / off (Mac checkbox-ish mark).
 fn quiet_mark(id: impl Into<ElementId>, on: bool, partial: bool) -> Stateful<Div> {
+    let dark = current_theme() == AppTheme::Dark;
     let fill = if on {
         rgb(SUCCESS())
     } else if partial {
-        rgba(with_alpha(SUCCESS(), 0x66))
+        rgba(with_alpha(SUCCESS(), if dark { 0xb3 } else { 0x66 }))
+    } else if dark {
+        rgb(TEXT_MUTED())
     } else {
         rgba(with_alpha(TEXT_MUTED(), 0x55))
     };
@@ -164,7 +167,7 @@ fn quiet_mark(id: impl Into<ElementId>, on: bool, partial: bool) -> Stateful<Div
             div()
                 .text_size(px(TINY))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xffffff))
+                .text_color(control_mark())
                 .child(if on {
                     "✓"
                 } else if partial {
@@ -334,7 +337,11 @@ impl AppState {
                                     } else {
                                         sockrocket_gui::i18n::t("rules.clear")
                                     },
-                                    if clear_armed { DANGER() } else { TEXT_SECONDARY() },
+                                    if clear_armed {
+                                        DANGER()
+                                    } else {
+                                        TEXT_SECONDARY()
+                                    },
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
@@ -744,7 +751,11 @@ impl AppState {
                                             } else {
                                                 sockrocket_gui::i18n::t("rules.group.delete")
                                             },
-                                            if del_armed { DANGER() } else { TEXT_SECONDARY() },
+                                            if del_armed {
+                                                DANGER()
+                                            } else {
+                                                TEXT_SECONDARY()
+                                            },
                                         )
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
@@ -997,7 +1008,11 @@ impl AppState {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(rgb(if active { TEXT_ACCENT() } else { TEXT_SECONDARY() }))
+                    .text_color(rgb(if active {
+                        TEXT_ACCENT()
+                    } else {
+                        TEXT_SECONDARY()
+                    }))
                     .when(active, |row| row.bg(rgba(with_alpha(ACCENT(), 0x14))))
                     .hover(|row| row.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                     .child(label)
@@ -1103,7 +1118,11 @@ impl AppState {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(rgb(if active { TEXT_ACCENT() } else { TEXT_SECONDARY() }))
+                    .text_color(rgb(if active {
+                        TEXT_ACCENT()
+                    } else {
+                        TEXT_SECONDARY()
+                    }))
                     .when(active, |d| d.bg(rgba(with_alpha(ACCENT(), 0x14))))
                     .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
                     .child(sockrocket_gui::i18n::t(key).to_string())
@@ -1399,7 +1418,11 @@ impl AppState {
         let type_label = short_type(&rule.rule_type).to_string();
         let target_label = short_target(&rule.target, &self.nodes);
         let tgt_color = target_color(&rule.target);
-        let pattern_color = if is_enabled { TEXT_PRIMARY() } else { TEXT_MUTED() };
+        let pattern_color = if is_enabled {
+            TEXT_PRIMARY()
+        } else {
+            TEXT_MUTED()
+        };
         let del_armed = delete_confirm_armed(index);
         let weak = cx.entity().downgrade();
         let row_group = SharedString::from(format!("rule-row-{index}"));
@@ -1414,7 +1437,8 @@ impl AppState {
             .px_3()
             .py(px(8.0))
             .when(!is_last, |d| {
-                d.border_b_1().border_color(rgba(with_alpha(BORDER(), 0x28)))
+                d.border_b_1()
+                    .border_color(rgba(with_alpha(BORDER(), 0x28)))
             })
             .hover(|s| s.bg(rgba(with_alpha(BG_HOVER(), 0x55))))
             .on_hover(move |is_hovered, _window, cx| {
