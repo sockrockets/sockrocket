@@ -6,7 +6,9 @@ use anyhow::{Context, Result, bail, ensure};
 use ipnet::{Ipv4Subnets, Ipv6Subnets};
 
 use super::{MAX_RULE_LIST_BYTES, MAX_RULE_LIST_RULES, RuleListPreview};
-use crate::config::rules_batch::{DOMAIN_SET_SIZE, format_rule_clash_line, make_typed_rule};
+use crate::config::rules_batch::{
+    DOMAIN_SET_SIZE, format_rule_clash_line, make_typed_rule, normalize_domain_pattern,
+};
 
 fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (part, rest) = input.split_at_checked(n).context("MRS 数据不完整")?;
@@ -74,6 +76,10 @@ pub(super) fn preview(bytes: &[u8], target: &str, group: &str) -> Result<RuleLis
             let skipped = if source_count > MAX_RULE_LIST_RULES {
                 let mut members = Vec::with_capacity(DOMAIN_SET_SIZE);
                 let skipped = domains(&mut input, |kind, name| {
+                    // Packed sets only contain exact and suffix members.
+                    if kind == "domain-pattern" {
+                        return emit(kind, name);
+                    }
                     // Validate a member before introducing the set separator.
                     ensure!(!name.contains('|'), "MRS 域名包含无效字符");
                     let name = if kind == "domain-suffix" {
@@ -176,8 +182,6 @@ fn domains(input: &mut &[u8], mut emit: impl FnMut(&str, &str) -> Result<()>) ->
                 let base = parents[parent] as usize;
                 if bit(leaves, base) {
                     covers_children[base] = true;
-                } else {
-                    skipped += 1;
                 }
             }
         }
@@ -200,11 +204,23 @@ fn domains(input: &mut &[u8], mut emit: impl FnMut(&str, &str) -> Result<()>) ->
         // The trie stores the domain reversed by Unicode scalar, not by byte.
         path.reverse();
         let name: String = std::str::from_utf8(&path)?.chars().rev().collect();
-        if name.starts_with("+.") {
-            continue;
-        }
         if name.contains(['*', '+']) || name.starts_with('.') {
-            skipped += 1;
+            let pattern = if name.starts_with("+.") {
+                let base = parents[parents[id] as usize] as usize;
+                if covers_children[base] {
+                    continue; // Already emitted together with the base.
+                }
+                &name[1..]
+            } else if suffix {
+                &format!("+.{name}")
+            } else {
+                &name
+            };
+            if normalize_domain_pattern("domain-pattern", pattern).is_err() {
+                skipped += 1;
+            } else {
+                emit("domain-pattern", pattern)?;
+            }
             continue;
         }
         emit(if suffix { "domain-suffix" } else { "domain" }, &name)?;
@@ -281,8 +297,27 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(skipped, 2);
-        assert_eq!(rules, [("domain".to_owned(), "c".to_owned())]);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            rules,
+            [
+                ("domain".to_owned(), "c".to_owned()),
+                ("domain-pattern".to_owned(), ".a".to_owned()),
+                ("domain-pattern".to_owned(), "*.b".to_owned()),
+            ]
+        );
+        for count in [3, MAX_RULE_LIST_RULES + 1] {
+            let mut raw = b"MRS\x01\x00".to_vec();
+            raw.extend((count as u64).to_be_bytes());
+            raw.extend(0u64.to_be_bytes());
+            raw.push(1);
+            raw.extend_from_slice(&tree);
+            let preview = preview(&repack(&raw), "direct", "Test").unwrap();
+            assert_eq!(preview.count, 3);
+            assert!(preview.skipped.is_empty());
+            assert!(preview.text.contains("DOMAIN-PATTERN,.a,DIRECT"));
+            assert!(preview.text.contains("DOMAIN-PATTERN,*.b,DIRECT"));
+        }
     }
 
     fn repack(raw: &[u8]) -> Vec<u8> {

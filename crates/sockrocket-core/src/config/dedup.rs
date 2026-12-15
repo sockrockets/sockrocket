@@ -16,6 +16,7 @@ use super::model::*;
 /// `Node.extra` key that records which subscription URL produced the node.
 pub const SUB_URL_EXTRA_KEY: &str = "sub_url";
 
+const SUB_NAME_KEY: &str = "sub_name";
 const SOURCES_KEY: &str = "subscription_sources";
 const NAMES_KEY: &str = "subscription_names";
 const MANUAL_KEY: &str = "manual_copy";
@@ -34,6 +35,13 @@ pub fn subscription_sources(node: &Node) -> BTreeSet<String> {
 }
 // Provider remarks survive display-name suffixes and configuration round trips.
 fn subscription_names(node: &Node) -> BTreeMap<String, String> {
+    if !node.extra.contains_key(SOURCES_KEY)
+        && !node.extra.contains_key(NAMES_KEY)
+        && let Some(url) = node.extra.get(SUB_URL_EXTRA_KEY)
+    {
+        let name = node.extra.get(SUB_NAME_KEY).unwrap_or(&node.name);
+        return BTreeMap::from([(url.clone(), name.clone())]);
+    }
     let mut names: BTreeMap<String, String> = node
         .extra
         .get(NAMES_KEY)
@@ -46,29 +54,33 @@ fn subscription_names(node: &Node) -> BTreeMap<String, String> {
     }
     names
 }
-fn set_names(node: &mut Node, names: &BTreeMap<String, String>) {
-    if names.is_empty() {
-        node.extra.remove(NAMES_KEY);
-    } else {
-        node.extra.insert(
-            NAMES_KEY.into(),
-            serde_json::to_string(names).expect("string names"),
-        );
-    }
-}
-// subscription_names normalizes legacy metadata and gives every source a remark.
+// Each source has one remark, so the map keys are also the membership list.
 fn set_membership(node: &mut Node, names: &BTreeMap<String, String>) {
-    set_names(node, names);
-    if let Some((first, _)) = names.first_key_value() {
-        node.extra.insert(SUB_URL_EXTRA_KEY.into(), first.clone());
+    node.extra.remove(SUB_URL_EXTRA_KEY);
+    node.extra.remove(SUB_NAME_KEY);
+    node.extra.remove(SOURCES_KEY);
+    node.extra.remove(NAMES_KEY);
+    let Some((url, name)) = names.first_key_value() else {
+        return;
+    };
+    node.extra.insert(SUB_URL_EXTRA_KEY.into(), url.clone());
+    // Avoid repeating the URL in two JSON strings on ordinary nodes. Keep
+    // the original remark even if the user later edits the display name.
+    if names.len() == 1 && name == &node.name {
+        node.extra.insert(SUB_NAME_KEY.into(), name.clone());
+        return;
+    }
+    // Older readers use the full name map for renamed and shared nodes.
+    if names.len() > 1 {
         node.extra.insert(
             SOURCES_KEY.into(),
             serde_json::to_string(&names.keys().collect::<Vec<_>>()).expect("string sources"),
         );
-    } else {
-        node.extra.remove(SUB_URL_EXTRA_KEY);
-        node.extra.remove(SOURCES_KEY);
     }
+    node.extra.insert(
+        NAMES_KEY.into(),
+        serde_json::to_string(names).expect("string names"),
+    );
 }
 fn has_manual_copy(node: &Node) -> bool {
     node.extra
@@ -162,7 +174,9 @@ pub fn refresh_with_dns_migrations(
     if refreshed.is_empty() {
         return None;
     }
-    let active = config.active_node.and_then(|index| config.nodes.get(index));
+    // The daemon and Merlin UI use the first node when active_node is unset.
+    // Preserve that exit even when a refresh prepends or reorders nodes.
+    let active = config.nodes.get(config.active_node.unwrap_or(0));
     let active_fp = active.map(node_fingerprint);
     let active_name = active.map(|node| node.name.clone());
     let active_names = active.map(subscription_names).unwrap_or_default();
@@ -629,7 +643,6 @@ pub fn uniquify_node_names(nodes: &mut [Node]) -> bool {
         }
         // Backfill older nodes before adding a display-only suffix.
         let names = subscription_names(node);
-        set_names(node, &names);
         let base = std::mem::take(&mut node.name);
         let mut n = 2u32;
         loop {
@@ -640,6 +653,7 @@ pub fn uniquify_node_names(nodes: &mut [Node]) -> bool {
             }
             n += 1;
         }
+        set_membership(node, &names);
         changed = true;
     }
     changed
@@ -1171,6 +1185,56 @@ mod provenance_review {
             HashMap::from([(MANUAL_KEY.into(), "true".into())])
         );
     }
+
+    #[test]
+    fn single_source_stores_url_once_and_keeps_original_remark_across_edits() {
+        let url = "https://example.org/subscription?token=example";
+        let mut original = node();
+        original.name = "东京 #1".into();
+        let fingerprint = node_fingerprint(&original);
+        tag_subscription_nodes(std::slice::from_mut(&mut original), url);
+        let yaml = serde_yaml::to_string(&original).unwrap();
+        assert_eq!(yaml.matches(url).count(), 1);
+        assert_eq!(original.extra[SUB_URL_EXTRA_KEY], url);
+        assert!(!original.extra.contains_key(SOURCES_KEY));
+        assert!(!original.extra.contains_key(NAMES_KEY));
+        let mut edited: Node = serde_yaml::from_str(&yaml).unwrap();
+        edited.name = "local alias".into();
+        assert_eq!(node_fingerprint(&edited), fingerprint);
+        assert_eq!(subscription_names(&edited)[url], "东京 #1");
+        let mut incoming = Vec::new();
+        retain_unmatched_nodes(&[edited], url, &mut incoming);
+        assert_eq!(incoming[0].name, "东京 #1");
+    }
+
+    #[test]
+    fn legacy_remarks_survive_compaction_and_display_suffixes() {
+        let url = "https://example.org/a";
+        let mut old = node();
+        old.extra.insert(SUB_URL_EXTRA_KEY.into(), url.into());
+        old.extra
+            .insert(SOURCES_KEY.into(), format!(r#"["{url}"]"#));
+        old.extra
+            .insert(NAMES_KEY.into(), format!(r#"{{"{url}":"synthetic"}}"#));
+        old.name = "local alias".into();
+        assert_eq!(subscription_names(&old)[url], "synthetic");
+        old.name = "synthetic".into();
+        let mut nodes = vec![node(), old];
+        tag_subscription_nodes(&mut nodes[1..], url);
+        assert_eq!(nodes[1].extra[SUB_NAME_KEY], "synthetic");
+        assert!(uniquify_node_names(&mut nodes));
+        assert_eq!(nodes[1].name, "synthetic #2");
+        assert!(!nodes[1].extra.contains_key(SUB_NAME_KEY));
+        assert_eq!(subscription_names(&nodes[1])[url], "synthetic");
+        assert!(nodes[1].extra.contains_key(NAMES_KEY));
+        assert_eq!(dedup_nodes(&mut nodes), 1);
+        detach_sources(&mut nodes, &HashSet::from([url.into()]));
+        assert_eq!(nodes.len(), 1);
+        assert!(subscription_sources(&nodes[0]).is_empty());
+        assert!(!nodes[0].extra.contains_key(SUB_NAME_KEY));
+        assert!(!nodes[0].extra.contains_key(NAMES_KEY));
+    }
+
     #[test]
     fn memberships_survive_dedup_and_independent_source_removal() {
         let mut config = AppConfig {
@@ -1187,11 +1251,42 @@ mod provenance_review {
         assert!(apply_subscription_refresh(&mut config, batches));
         assert_eq!(config.nodes.len(), 1);
         assert_eq!(subscription_sources(&config.nodes[0]).len(), 2);
+        assert!(config.nodes[0].extra.contains_key(SOURCES_KEY));
+        assert!(config.nodes[0].extra.contains_key(NAMES_KEY));
+        assert!(!config.nodes[0].extra.contains_key(SUB_NAME_KEY));
         remove_subscription_nodes(&mut config, "https://example.org/a");
         assert_eq!(config.nodes.len(), 1);
+        assert_eq!(
+            config.nodes[0].extra[SUB_URL_EXTRA_KEY],
+            "https://example.org/b"
+        );
+        assert_eq!(config.nodes[0].extra[SUB_NAME_KEY], "synthetic");
+        assert!(!config.nodes[0].extra.contains_key(SOURCES_KEY));
+        assert!(!config.nodes[0].extra.contains_key(NAMES_KEY));
         remove_subscription_nodes(&mut config, "https://example.org/b");
         assert!(config.nodes.is_empty());
     }
+
+    #[test]
+    fn refresh_preserves_implicit_first_node_when_order_changes() {
+        let url = "https://example.org/a";
+        let mut original = node();
+        tag_subscription_nodes(std::slice::from_mut(&mut original), url);
+        let mut config = AppConfig {
+            nodes: vec![original.clone()],
+            subscriptions: vec![source(url)],
+            ..Default::default()
+        };
+        let mut new = node();
+        new.port = 8443;
+        new.name = "another exit".into();
+        assert!(apply_subscription_refresh(
+            &mut config,
+            vec![(url.into(), vec![new, original])]
+        ));
+        assert_eq!(config.active_node, Some(1));
+    }
+
     #[test]
     fn dns_refresh_keeps_references_to_surviving_shared_or_manual_nodes() {
         let a = "https://example.org/a";

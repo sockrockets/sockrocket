@@ -58,13 +58,32 @@ A new AI preset group starts enabled. Bind it to **全局设备** or to the inte
 
 ## Import a rule list into a Merlin rule group
 
-Select the rule group and choose **从链接添加**. Paste an HTTP(S) URL to a raw UTF-8 rule list, choose the import exit, then select **读取规则**. Review the editable text and choose **预览并应用**, followed by **确认应用**.
+Select a named rule group and choose **从链接添加**. Paste an HTTP(S) link to a UTF-8 list or a Mihomo domain or IP MRS file. Choose the import exit and select **读取规则**. Review the normalized lines and skipped counts before you confirm. To paste a Clash YAML document instead, use the bulk editor and select **预览规则**. The router receives the pasted text, so prefer copying just the rules section.
 
-Lines such as `DOMAIN,example.com` inherit the selected global node, pinned node or node group. Explicit actions such as `DIRECT` and `REJECT` are preserved. The importer uses the existing bulk-text formats, including domain, domain suffix, IP/CIDR, GEOIP and SOURCE rules; it ignores blank lines and `#` comments and normalizes international domain names. If you change the exit after reading, read the list again or edit its explicit actions before applying.
+The importer reads a provider's `payload`, the top-level `rules` in a profile, or a YAML list. Other profile settings and proxies are excluded from the preview and saved rules. For example:
 
-This appends rules to the selected rule group. It preserves existing rules and skips duplicates with the same type, match and source, within that group. Group directives in the downloaded list cannot redirect the import to another group. An invalid line rejects the entire list and identifies its line number; reading or a failed download does not save configuration.
+```yaml
+payload:
+  - 'api.example.org'
+  - '+.example.net'
+  - '*.video.example.org'
+  - '.media.example.org'
+```
 
-Imports are one-time copies, not automatically refreshed subscriptions. A download can contain up to 2 MiB and 32,768 non-comment entries. The normalized preview also has a 2 MiB limit. The download timeout is 30 seconds. IPv4 and IPv6 CIDRs are imported. The preview reports how many unsupported IP-ASN or PROCESS-NAME entries it skips. Update the Merlin plugin's backend and WebUI together to use this feature.
+| Provider entry | Hosts matched |
+|---|---|
+| `api.example.org` | Only this host |
+| `+.example.net` | The domain and all subdomains |
+| `*.video.example.org` | Exactly one additional label |
+| `.media.example.org` | One or more additional labels |
+
+Sockrocket uses `DOMAIN-PATTERN` in the editor and exports to preserve label matching. In a `DOMAIN-WILDCARD` rule, `*` matches any sequence of characters, including dots, and `?` matches one character. An unmarked plain text list of bare names retains the legacy suffix default. Use `DOMAIN,api.example.org` for an explicit exact match.
+
+- The selected exit applies when the action is missing or names a foreign policy. `DIRECT`, `PROXY`, `REJECT` and valid local `node:` or `group:` references keep their meaning. `REJECT-DROP` uses Sockrocket's reject action.
+- IP rules include IPv4, IPv6, `IP-CIDR6` and `GEOIP,PRIVATE`. The parser accepts `no-resolve` on IP rules. DNS resolution follows Sockrocket's existing policy. A port list such as `DST-PORT,80/443/8000-8010,DIRECT` becomes three rules.
+- Previews of links, pasted YAML and uppercase Clash CSV lists count skipped selectors such as `GEOSITE`, `RULE-SET`, `PROCESS-NAME`, logical expressions, source modifiers and `MATCH`. Configure device bindings and fallback exits separately. A malformed rule or a list with no usable rules stops the import. Replacing a whole group also stops if the preview would skip any entry. Group edits and native CSV with SOURCE or rule names use strict validation.
+
+Link imports append to the selected group, ignoring remote group directives and skipping duplicates with the same type, match and source in that group. They are one-time copies. Bind the group to the intended devices to activate it. Text and expanded previews are limited to 2 MiB and 32,768 rules. Large MRS files can pack multiple domains into one rule. The download timeout is 30 seconds. Update the Merlin plugin's backend and WebUI together.
 
 ## Example
 

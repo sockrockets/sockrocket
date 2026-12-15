@@ -41,7 +41,7 @@ BODY="$RUNTIME_DIR/rule-body-$SEQ"
 for pending in "$RUNTIME_DIR"/rule-body-*; do
     [ -f "$pending" ] || break
     # Merlin BusyBox find lacks -mmin. Skip the active transfer.
-    [ "$pending" != "$BODY" ] || continue
+    case "$pending" in "$BODY"|"$BODY.last"|"$BODY.lock") continue ;; esac
     modified=$(date -r "$pending" +%s 2>/dev/null) || continue
     [ "$(( $(date +%s) - modified ))" -le 120 ] || rm -f "$pending"
 done
@@ -49,25 +49,59 @@ done
 transfer_limit() {
     case "$1" in
         save_config|import_nodes) echo 11184812 ;;
-        batch_add_rules|replace_rule_group) echo 5592408 ;;
+        batch_add_rules|replace_rule_group|preview_rule_list) echo 5592408 ;;
         *) echo 1398104 ;;
     esac
+}
+# A timed-out request may still be appending when its retry arrives. Use
+# noclobber for an exclusive per-transfer lock (Merlin need not ship flock).
+# Release it before sending the ACK so the next part can start immediately.
+lock_transfer() {
+    attempts=0
+    set -C
+    until printf '%s\n' "$$" 2>/dev/null > "$BODY.lock"; do
+        [ "$attempts" -lt 3 ] || { set +C; return 1; }
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+    set +C
+    trap 'rm -f "$BODY.lock"' EXIT
+    trap 'exit 1' INT TERM
+}
+unlock_transfer() {
+    trap - EXIT INT TERM
+    rm -f "$@" "$BODY.lock"
+}
+store_part() {
+    if [ "$offset" = 0 ] && [ ! -f "$BODY" ]; then
+        (set -C; : > "$BODY") || return 1
+    fi
+    [ -f "$BODY" ] && size=$(wc -c < "$BODY") || return 1
+    if [ "$size" -eq "$offset" ]; then
+        printf '%s\n' "$offset:$part_action" > "$BODY.last" &&
+            printf '%s' "$ARGS" >> "$BODY"
+    else
+        # Only an exact replay of the last part may recover a lost ACK.
+        # A matching suffix alone would allow a different starting offset.
+        [ "$size" -eq "$((offset + ${#ARGS}))" ] && [ -f "$BODY.last" ] &&
+            IFS= read -r last < "$BODY.last" && [ "$last" = "$offset:$part_action" ] &&
+            [ "$(tail -c "${#ARGS}" "$BODY")" = "$ARGS" ]
+    fi
 }
 if [ "$ACTION" = rpc_rule_part ]; then
     reject_part() { respond 0; exit 1; }
     offset=$4
-    case "$offset" in ''|*[!0-9]*) reject_part ;; esac
-    # Older pages omit the action. Allow a rule-sized upload, then enforce
-    # the final action's limit independently before dispatch.
-    part_limit=$(transfer_limit "${5:-batch_add_rules}")
+    case "$offset" in ''|0?*|*[!0-9]*) reject_part ;; esac
+    # Old pages omitted the action. Keep their existing 4 MiB staging cap;
+    # the final action is independently checked before dispatch.
+    part_action=${5:-batch_add_rules}
+    part_limit=$(transfer_limit "$part_action")
     [ "${#SEQ}" = 32 ] && [ "${#offset}" -le 8 ] && [ "$offset" -lt "$part_limit" ] || reject_part
     [ "$ENCODING" = base64 ] && [ -n "$ARGS" ] && [ "${#ARGS}" -le 2048 ] || reject_part
     [ "$offset" -le "$((part_limit - ${#ARGS}))" ] || reject_part
-    if [ "$offset" = 0 ]; then
-        (set -C; : > "$BODY") || reject_part
-    fi
-    [ -f "$BODY" ] && [ "$(wc -c < "$BODY")" -eq "$offset" ] || reject_part
-    printf '%s' "$ARGS" >> "$BODY" || reject_part
+    lock_transfer || reject_part
+    store_part || { unlock_transfer; reject_part; }
+    unlock_transfer
     respond
     exit 0
 fi
@@ -87,7 +121,10 @@ staged=""
 if [ -n "$4" ]; then
     # Only one final request can claim the complete body for this nonce.
     staged="$RUNTIME_DIR/rule-body-$SEQ.claimed.$$"
-    mv "$BODY" "$staged" 2>/dev/null || :
+    if lock_transfer; then
+        mv "$BODY" "$staged" 2>/dev/null || :
+        unlock_transfer "$BODY.last"
+    fi
 fi
 cleanup() { [ -z "$staged" ] || rm -f "$staged"; rm -f "$RAW" "$TEMP"; [ -z "$SLOT" ] || rm -rf "$SLOT"; }
 trap cleanup EXIT
@@ -124,7 +161,7 @@ valid_staged_body() {
 }
 if [ -n "$staged" ]; then ENCODING=base64; fi
 case "$ACTION" in
-    add_rule|batch_add_rules|replace_rule_group|set_rule_group_enabled|delete_rule_group|add_node|import_nodes|save_config) requires_body=true ;;
+    add_rule|batch_add_rules|replace_rule_group|preview_rule_list|set_rule_group_enabled|delete_rule_group|add_node|import_nodes|save_config) requires_body=true ;;
     *) requires_body=false ;;
 esac
 if [ -n "$staged" ] && ! valid_staged_body "$@"; then

@@ -102,6 +102,29 @@ assert.equal(target.value,known,'valid group defaults remain selected');assert.m
 c.cancelRuleEditor();assert.equal(requests.length,0);
 console.log('PASS: native select missing-option semantics, editable bulk defaults, corrected requests and preserved explicit actions');
 
+// Both select elements must expose every imported rule type, so native
+// selects keep the value when an imported row is re-opened for editing.
+for (const id of ['sr-rule-type','sr-edit-rule-type']) {
+  const options=source.split('<select id="'+id+'"')[1].split('</select>')[0];
+  for (const type of ['domain-wildcard','domain-pattern','geoip']) assert.ok(options.includes('value="'+type+'"'));
+}
+c.SR_STATE.ruleRows=[
+  rule(0,'Clash','domain-wildcard','api-?.*.example.org'),
+  rule(1,'Clash','domain-pattern','*.example.org',{source:'192.0.2.4'}),
+  rule(2,'Clash','geoip','PRIVATE',{target:'direct'})
+];
+c.renderRules();c.changeRuleGroup('Clash');c.changeRuleWorkspaceMode('bulk');
+assert.equal(element('rule-batch').value,'DOMAIN-WILDCARD,api-?.*.example.org,PROXY\nSOURCE,192.0.2.4,DOMAIN-PATTERN,*.example.org,PROXY\nGEOIP,PRIVATE,DIRECT');
+c.cancelRuleEditor();
+for (const row of c.SR_STATE.ruleRows) {
+  c.editRule(row.index);
+  assert.equal(element('edit-rule-type').value,row.rule_type);
+  assert.equal(element('edit-rule-pattern').value,row.pattern);
+  c.cancelRuleEditor();
+}
+assert.equal(requests.length,0);
+console.log('PASS: wildcard, domain provider and GEOIP PRIVATE rules remain editable as individual rows and groups');
+
 // Keep the active picker anchored when a different group's list changes height.
 {
   let offset = 450, scrolled = 0;

@@ -6,7 +6,7 @@ with tempfile.TemporaryDirectory(prefix='sockrocket-rpc-') as directory:
     def executable(path,text):path.write_text(text);path.chmod(0o700)
     (root/'base.sh').write_text('ID=$1\n')
     executable(root/'bin/dbus','#!/bin/sh\ncase "$1" in get) cat "$FIXTURE/dbus/$2" 2>/dev/null;; remove) rm -f "$FIXTURE/dbus/$2";; esac\n')
-    executable(root/'bin/curl','#!/bin/sh\nexit 0\n')
+    executable(root/'bin/curl','#!/bin/sh\nprintf "%s" "$7" > "$FIXTURE/ack-${8##*/}"\n')
     executable(root/'bin/backend','''#!/bin/sh
 cat > "$FIXTURE/bodies/${QUERY_STRING#action=}"
 printf 'Content-Type: application/json\\nCache-Control: no-cache\\n\\n{"ok":true}\\n'
@@ -43,13 +43,17 @@ printf 'Content-Type: application/json\\nCache-Control: no-cache\\n\\n{"ok":true
     snapshot=[dict(group='自定义',rule_type='domain',pattern=f'{n}.example.invalid',target='direct') for n in range(60)]
     replacement=dict(group='自定义',expected_rules=snapshot,text='\n'.join(r['pattern'] for r in snapshot)+'\nnew.invalid')
     node={'uri':'hy2://'+('x'*2200)+'@example.invalid:443'}
-    for action,payload in [('batch_add_rules',preview),('replace_rule_group',replacement),
+    pasted={'text':'payload:\n'+'  - DOMAIN,example.invalid,PROXY\n'*200,'group':'自定义','cache_preview':True}
+    for action,payload in [('batch_add_rules',preview),('replace_rule_group',replacement),('preview_rule_list',pasted),
                            ('set_rule_group_enabled',dict(group='自定义',expected_rules=snapshot,enabled=False)),
                            ('add_node',node),('save_config',config)]:
         body=base64.b64encode(json.dumps(payload,ensure_ascii=False).encode()).decode()
         for offset in range(0,len(body),2048):
             (root/'dbus'/('sockrocket_rpc_b64_'+a)).write_text(body[offset:offset+2048])
-            subprocess.run(['sh',str(bridge),'123456','rpc_rule_part',a,str(offset)],env=env,check=True)
+            parts=['sh',str(bridge),'123456','rpc_rule_part',a,str(offset)]
+            if action=='preview_rule_list':
+                parts.append(action)  # New pages identify each part. Also cover older pages above.
+            subprocess.run(parts,env=env,check=True)
             assert not (root/'bodies'/action).exists()
         def commit():
             subprocess.run(['sh',str(bridge),'123456',action,a,str(len(body))],env=env,check=True)
@@ -64,19 +68,59 @@ printf 'Content-Type: application/json\\nCache-Control: no-cache\\n\\n{"ok":true
         assert not json.loads(result.read_text())['ok']
         assert not (root/'runtime'/('rule-body-'+a)).exists()
 
-    for action in ['add_rule','batch_add_rules','replace_rule_group','set_rule_group_enabled',
+    for action in ['add_rule','batch_add_rules','replace_rule_group','preview_rule_list','set_rule_group_enabled',
                    'delete_rule_group','add_node','save_config']:
         run(action,a)
-        assert not (root/'bodies'/action).exists(), 'missing firmware field must never dispatch an empty mutation'
+        assert not (root/'bodies'/action).exists(), 'missing firmware field must never dispatch a request that requires a body'
         assert '未收到' in json.loads(result.read_text())['msg']
+
+    # Simulate lost ACKs, including a retry overlapping the first writer.
+    stage=root/'runtime'/('rule-body-'+a)
+    dbus_field=root/'dbus'/('sockrocket_rpc_b64_'+a)
+    body=base64.b64encode(json.dumps(config).encode()).decode()
+    first,middle,last=body[:2048],body[2048:4096],body[4096:]
+    assert 0<len(last)<2048
+    def send_part(offset,piece,ok=True,action='save_config'):
+        dbus_field.write_text(piece)
+        job=subprocess.run(['sh',str(bridge),'123456','rpc_rule_part',a,str(offset),action],env=env)
+        assert (job.returncode==0)==ok
+        assert (root/'ack-123456').read_text()==('123456' if ok else '0')
+    send_part(2048,middle,False)
+    assert not stage.exists()
+    send_part(0,first)
+    send_part(0,first)
+    send_part(0,'AAAA'+first[4:],False)
+    send_part(4,first[4:],False)  # matching suffix, wrong starting offset
+    send_part(4096,last,False)
+    assert stage.read_text()==first
+
+    # Both processes have fetched the same field. Delay the size check so
+    # concurrent writers without serialization would append the part twice.
+    concurrent=root/'concurrent'; concurrent.mkdir()
+    executable(concurrent/'dbus','#!/bin/sh\nif [ "$1" = get ]; then printf "%s" "$REPLAY"; fi\n')
+    executable(concurrent/'wc','#!/bin/sh\n/usr/bin/wc "$@"\nsleep 0.1\n')
+    race_env=dict(env,PATH=str(concurrent)+':'+env['PATH'],REPLAY=middle)
+    ids=['321001','321002']
+    jobs=[subprocess.Popen(['sh',str(bridge),jid,'rpc_rule_part',a,'2048','save_config'],env=race_env) for jid in ids]
+    assert [p.wait() for p in jobs]==[0,0]
+    assert all((root/('ack-'+jid)).read_text()==jid for jid in ids)
+    assert stage.read_text()==first+middle
+    send_part(0,first,False)
+    send_part(2048,middle,False,action='import_nodes')
+    send_part(4096,last)
+    send_part(4096,last)
+    send_part(4096,'AAAA'+last[4:],False)
+    assert stage.read_text()==body and not (root/'bodies/save_config').exists()
+    subprocess.run(['sh',str(bridge),'123456','save_config',a,str(len(body))],env=env,check=True)
+    assert (root/'bodies/save_config').read_text()==body
+    (root/'bodies/save_config').unlink()
+    assert not list((root/'runtime').glob('rule-body-'+a+'*'))
 
     # Exercise the final piece of each capped transfer without dispatching
     # thousands of shell processes. The initial pieces are already on disk.
-    stage=root/'runtime'/('rule-body-'+a)
-    for action,maximum in [('save_config',11184812),('replace_rule_group',5592408),('add_rule',1398104)]:
+    for action,maximum in [('save_config',11184812),('replace_rule_group',5592408),('preview_rule_list',5592408),('add_rule',1398104)]:
         with stage.open('wb') as f:
             f.truncate(maximum-4)
-        dbus_field=root/'dbus'/('sockrocket_rpc_b64_'+a)
         dbus_field.write_text('YQ==')
         subprocess.run(['sh',str(bridge),'123456','rpc_rule_part',a,str(maximum-4),action],env=env,check=True)
         assert stage.stat().st_size==maximum
@@ -104,4 +148,4 @@ printf 'Content-Type: application/json\\nCache-Control: no-cache\\n\\n{"ok":true
     assert failure['error_code']=='backend_failed' and failure['exit_code']==7
     assert failure['stage']=='invoke_backend'
 
-print('PASS: concurrent request isolation, body removal, private results, ACK deletion, bounded jobs, priority Stop and backend errors')
+print('PASS: concurrent request isolation, idempotent part retries, body removal, private results, ACK deletion, bounded jobs, priority Stop and backend errors')

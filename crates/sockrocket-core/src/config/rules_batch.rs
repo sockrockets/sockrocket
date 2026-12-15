@@ -2,13 +2,20 @@
 //!
 //! Accepted line formats (blank lines and `#` comments ignored):
 //! - Plain domain → `domain-suffix` (e.g. `example.com`)
-//! - Plain IPv4 / CIDR → `ip-cidr` (bare IP becomes `/32`)
+//! - Plain IP / CIDR (bare IPv4 becomes /32, IPv6 becomes /128)
+//! - Clash providers and YAML rules lists, including label wildcards
 //! - Clash-style: `DOMAIN-SUFFIX,example.com,PROXY`
 //! - Explicit: `domain-suffix example.com proxy` or `domain-suffix:example.com->proxy`
 //! - Port: `dst-port 443 proxy` / `PORT,443,DIRECT`
 //! - Final: `MATCH,PROXY` / `final proxy`
 
-use crate::config::model::RoutingRule;
+mod clash;
+
+use crate::config::{
+    model::RoutingRule,
+    rule_list::{MAX_RULE_LIST_BYTES, MAX_RULE_LIST_RULES},
+};
+use std::collections::BTreeMap;
 
 /// How to handle an incoming rule that already exists (same type + pattern).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,30 +66,173 @@ pub fn parse_batch_rules_in_group(
     default_target: &str,
     default_group: &str,
 ) -> BatchParseResult {
+    parse_document(text, default_target, default_group, None)
+}
+
+/// The Merlin type selector is only a hint for lists of untyped patterns.
+/// Never split Clash selector names and actions into individual domains.
+pub fn parse_rule_input(
+    text: &str,
+    rule_type: &str,
+    default_target: &str,
+    group: &str,
+) -> BatchParseResult {
+    let text = text.trim_start_matches('\u{feff}');
+    let mixed = !rule_type_supports_bulk(rule_type)
+        || clash::is_yaml(text)
+        || text.lines().any(|raw| {
+            let line = raw.trim();
+            if is_comment(line) {
+                return false;
+            }
+            let head = line.split([',', ' ', ':', '\t']).next().unwrap_or("");
+            // An unknown selector with a policy is still a rule, not a
+            // comma-separated list of hostnames or GeoIP country codes.
+            let selector = !head.contains('.')
+                && line.split_once(',').is_some_and(|(_, rest)| {
+                    head.contains('-')
+                        || rest.rsplit_once(',').is_some_and(|(_, action)| {
+                            normalize_target(action.trim()).is_some()
+                                || (head.len() > 2 && head.bytes().all(|c| c.is_ascii_uppercase()))
+                        })
+                });
+            known_rule_type(head).is_some()
+                || head.eq_ignore_ascii_case("source")
+                || clash::unsupported(head).is_some()
+                || selector
+                || line.starts_with(['\'', '"'])
+                || (!matches!(rule_type, "domain-wildcard" | "domain-pattern")
+                    && (line.starts_with(['+', '.']) || line.contains('*')))
+                || (rule_type != "ip-cidr" && looks_like_cidr(line))
+                || line.parse::<std::net::IpAddr>().is_ok()
+        });
+    if mixed {
+        parse_batch_rules_in_group(text, default_target, group)
+    } else {
+        parse_typed_patterns(text, rule_type, default_target, group)
+    }
+}
+
+fn is_comment(line: &str) -> bool {
+    line.is_empty() || line.starts_with(['#', ';']) || line.starts_with("//")
+}
+
+pub(super) fn parse_document(
+    text: &str,
+    default_target: &str,
+    default_group: &str,
+    mut skipped: Option<&mut BTreeMap<&'static str, usize>>,
+) -> BatchParseResult {
+    let text = text.trim_start_matches('\u{feff}');
     let default_target = normalize_target(default_target).unwrap_or("proxy");
     let mut out = BatchParseResult::default();
     let mut active_group = default_group.trim().to_string();
-    for (idx, raw) in text.lines().enumerate() {
-        let line_no = idx + 1;
+    let yaml = clash::is_yaml(text);
+    let entries;
+    let lines: Box<dyn Iterator<Item = (usize, &str)> + '_> = if yaml {
+        entries = match clash::entries(text) {
+            Ok(rows) => rows,
+            Err(e) => {
+                out.errors.push(e);
+                return out;
+            }
+        };
+        Box::new(entries.iter().map(|(n, row)| (*n, row.as_str())))
+    } else {
+        Box::new(text.lines().enumerate().map(|(i, line)| (i + 1, line)))
+    };
+    let mut count = 0;
+    // Expanding a port list duplicates the optional comment and group on
+    // every rule. Bound that work independently of the input length.
+    let mut metadata_budget = 4 * MAX_RULE_LIST_BYTES;
+    // Text-only domain providers have no YAML header. Explicit provider
+    // markers distinguish their exact bare hosts from legacy suffix lists.
+    let provider = yaml
+        || text.lines().any(|raw| {
+            let line = raw.trim().trim_matches(['\'', '"']);
+            !is_comment(line)
+                && !line.contains(',')
+                && (line.starts_with(['+', '.']) || line.contains('*'))
+        });
+    for (line_no, raw) in lines {
         let trimmed = raw.trim();
-        if let Some(g) = parse_group_directive(trimmed) {
+        if !yaml
+            && skipped.is_none()
+            && let Some(g) = parse_group_directive(trimmed)
+        {
             active_group = g;
             continue;
         }
-        let (line, name) = split_line_and_name(raw);
-        if line.is_empty() {
+        if is_comment(trimmed) {
             continue;
         }
-        match parse_one_line(line, default_target) {
-            Ok(mut rule) => {
-                rule.name = name.to_owned();
-                rule.group = active_group.clone();
-                out.rules.push(rule);
-            }
-            Err(message) => out.errors.push(BatchLineError {
+        count += 1;
+        if count > MAX_RULE_LIST_RULES || out.rules.len() >= MAX_RULE_LIST_RULES {
+            out.errors.push(BatchLineError {
                 line: line_no,
-                message,
-            }),
+                message: "一次最多导入 32768 条规则".into(),
+            });
+            break;
+        }
+        // YAML has already removed comments. A hash inside a quoted
+        // policy name is data and must not truncate the selector.
+        let (line, name) = if yaml {
+            (trimmed, "")
+        } else {
+            split_line_and_name(trimmed)
+        };
+        let line = if !yaml
+            && line.len() >= 2
+            && line.starts_with(['\'', '"'])
+            && line.as_bytes().first() == line.as_bytes().last()
+        {
+            line[1..line.len() - 1].trim()
+        } else {
+            line
+        };
+        if let Some(omitted) = skipped.as_deref_mut()
+            && let Some(kind) = clash::omission(line)
+        {
+            *omitted.entry(kind).or_default() += 1;
+            continue;
+        }
+        let remaining = MAX_RULE_LIST_RULES - out.rules.len();
+        let parsed = if line.contains(',') {
+            parse_clash_line(line, default_target, remaining)
+        } else {
+            parse_one_line(line, default_target, provider).map(|r| vec![r])
+        };
+        match parsed {
+            Ok(rules) => {
+                let name = if skipped.is_some() { "" } else { name };
+                let cost = rules.len().saturating_mul(name.len() + active_group.len());
+                if cost > metadata_budget {
+                    out.errors.push(BatchLineError {
+                        line: line_no,
+                        message: "展开后的分组或备注过长".into(),
+                    });
+                    break;
+                }
+                metadata_budget -= cost;
+                for mut rule in rules {
+                    rule.name = name.to_owned();
+                    rule.group.clone_from(&active_group);
+                    out.rules.push(rule);
+                }
+            }
+            Err(message) => {
+                out.errors.push(BatchLineError {
+                    line: line_no,
+                    message: if yaml {
+                        "Clash 规则类型、匹配内容或附加参数无效".into()
+                    } else {
+                        message
+                    },
+                });
+                if skipped.is_some() {
+                    break;
+                }
+            }
         }
     }
     out
@@ -106,7 +256,13 @@ pub fn make_typed_rule(
 pub fn rule_type_supports_bulk(rule_type: &str) -> bool {
     matches!(
         rule_type,
-        "domain" | "domain-suffix" | "domain-keyword" | "ip-cidr" | "geoip"
+        "domain"
+            | "domain-suffix"
+            | "domain-keyword"
+            | "domain-wildcard"
+            | "domain-pattern"
+            | "ip-cidr"
+            | "geoip"
     )
 }
 
@@ -121,18 +277,41 @@ pub fn parse_typed_patterns(
     group: &str,
 ) -> BatchParseResult {
     let target = normalize_target(target).unwrap_or("proxy");
-    let typ = known_rule_type(rule_type).unwrap_or("domain-suffix");
+    let mut out = BatchParseResult::default();
+    let Some(typ) = known_rule_type(rule_type) else {
+        out.errors.push(BatchLineError {
+            line: 1,
+            message: "Unknown rule type".into(),
+        });
+        return out;
+    };
     let group = group.trim();
     let split_words = matches!(typ, "domain" | "domain-suffix" | "domain-keyword" | "geoip");
-    let mut out = BatchParseResult::default();
     for (idx, raw) in text.lines().enumerate() {
         let line_no = idx + 1;
+        let trimmed = raw.trim();
+        if is_comment(trimmed) {
+            continue;
+        }
+        // Strip trailing "# comment" that is not part of the pattern.
         let (line, _) = split_line_and_name(raw);
+        if line.is_empty() {
+            continue;
+        }
         let tokens = line
             .split(|c: char| c == ',' || (split_words && (c == ';' || c.is_whitespace())))
             .map(str::trim)
             .filter(|s| !s.is_empty());
         for token in tokens {
+            if out.rules.len() + out.errors.len() >= MAX_RULE_LIST_RULES
+                || (out.rules.len() + 1).saturating_mul(group.len()) > 4 * MAX_RULE_LIST_BYTES
+            {
+                out.errors.push(BatchLineError {
+                    line: line_no,
+                    message: "规则数量或分组名称长度超出限制".into(),
+                });
+                return out;
+            }
             match build_rule(typ, token, target) {
                 Ok(mut rule) => {
                     rule.group = group.to_owned();
@@ -381,34 +560,7 @@ fn insert_new_rules(
     }
 }
 
-fn parse_one_line(line: &str, default_target: &str) -> Result<RoutingRule, String> {
-    if line
-        .get(..7)
-        .is_some_and(|head| head.eq_ignore_ascii_case("SOURCE,"))
-    {
-        let mut parts = line.splitn(3, ',');
-        parts.next();
-        let scope = parts.next().unwrap_or("");
-        let rest = parts
-            .next()
-            .ok_or("SOURCE requires an address and a complete rule")?;
-        if rest
-            .get(..7)
-            .is_some_and(|head| head.eq_ignore_ascii_case("SOURCE,"))
-        {
-            return Err("Nested SOURCE is not supported".into());
-        }
-        let mut rule = parse_clash_line(rest, default_target)?;
-        rule.source = crate::router::normalize_rule_source(scope)?;
-        if rule.source.is_empty() {
-            return Err("SOURCE requires an IP address or network".into());
-        }
-        return Ok(rule);
-    }
-    // Clash CSV: TYPE,value,action  or MATCH,action
-    if line.contains(',') {
-        return parse_clash_line(line, default_target);
-    }
+fn parse_one_line(line: &str, default_target: &str, provider: bool) -> Result<RoutingRule, String> {
     // Explicit arrow: type:pattern->target  /  type pattern -> target
     if let Some((left, right)) = line.split_once("->") {
         let target = normalize_target(right.trim())
@@ -434,31 +586,101 @@ fn parse_one_line(line: &str, default_target: &str) -> Result<RoutingRule, Strin
         return build_rule(typ, pat.trim(), default_target);
     }
     // Auto-detect plain value
-    auto_detect(line, default_target)
+    auto_detect(line, default_target, provider)
 }
 
-fn parse_clash_line(line: &str, default_target: &str) -> Result<RoutingRule, String> {
-    let mut parts = line.split(',').map(str::trim).filter(|s| !s.is_empty());
-    let typ_raw = parts.next().ok_or("Empty rule")?;
-    let typ = known_rule_type(typ_raw).ok_or_else(|| format!("Unknown rule type '{typ_raw}'"))?;
-    if typ == "match" {
-        let target = parts
-            .next()
-            .and_then(normalize_target)
-            .ok_or_else(|| "MATCH/FINAL requires a target".to_string())?;
-        return build_rule(typ, "*", target);
+fn parse_clash_line(
+    line: &str,
+    default_target: &str,
+    remaining: usize,
+) -> Result<Vec<RoutingRule>, String> {
+    let mut fields = line.split(',').map(str::trim);
+    let mut kind = fields.next().unwrap_or_default();
+    let mut source = String::new();
+    if kind.eq_ignore_ascii_case("source") {
+        source = crate::router::normalize_rule_source(fields.next().unwrap_or_default())?;
+        if source.is_empty() {
+            return Err("SOURCE requires an IP address or network".into());
+        }
+        kind = fields.next().unwrap_or_default();
     }
-    let pattern = parts
-        .next()
-        .ok_or_else(|| format!("{typ} requires a pattern"))?;
-    // Public Clash lists name a policy group this config does not have.
-    // Keep the rule on the proxy path instead of dropping the line.
-    let target = match parts.next() {
-        None => default_target,
-        Some(flag) if flag.eq_ignore_ascii_case("no-resolve") => default_target,
-        Some(action) => normalize_target(action).unwrap_or("proxy"),
+    let typ = known_rule_type(kind).ok_or_else(|| format!("Unknown rule type '{kind}'"))?;
+    // The native PORT alias historically accepts blank separators.
+    // Keep Clash selectors strict so an empty pattern cannot shift fields.
+    let legacy_port = kind.eq_ignore_ascii_case("port");
+    let mut parts: Vec<_> = fields
+        .filter(|field| !legacy_port || !field.is_empty())
+        .take(remaining + 3)
+        .collect();
+    if parts.len() > remaining + 2 {
+        return Err("Too many rule fields".into());
+    }
+    if parts.is_empty() || parts.contains(&"") {
+        return Err(format!("{typ} requires non-empty fields"));
+    }
+    if typ == "match" {
+        let target = normalize_target(parts[0])
+            .filter(|_| parts.len() == 1)
+            .ok_or("MATCH/FINAL requires a target")?;
+        let mut rule = build_rule(typ, "*", target)?;
+        rule.source = source;
+        return Ok(vec![rule]);
+    }
+    // Never turn a source condition into a destination rule, or silently
+    // discard an additional condition we don't know how to match.
+    if parts
+        .last()
+        .is_some_and(|s| s.eq_ignore_ascii_case("no-resolve"))
+    {
+        if !matches!(typ, "ip-cidr" | "ip-cidr6" | "geoip") || parts.len() < 2 {
+            return Err("no-resolve requires an IP rule".into());
+        }
+        parts.pop();
+    }
+    let target = if parts.len() == 1
+        || (typ == "dst-port" && parts.last().is_some_and(|s| is_port_list(s)))
+    {
+        default_target
+    } else {
+        let action = parts.pop().unwrap();
+        if (action.starts_with("group:") || action.starts_with("node:"))
+            && normalize_target(action).is_none()
+        {
+            return Err("Invalid group or node target".into());
+        }
+        if matches!(
+            action.to_ascii_lowercase().as_str(),
+            "src" | "no-resolve" | "pass"
+        ) {
+            return Err("Unsupported Clash rule modifier or action".into());
+        }
+        // Third-party policy names have no local identity. Use the selected
+        // exit, while preserving explicit native group and node references.
+        normalize_target(action).unwrap_or(default_target)
     };
-    build_rule(typ, pattern, target)
+    if typ != "dst-port" {
+        if parts.len() != 1 {
+            return Err("Unexpected extra rule fields".into());
+        }
+        let mut rule = build_rule(typ, parts[0], target)?;
+        rule.source = source;
+        return Ok(vec![rule]);
+    }
+    let mut rules = Vec::new();
+    for value in parts.iter().flat_map(|part| part.split('/')) {
+        if rules.len() == remaining {
+            return Err("一次最多导入 32768 条规则".into());
+        }
+        let mut rule = build_rule(typ, value.trim(), target)?;
+        rule.source.clone_from(&source);
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
+fn is_port_list(s: &str) -> bool {
+    s.bytes()
+        .all(|c| c.is_ascii_digit() || matches!(c, b'/' | b'-'))
 }
 
 fn parse_typed_left(left: &str, target: &str) -> Result<RoutingRule, String> {
@@ -474,23 +696,34 @@ fn parse_typed_left(left: &str, target: &str) -> Result<RoutingRule, String> {
     Err(format!("Cannot parse typed rule '{left}'"))
 }
 
-fn auto_detect(value: &str, target: &str) -> Result<RoutingRule, String> {
-    let v = value.trim();
-    if v.contains('/')
-        && let Ok(rule) = build_rule("ip-cidr", v, target)
+fn auto_detect(value: &str, target: &str, provider: bool) -> Result<RoutingRule, String> {
+    let value = value.trim();
+    if let Ok(ip) = value.parse::<std::net::IpAddr>() {
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        return build_rule("ip-cidr", &format!("{ip}/{prefix}"), target);
+    }
+    if value.contains('/') {
+        return build_rule("ip-cidr", value, target)
+            .map_err(|e| format!("Unrecognized pattern '{value}': {e}"));
+    }
+    if let Some(base) = value.strip_prefix("+.")
+        && !base.contains('*')
     {
-        return Ok(rule);
+        if base.starts_with('.') {
+            return Err("Invalid domain suffix".into());
+        }
+        return build_rule("domain-suffix", base, target);
     }
-    if looks_like_ipv4(v) {
-        let cidr = format!("{v}/32");
-        return build_rule("ip-cidr", &cidr, target);
+    if value.contains('*') || value.starts_with('.') {
+        return build_rule("domain-pattern", value, target);
     }
-    if looks_like_domain(v) {
-        return build_rule("domain-suffix", v, target);
-    }
-    Err(format!(
-        "Unrecognized pattern '{v}' (use domain, CIDR, or TYPE,pattern,TARGET)"
-    ))
+    // Domain providers list exact hosts. Preserve Sockrocket's long-standing
+    // suffix default for plain text lists without a provider wrapper.
+    build_rule(
+        if provider { "domain" } else { "domain-suffix" },
+        value,
+        target,
+    )
 }
 
 fn build_rule(rule_type: &str, pattern: &str, target: &str) -> Result<RoutingRule, String> {
@@ -510,7 +743,9 @@ fn build_rule(rule_type: &str, pattern: &str, target: &str) -> Result<RoutingRul
         "match" => "*".to_string(),
         "geoip" => {
             let p = pattern.trim();
-            if p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic()) {
+            if p.eq_ignore_ascii_case("PRIVATE")
+                || (p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic()))
+            {
                 p.to_uppercase()
             } else {
                 return Err(format!("Invalid GeoIP code '{pattern}'"));
@@ -518,6 +753,7 @@ fn build_rule(rule_type: &str, pattern: &str, target: &str) -> Result<RoutingRul
         }
         "ip-cidr" => normalize_cidr(pattern)?,
         "domain" | "domain-suffix" => normalize_domain(pattern)?,
+        "domain-wildcard" | "domain-pattern" => normalize_domain_pattern(rule_type, pattern)?,
         "domain-set" => domain_set_members(pattern)
             .map(|member| {
                 member.map(|(suffix, name)| if suffix { format!("+.{name}") } else { name })
@@ -526,8 +762,8 @@ fn build_rule(rule_type: &str, pattern: &str, target: &str) -> Result<RoutingRul
             .join("|"),
         "domain-keyword" => {
             let s = pattern.trim().to_lowercase();
-            if s.is_empty() || s.chars().any(char::is_whitespace) {
-                return Err("Keyword must be non-empty without spaces".into());
+            if s.is_empty() || s.contains('#') || s.chars().any(char::is_whitespace) {
+                return Err("Keyword must be non-empty without spaces or #".into());
             }
             s
         }
@@ -556,6 +792,8 @@ fn known_rule_type(s: &str) -> Option<&'static str> {
     Some(match s.to_ascii_lowercase().as_str() {
         "domain" => "domain",
         "domain-set" => "domain-set",
+        "domain-wildcard" => "domain-wildcard",
+        "domain-pattern" => "domain-pattern",
         "domain-suffix" | "domain_suffix" | "domainsuffix" => "domain-suffix",
         "domain-keyword" | "domain_keyword" | "domainkeyword" => "domain-keyword",
         "ip-cidr" | "ip_cidr" | "ipcidr" => "ip-cidr",
@@ -577,7 +815,7 @@ fn normalize_target(s: &str) -> Option<&str> {
     match s.trim().to_ascii_lowercase().as_str() {
         "direct" | "dir" => Some("direct"),
         "proxy" | "proxied" => Some("proxy"),
-        "reject" | "block" | "deny" => Some("reject"),
+        "reject" | "reject-drop" | "block" | "deny" => Some("reject"),
         _ => None,
     }
 }
@@ -586,6 +824,8 @@ fn export_type(t: &str) -> &'static str {
     match t {
         "domain" => "DOMAIN",
         "domain-set" => "DOMAIN-SET",
+        "domain-wildcard" => "DOMAIN-WILDCARD",
+        "domain-pattern" => "DOMAIN-PATTERN",
         "domain-suffix" => "DOMAIN-SUFFIX",
         "domain-keyword" => "DOMAIN-KEYWORD",
         "ip-cidr" => "IP-CIDR",
@@ -620,6 +860,49 @@ pub(crate) fn domain_set_members(
         }
         Ok((suffix, normalize_domain(name)?))
     })
+}
+
+/// DOMAIN-WILDCARD uses character globs. A provider star instead consumes
+/// one whole label, and leading "." / "+." carry distinct apex semantics.
+pub(crate) fn normalize_domain_pattern(kind: &str, pattern: &str) -> Result<String, String> {
+    let pattern = pattern.trim();
+    let pattern = pattern.strip_suffix('.').unwrap_or(pattern);
+    let prefix = if kind == "domain-pattern" && pattern.starts_with("+.") {
+        "+."
+    } else if kind == "domain-pattern" && pattern.starts_with('.') {
+        "."
+    } else {
+        ""
+    };
+    let mut normalized = prefix.to_owned();
+    for (i, label) in pattern[prefix.len()..].split('.').enumerate() {
+        if i > 0 {
+            normalized.push('.');
+        }
+        if label.is_empty() || label.len() > 253 {
+            return Err("Invalid wildcard domain".into());
+        }
+        if label.contains(['*', '?']) {
+            if (kind == "domain-pattern" && label != "*")
+                || !label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'*' | b'?'))
+            {
+                return Err("Invalid wildcard label".into());
+            }
+            normalized.push_str(&label.to_ascii_lowercase());
+        } else {
+            let name = normalize_domain(label)?;
+            if name.len() > 63 || name.contains('.') {
+                return Err("Invalid domain label".into());
+            }
+            normalized.push_str(&name);
+        }
+    }
+    if normalized.len() > 253 + prefix.len() {
+        return Err("Wildcard domain too long".into());
+    }
+    Ok(normalized)
 }
 
 fn normalize_domain(pattern: &str) -> Result<String, String> {
@@ -659,8 +942,8 @@ fn looks_like_domain(s: &str) -> bool {
         })
 }
 
-fn looks_like_ipv4(s: &str) -> bool {
-    s.parse::<std::net::Ipv4Addr>().is_ok()
+fn looks_like_cidr(s: &str) -> bool {
+    s.contains('/') && normalize_cidr(s).is_ok()
 }
 
 fn normalize_cidr(s: &str) -> Result<String, String> {
@@ -685,9 +968,9 @@ fn valid_port_pattern(s: &str) -> bool {
         let (Ok(min), Ok(max)) = (a.parse::<u16>(), b.parse::<u16>()) else {
             return false;
         };
-        return min <= max;
+        return min > 0 && min <= max;
     }
-    s.parse::<u16>().is_ok()
+    s.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 #[cfg(test)]
@@ -943,6 +1226,39 @@ mod tests {
         assert_eq!(parsed.rules[0].pattern, "x.com");
         assert_eq!(parsed.rules[1].rule_type, "match");
         assert_eq!(parsed.rules[1].target, "direct");
+    }
+
+    #[test]
+    fn strict_paste_never_turns_unknown_selectors_into_domains() {
+        for line in [
+            "GEOSITE,cn,DIRECT",
+            "UNKNOWN,example.org,PROXY",
+            "bad,cn,REJECT",
+            "TYPO,example.org,Other",
+            "SRC-IP-CIDR,192.0.2.0/24,DIRECT",
+        ] {
+            let parsed = parse_rule_input(line, "domain-suffix", "direct", "G");
+            assert_eq!(parsed.errors.len(), 1, "{line}");
+            assert!(parsed.rules.is_empty());
+        }
+        assert_eq!(
+            parse_rule_input("cn,us,jp", "geoip", "direct", "G")
+                .rules
+                .len(),
+            3
+        );
+        assert_eq!(
+            parse_rule_input("a.b, c.d", "domain", "direct", "G")
+                .rules
+                .len(),
+            2
+        );
+        let large = format!(
+            "DST-PORT,{}443,DIRECT # {}",
+            "80/".repeat(1000),
+            "a".repeat(9000)
+        );
+        assert!(!parse_batch_rules(&large, "proxy").errors.is_empty());
     }
 
     #[test]

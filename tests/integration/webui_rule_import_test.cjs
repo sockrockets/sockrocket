@@ -1,4 +1,4 @@
-// Link imports are read-only until preview confirmation and must stay in one group.
+// Link and pasted Clash previews are read-only until the user confirms.
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const source=fs.readFileSync('merlin/webui/sockrocket.asp','utf8');
 const elements={},requests=[],messages=[];let discard=true;
@@ -15,6 +15,7 @@ assert.equal(read[1].target,'group:Japan');assert.equal(read[1].group,'Emby');as
 c.fetchRuleList();assert.equal(requests.length,0,'duplicate fetch is disabled');
 read[2]({ok:true,count:2,skipped:{'IP-ASN':5,'PROCESS-NAME':5},text:'DOMAIN,new.invalid,group:Japan\nGEOIP,CN,DIRECT'});
 assert.match(element('rule-import-state').textContent,/IP-ASN × 5、PROCESS-NAME × 5/);
+assert.match(element('rule-preview-summary').textContent,/IP-ASN × 5、PROCESS-NAME × 5/);
 assert.equal(requests.length,0,'successful fetch must not apply');assert.equal(c.ruleWorkspaceDirty(),true);
 assert.match(element('rule-batch').value,/group:Japan/);c.previewRuleChanges();assert.equal(requests.length,0);
 element('rule-dup').value='replace';c.previewRuleChanges();c.applyRulePreview();let add=request('batch_add_rules');
@@ -81,4 +82,110 @@ request('fetch_rule_list')[2]({ok:true,text:packed,count:1,packed_domains:3,prev
 assert.match(element('rule-import-state').textContent,/3 个域名/);
 assert.equal(element('rule-batch').value,packed);
 assert.match(element('rule-preview-text').textContent,/域名集合（3 个域名）.*DIRECT/);
-c.applyRulePreview();assert.equal(request('batch_add_rules')[1].preview_token,'b'.repeat(96));
+c.applyRulePreview();add=request('batch_add_rules');assert.equal(add[1].preview_token,'b'.repeat(96));
+add[2]({ok:true});request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'v7'});
+
+// Only the extracted rules should be shown and sent back when confirming a profile.
+const yaml='proxies:\n  - name: Private\n    password: never-echo-this\nrules:\n  - GEOIP,PRIVATE,DIRECT\n  - DOMAIN-WILDCARD,api-?.*.example.org,Japan\n  - MATCH,PROXY';
+const normalized='GEOIP,PRIVATE,DIRECT\nDOMAIN-WILDCARD,api-?.*.example.org,group:Japan';
+const parsed={ok:true,count:2,skipped:{MATCH:1},text:normalized};
+c.changeRuleGroup('Emby');c.startRuleAddition();
+c.RULE_TARGET_LABEL['group:Japan']='Japan';element('rule-target').value='group:Japan';
+element('rule-entry-mode').value='bulk';
+element('rule-batch').value=yaml;
+element('rule-priority').value='7';
+element('rule-source').value='192.0.2.4';
+c.previewRuleChanges();read=request('preview_rule_list');
+assert.equal(read[1].text,yaml);
+assert.equal(read[1].cache_preview,false,'device-scoped paste must keep the selected source');
+assert.equal(read[1].target,'group:Japan');
+assert.equal(read[1].group,'Emby');
+assert.equal(c.rulePending,false);
+assert.equal(element('rule-bulk-preview').disabled,true);
+read[5](52);assert.match(element('rule-bulk-preview').textContent,/52%/);
+c.previewRuleChanges();assert.equal(requests.length,0,'no duplicate preview');
+read[2](parsed);
+assert.equal(element('rule-bulk-preview').disabled,false);
+assert.equal(element('rule-preview-dialog').open,true);
+assert.equal(element('rule-preview-text').textContent,normalized);
+assert.match(element('rule-preview-summary').textContent,/MATCH × 1/);
+assert.doesNotMatch(element('rule-preview-summary').textContent,/never-echo-this|proxies/);
+assert.equal(element('rule-batch').value,yaml);
+assert.equal(requests.length,0,'preview must not write');
+element('rule-priority').value='8';c.applyRulePreview();
+assert.equal(requests.length,0,'post-preview edits require a fresh preview');
+c.previewRuleChanges();request('preview_rule_list')[2](parsed);c.applyRulePreview();
+add=request('batch_add_rules');
+assert.equal(add[1].text,normalized);
+assert.doesNotMatch(JSON.stringify(add[1]),/never-echo-this|proxies/);
+assert.equal(add[1].group,'Emby');assert.equal(add[1].target,'group:Japan');
+assert.equal(add[1].priority,8);assert.equal(add[1].source,'192.0.2.4');
+add[2]({ok:false,msg:'retry'});request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'v8'});
+assert.equal(element('rule-batch').value,yaml,'failed confirmation retains the original draft');
+
+// A large normalized list can reuse the same private token as link previews,
+// but only if the user's requested changes are append-only in a named group.
+element('rule-source').value='';element('rule-dup').value='replace';
+c.previewRuleChanges();read=request('preview_rule_list');
+assert.equal(read[1].cache_preview,false);
+read[2]({...parsed,preview_token:'c'.repeat(96)});c.applyRulePreview();add=request('batch_add_rules');
+assert.equal(add[1].text,normalized);assert.equal(add[1].replace,true);assert.equal(add[1].group_only,false);
+add[2]({ok:false,msg:'retry'});request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'v8'});
+element('rule-dup').value='skip';c.previewRuleChanges();read=request('preview_rule_list');
+assert.equal(read[1].cache_preview,true);
+read[2]({...parsed,preview_token:'d'.repeat(96)});c.applyRulePreview();add=request('batch_add_rules');
+assert.equal(add[1].preview_token,'d'.repeat(96));assert.equal(add[1].group_only,true);
+assert.equal(add[1].replace,false);assert.equal(add[1].priority,8);
+assert.equal(Object.hasOwn(add[1],'text'),false);
+assert.doesNotMatch(JSON.stringify(add[1]),/never-echo-this|proxies/);
+add[2]({ok:false,preview_unavailable:true,msg:'预览过期'});request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'v8'});
+assert.equal(element('rule-batch').value,yaml);
+
+// A slow response must not approve newer edits, including switching to a different group.
+c.previewRuleChanges();read=request('preview_rule_list');element('rule-target').value='direct';read[2](parsed);
+assert.equal(element('rule-preview-dialog').open,false);
+assert.match(messages.at(-1),/重新预览/);
+c.previewRuleChanges();read=request('preview_rule_list');c.changeRuleGroup('Other');read[2](parsed);
+assert.equal(element('rule-preview-dialog').open,false);assert.equal(element('rule-batch').value,'');
+assert.equal(c.RULE_SELECTED_GROUP,'Other');
+c.startRuleAddition();element('rule-entry-mode').value='bulk';
+for(const document of ["\uFEFF# comment\npayload:\n  - '+.example.com'","# comment\n- example.com", "['example.com']", '{"rules":["DOMAIN,example.com,DIRECT"]}',"---\nrules: []"]){
+  element('rule-batch').value=document;c.previewRuleChanges();read=request('preview_rule_list');
+  assert.equal(read[1].text,document);read[3]({ok:false,msg:'无法解析'});
+  assert.equal(element('rule-preview-dialog').open,false);
+  assert.equal(element('rule-batch').value,document);
+}
+element('rule-batch').value='proxies:\n  - password: never-echo-this';
+c.previewRuleChanges();assert.equal(element('rule-preview-dialog').open,false);
+assert.doesNotMatch(messages.at(-1),/never-echo-this/);
+assert.equal(requests.length,0);
+// A classical .list can also mix destination and unsupported rules.
+element('rule-batch').value='# mixed\nDOMAIN,example.org,PROXY\nGEOSITE,CN,DIRECT';
+c.previewRuleChanges();read=request('preview_rule_list');
+read[2]({ok:true,text:'DOMAIN,example.org,PROXY',count:1,skipped:{GEOSITE:1}});
+assert.match(element('rule-preview-summary').textContent,/GEOSITE × 1/);
+assert.equal(element('rule-preview-text').textContent,'DOMAIN,example.org,PROXY');
+assert.equal(requests.length,0);
+element('rule-preview-dialog').close();
+for(const native of ['# @group Test\nDOMAIN,x.test,PROXY','DOMAIN,x.test,PROXY # title','CN,JP,US','aa.test,bb.test']){
+  assert.equal(c.isPastedClashList(native),false,native);
+}
+const csv='# rules: not YAML\n# - payload:\nSOURCE,192.0.2.1,DST-PORT,80/443/8000-8002,DIRECT';
+element('rule-batch').value=csv;c.previewRuleChanges();
+assert.equal(requests.length,0);assert.equal(element('rule-preview-text').textContent,csv);
+element('rule-preview-dialog').close();c.cancelRuleEditor();
+
+// A partial YAML preview must never delete omitted group members.
+c.changeRuleGroup('Emby');c.changeRuleWorkspaceMode('bulk');
+element('rule-batch').value=yaml;c.previewRuleChanges();request('preview_rule_list')[2](parsed);
+assert.equal(element('rule-preview-dialog').open,false);
+assert.match(messages.at(-1),/整组替换.*MATCH × 1/);
+assert.equal(element('rule-batch').value,yaml);assert.equal(requests.length,0);
+element('rule-batch').value=yaml.split('\n  - MATCH')[0];c.previewRuleChanges();
+read=request('preview_rule_list');assert.equal(read[1].cache_preview,false);
+read[2]({...parsed,skipped:{}});c.applyRulePreview();
+const replace=request('replace_rule_group');
+assert.equal(replace[1].text,normalized);
+assert.doesNotMatch(JSON.stringify(replace[1]),/never-echo-this|proxies/);
+assert.equal(replace[1].group,'Emby');assert.equal(replace[1].revision,'v8');
+console.log('PASS: Clash YAML redaction, skipped counts, explicit confirmation, source and draft protection, strict replacement');

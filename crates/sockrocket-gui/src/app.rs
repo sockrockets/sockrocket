@@ -1946,11 +1946,24 @@ impl AppState {
                 );
             }
             HealthEvent::AutoSwitched {
-                node_index: _,
                 node_name,
                 node_key,
+                previous_node_key,
                 latency_ms,
+                ..
             } => {
+                if !self.health_check.enabled || !self.health_check.auto_switch {
+                    return;
+                }
+                if let Some(previous) = previous_node_key
+                    && self
+                        .active_proxy_node
+                        .and_then(|i| self.nodes.get(i))
+                        .is_none_or(|node| node_fingerprint(node) != previous)
+                {
+                    // A manual hot swap superseded the queued failover event.
+                    return;
+                }
                 let Some(node_index) = self
                     .nodes
                     .iter()
@@ -3732,7 +3745,8 @@ impl AppState {
                                 vec![(url.clone(), new_nodes)],
                             )
                             .unwrap_or_default();
-                        this.selected_node = config.active_node;
+                        // Unlike the router, the desktop supports no selection at all.
+                        this.selected_node = this.selected_node.and(config.active_node);
                         this.nodes = config.nodes;
                         this.subscriptions = config.subscriptions;
                         this.groups = config.groups;
