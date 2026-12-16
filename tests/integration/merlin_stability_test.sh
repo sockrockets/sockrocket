@@ -1003,14 +1003,15 @@ test_recycled_controller_pids() {
     PROC_BASE="$SANDBOX/proc"
     mkdir -p "$PROC_BASE/123" "$SOCKROCKET_RUNTIME_DIR"
     kill() { echo "$*" >> "$SANDBOX/signals"; }
-    printf '/bin/sh\000%s\000guard\000' "$SOCKROCKET_SCRIPTS/sockrocket.sh" > "$PROC_BASE/123/cmdline"
+    printf '/bin/sh\000/tmp/unrelated.sh\000' > "$PROC_BASE/123/cmdline"
     awk 'BEGIN { printf "123 (worker in shell) S"; for(i=4; i<=21; i++) printf " 0"; print " 9876" }' > "$PROC_BASE/123/stat"
     for role in guard supervisor; do
         legacy="$SOCKROCKET_DIR/sockrocket-$role.pid"
         echo 123 > "$legacy"
-        "stop_$role"
-        [ ! -f "$legacy" ] || exit 1
+        retire_legacy_controllers || exit 1
+        [ ! -f "$legacy" ] && [ ! -f "$SOCKROCKET_DIR/stopped" ] || exit 1
     done
+    printf '/bin/sh\000%s\000guard\000' "$SOCKROCKET_SCRIPTS/sockrocket.sh" > "$PROC_BASE/123/cmdline"
     echo 123 > "$GUARD_PID_FILE"
     stop_guard
     echo '123 9875' > "$GUARD_PID_FILE"
@@ -1022,6 +1023,61 @@ test_recycled_controller_pids() {
     stop_guard
     check '-9 123' "$(cat "$SANDBOX/signals")" 'verified guard signalled once'
     [ ! -f "$GUARD_PID_FILE" ] || exit 1
+}
+
+legacy_controller_fixture() {
+    PROC_BASE="$SANDBOX/proc"
+    mkdir -p "$PROC_BASE/321" "$PROC_BASE/322"
+    echo 321 > "$SOCKROCKET_DIR/sockrocket-guard.pid"
+    echo 322 > "$SOCKROCKET_DIR/sockrocket-supervisor.pid"
+    # Old subshells retain the original start/restart command line.
+    printf '/bin/sh\000%s\000restart\000' "$SOCKROCKET_SCRIPTS/sockrocket.sh" > "$PROC_BASE/321/cmdline"
+    printf '/bin/sh\000%s\000start\000' "$SOCKROCKET_SCRIPTS/sockrocket.sh" > "$PROC_BASE/322/cmdline"
+    kill() { echo "$*" >> "$SANDBOX/signals"; }
+    is_running() { return 1; }
+    sync_softcenter_state() { :; }
+    kill_stray_daemons() { :; }
+    remove_cron() { :; }
+    restore_core_pattern() { :; }
+    prune_core_dumps() { :; }
+    restore_direct_network() { touch "$SANDBOX/direct"; }
+    ensure_nat_hook() { :; }
+}
+
+test_offline_restart_drains_old_controllers() {
+    legacy_controller_fixture
+    ticks=0
+    sleep() {
+        # Simulate a guard asleep across a fast stop/start, and a supervisor
+        # finishing a slower probe. Both only notice the stopped marker.
+        [ -f "$SANDBOX/direct" ] && [ -f "$SOCKROCKET_DIR/stopped" ] || exit 1
+        ticks=$((ticks + 1))
+        case "$ticks" in
+            3) rm -f "$PROC_BASE/321/cmdline" ;;
+            6) rm -f "$PROC_BASE/322/cmdline" ;;
+        esac
+    }
+    do_start() {
+        [ ! -f "$PROC_BASE/321/cmdline" ] && [ ! -f "$PROC_BASE/322/cmdline" ] || exit 1
+        rm -f "$SOCKROCKET_DIR/stopped"
+    }
+    do_restart || exit 1
+    check 6 "$ticks" 'old guard and supervisor observed Stop before restart'
+    [ ! -f "$SOCKROCKET_DIR/sockrocket-guard.pid" ] &&
+        [ ! -f "$SOCKROCKET_DIR/sockrocket-supervisor.pid" ] &&
+        [ ! -f "$SANDBOX/signals" ] || exit 1
+}
+
+test_offline_restart_preserves_stop_on_timeout() {
+    legacy_controller_fixture
+    if do_restart; then echo 'restart ignored a stuck legacy guard' >&2; exit 1; fi
+    [ -f "$SOCKROCKET_DIR/stopped" ] && [ -f "$SANDBOX/direct" ] || exit 1
+    # Even a later explicit start must not race a guard left by a failed stop.
+    do_api_start() { echo 'started while old guard still alive' >&2; exit 1; }
+    if do_start; then exit 1; fi
+    [ -f "$SOCKROCKET_DIR/stopped" ] &&
+        [ -f "$SOCKROCKET_DIR/sockrocket-guard.pid" ] &&
+        [ ! -f "$SANDBOX/signals" ] || exit 1
 }
 
 test_verify_ipv4_capture() {
@@ -1113,6 +1169,8 @@ SH
 }
 
 run_test test_recycled_controller_pids
+run_test test_offline_restart_drains_old_controllers
+run_test test_offline_restart_preserves_stop_on_timeout
 run_test test_verify_ipv4_capture
 run_test test_watchdog_verifies_firewall_rebuild
 run_test test_dns_outage_keeps_healthy_listener

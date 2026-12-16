@@ -3723,25 +3723,47 @@ fn act_replace_rule_group(post: &J) -> J {
     let default_enabled = members.iter().any(|r| r.enabled);
     let default_priority = members[0].priority;
     let mut previous_by_key = std::collections::HashMap::with_capacity(members.len());
+    // The editor omits flags and priorities. For repeated matches, restore
+    // each action in original occurrence order so a later enabled row cannot
+    // inherit an earlier disabled row's position in a tie. Unique matches
+    // need no queue and still retain their metadata when the action changes.
+    let mut variants = std::collections::HashMap::new();
     for &rule in &members {
-        previous_by_key
-            .entry((
-                rule_kind(&rule.rule_type),
-                rule.pattern.as_str(),
-                rule.source.as_str(),
-            ))
-            .or_insert(rule);
+        let key = (
+            rule_kind(&rule.rule_type),
+            rule.pattern.as_str(),
+            rule.source.as_str(),
+        );
+        match previous_by_key.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(rule);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let first = *entry.get();
+                variants
+                    .entry((key, first.target.as_str()))
+                    .or_insert_with(|| std::collections::VecDeque::from([first]));
+                variants
+                    .entry((key, rule.target.as_str()))
+                    .or_default()
+                    .push_back(rule);
+            }
+        }
     }
     for rule in &mut incoming {
         rule.group.clone_from(&new_group);
         if post.get("source").is_some() || rule.source.is_empty() {
             rule.source.clone_from(&source);
         }
-        let previous = previous_by_key.get(&(
+        let key = (
             rule_kind(&rule.rule_type),
             rule.pattern.as_str(),
             rule.source.as_str(),
-        ));
+        );
+        let previous = variants
+            .get_mut(&(key, rule.target.as_str()))
+            .and_then(|rows| rows.pop_front())
+            .or_else(|| previous_by_key.get(&key).copied());
         rule.enabled = if post.get("enabled").is_some() {
             enabled
         } else {
@@ -7149,6 +7171,42 @@ device_rule_groups:
             assert_eq!(rule_kind(&rows[0].rule_type), "ip-cidr");
             assert_eq!(rows[0].pattern, network);
         }
+    }
+
+    #[test]
+    fn editing_legacy_overlaps_retains_the_effective_member_in_its_own_group() {
+        use sockrocket_core::router::{RouteAction, Router, RuleSet};
+        let _env = TestEnv::new(&SAMPLE.replace("rules: []", r#"rules:
+  - {group: A, rule_type: domain, pattern: a.test, target: direct, enabled: false, priority: 90}
+  - {group: A, rule_type: domain, pattern: b.test, target: direct, enabled: true, priority: 1}
+  - {group: A, rule_type: domain-set, pattern: 'a.test|b.test|c.test', target: reject, enabled: true, priority: 20}
+  - {group: A, rule_type: domain, pattern: c.test, target: proxy, enabled: true, priority: 30}
+  - {group: A, rule_type: domain, pattern: d.test, target: direct, enabled: false, priority: 50}
+  - {group: A, rule_type: domain, pattern: d.test, target: reject, enabled: true, priority: 10}
+  - {group: A, rule_type: domain, pattern: d.test, target: direct, enabled: true, priority: 10}
+  - {group: B, rule_type: domain, pattern: a.test, target: direct, enabled: true, priority: 0}
+  - {rule_type: final, pattern: '*', target: direct, enabled: true}"#));
+        let check = |rows: &[sockrocket_core::RoutingRule]| {
+            let router = Router::new(RuleSet::from_config(rows));
+            for host in ["a.test", "b.test", "d.test"] {
+                assert_eq!(router.route(host, 443), RouteAction::Reject, "{host}");
+            }
+            assert_eq!(router.route("c.test", 443), RouteAction::Proxy);
+        };
+        check(&load_routing_rules(&load_conf().unwrap()));
+        let response = act_replace_rule_group(&json!({
+            "group":"A", "destinations_only": true,
+            "text":"DOMAIN,a.test,DIRECT\nDOMAIN,b.test,DIRECT\nDOMAIN-SET,a.test|b.test|c.test,REJECT\nDOMAIN,c.test,PROXY\nDOMAIN,d.test,DIRECT\nDOMAIN,d.test,REJECT\nDOMAIN,d.test,DIRECT\nDOMAIN,other.test,DIRECT"
+        }));
+        assert_eq!(response["ok"], true, "{response}");
+        let rules = load_routing_rules(&load_conf().unwrap());
+        check(&rules);
+        assert_eq!(rules.len(), 6);
+        assert_eq!(rules[0].pattern, "a.test|b.test");
+        assert_eq!(rules[0].priority, 20);
+        assert_eq!(rules[2].priority, 10);
+        assert_eq!(rules[4].group, "B");
+        assert_eq!(rules[4].pattern, "a.test");
     }
 
     #[test]

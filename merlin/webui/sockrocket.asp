@@ -4156,7 +4156,7 @@ function showRulePreview(bulk,text,pastedPreview,cache) {
   srElement('rule-preview-summary').textContent += ' 来源：'+(RULE_EDIT_GROUP !== null ? '保留每行 SOURCE 或原分组来源' : srElement('rule-source').value.trim() || (RULE_IMPORT_MODE?'由组绑定决定':'按组绑定、规则来源或兜底设置生效'))+'。';
   if (RULE_EDIT_GROUP !== null) srElement('rule-preview-summary').textContent += ' 未填写 ACTION 的行默认处理：'+(RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value)+'。';
   if (bulk) {
-    var duplicates = RULE_EDIT_GROUP !== null ? '整组编辑时保留第一条' :
+    var duplicates = RULE_EDIT_GROUP !== null ? '整组编辑优先保留已启用的规则，再按优先级从高到低选择，同优先级保留第一条' :
       RULE_IMPORT_MODE || srElement('rule-dup').value !== 'replace' ? '跳过组内已有规则' : '仅替换组内有变化的规则';
     srElement('rule-preview-summary').textContent += ' 同组内来源、类型和匹配内容相同才算重复，' + duplicates + '。其他组的相同规则会保留。';
   }

@@ -281,6 +281,7 @@ impl AppState {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if confirm_armed(&DELETE_SELECTED_ARMED_AT) {
                                         DELETE_SELECTED_ARMED_AT.store(0, Ordering::Relaxed);
+                                        let _edit = this.begin_live_catalog_edit();
                                         // Stop the proxy first if the active node is
                                         // being deleted (same rule as delete_node).
                                         if this.proxy_running
