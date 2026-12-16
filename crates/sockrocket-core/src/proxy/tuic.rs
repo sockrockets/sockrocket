@@ -600,7 +600,6 @@ impl Outbound for TuicOutbound {
                         last_err =
                             anyhow::anyhow!("TUIC open_bi failed (attempt {}): {}", attempt, e);
                         tracing::debug!("{last_err} — will retry with fresh connection");
-                        conn.close(quinn::VarInt::from_u32(0), b"open_bi failed");
                         continue;
                     }
                 };
@@ -782,6 +781,105 @@ mod tests {
             .unwrap()
             .send_window(64 * 1024 * 1024);
         quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_tuic_session_keeps_existing_streams_and_associations() {
+        use super::super::hysteria2::session_tests::memory_endpoints_with_loss;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let exercise = async {
+            let outbound = TuicOutbound::new(
+                "127.0.0.1",
+                9443,
+                "00000000-0000-0000-0000-000000000001",
+                "fixture",
+                "cubic",
+                Some(&TlsConfig {
+                    sni: Some("localhost".into()),
+                    skip_cert_verify: true,
+                    alpn: Some(vec!["h3".into()]),
+                    fingerprint: None,
+                }),
+            )
+            .unwrap();
+            let drop_next = Arc::new(AtomicBool::new(false));
+            let (server, client) = memory_endpoints_with_loss(
+                Duration::from_millis(600),
+                None,
+                Some(drop_next.clone()),
+            );
+            let addr = server.local_addr().unwrap();
+            let dial = outbound.conn_state.get_or_connect(|| async {
+                let conn = client
+                    .connect_with(outbound.build_client_config("h3")?, addr, "localhost")?
+                    .await?;
+                TuicOutbound::authenticate(&conn, &outbound.uuid, &outbound.password).await?;
+                Ok((client, conn))
+            });
+            let (first, peer) = tokio::join!(dial, async {
+                server.accept().await.unwrap().await.unwrap()
+            });
+            let first = first.unwrap();
+            let auth = peer
+                .accept_uni()
+                .await
+                .unwrap()
+                .read_to_end(64)
+                .await
+                .unwrap();
+            assert_eq!(&auth[..2], &[TUIC_VERSION, CMD_AUTHENTICATE]);
+
+            let mut tcp = outbound.connect("192.0.2.5", 443).await.unwrap();
+            let udp = outbound.connect_datagram("192.0.2.5", 53).await.unwrap();
+            let (mut reply, mut input) = peer.accept_bi().await.unwrap();
+            let mut header = [0; 9];
+            input.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header[..3], &[TUIC_VERSION, CMD_CONNECT, ADDR_TYPE_IPV4]);
+
+            drop_next.store(true, Ordering::Relaxed);
+            let payload = vec![42; 1024 * 1024];
+            let mut received = vec![0; payload.len()];
+            let (sent, read) =
+                tokio::join!(tcp.write_all(&payload), input.read_exact(&mut received));
+            sent.unwrap();
+            read.unwrap();
+            assert_eq!(received, payload);
+            let path = first.stats().path;
+            assert!(path.sent_packets >= 300 && path.rtt >= Duration::from_secs(1));
+            assert!(path.lost_packets > 0);
+
+            // Cross both samples of the former wall-clock retirement timer.
+            assert_eq!(
+                outbound.get_connection().await.unwrap().stable_id(),
+                first.stable_id()
+            );
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_millis(15_100)).await;
+            tokio::time::pause();
+            let _second = outbound.connect_datagram("192.0.2.6", 53).await.unwrap();
+            assert_eq!(
+                outbound.get_connection().await.unwrap().stable_id(),
+                first.stable_id()
+            );
+            let mut buf = [0; 2];
+            tcp.write_all(b"ok").await.unwrap();
+            input.read_exact(&mut buf).await.unwrap();
+            reply.write_all(&buf).await.unwrap();
+            buf.fill(0);
+            tcp.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ok");
+            udp.send(b"up").await.unwrap();
+            peer.send_datagram(peer.read_datagram().await.unwrap())
+                .unwrap();
+            assert_eq!(udp.recv(&mut buf).await.unwrap(), 2);
+            assert_eq!(&buf, b"up");
+        };
+        tokio::time::timeout(Duration::from_secs(300), exercise)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

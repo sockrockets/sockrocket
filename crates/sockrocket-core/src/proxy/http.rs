@@ -37,18 +37,17 @@ impl HttpProxyServer {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let mut connections = tokio::task::JoinSet::new();
         let mut rejected = 0u64;
-        loop {
+        let result = loop {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => {
                     tracing::info!("HTTP proxy server shutting down");
-                    break;
+                    break Ok(());
                 }
-                Some(_) = connections.join_next(), if !connections.is_empty() => {},
-                result = self.listener.accept() => {
+                result = super::accept_with_retry(&mut connections, || self.listener.accept()) => {
                     let (stream, peer) = match result {
                         Ok(accepted) => accepted,
-                        Err(error) => { connections.abort_all(); while connections.join_next().await.is_some() {} return Err(error.into()); }
+                        Err(error) => break Err(error.into()),
                     };
                     let Some(slot) = self.stats.try_slot() else {
                         rejected = rejected.saturating_add(1);
@@ -70,10 +69,9 @@ impl HttpProxyServer {
                     });
                 }
             }
-        }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-        Ok(())
+        };
+        connections.shutdown().await;
+        result
     }
 }
 

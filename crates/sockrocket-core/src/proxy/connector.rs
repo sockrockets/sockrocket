@@ -354,6 +354,9 @@ fn same_dns(
 
 struct PublishedOutbound {
     outbound: SharedOutbound,
+    // Committed under the same lock as the outbound. A manual publication
+    // resets this override to the active index from the applied config.
+    failover_index: Option<usize>,
     dns: Option<Arc<crate::dns::DnsConfig>>,
     resolver: Option<crate::dns::DnsResolver>,
 }
@@ -366,6 +369,7 @@ impl SwappableOutbound {
         Self {
             inner: std::sync::RwLock::new(PublishedOutbound {
                 outbound,
+                failover_index: None,
                 dns: None,
                 resolver: None,
             }),
@@ -389,6 +393,7 @@ impl SwappableOutbound {
             }
             state.resolver = resolver;
             state.outbound = outbound;
+            state.failover_index = None;
             return;
         }
     }
@@ -398,6 +403,7 @@ impl SwappableOutbound {
         &self,
         expected: &SharedOutbound,
         outbound: SharedOutbound,
+        index: usize,
     ) -> bool {
         loop {
             let dns = {
@@ -420,6 +426,7 @@ impl SwappableOutbound {
                 continue;
             }
             state.outbound = outbound;
+            state.failover_index = Some(index);
             state.resolver = resolver;
             return true;
         }
@@ -457,9 +464,15 @@ impl SwappableOutbound {
         resolver.follow_runtime(outbound.clone());
         *self.inner.write().unwrap() = PublishedOutbound {
             outbound,
+            failover_index: None,
             dns: Some(dns),
             resolver: Some(resolver),
         };
+    }
+
+    /// Active node selected by the health monitor since the last publication.
+    pub fn failover_index(&self) -> Option<usize> {
+        self.inner.read().unwrap().failover_index
     }
 
     /// Clone the current inner outbound.

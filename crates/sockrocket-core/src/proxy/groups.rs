@@ -57,35 +57,24 @@ struct GroupOutbound {
 }
 impl GroupOutbound {
     fn remember(&self, index: usize) {
-        self.preferred
-            .store(index, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut until) = self.sticky_until.lock() {
+            self.preferred
+                .store(index, std::sync::atomic::Ordering::Relaxed);
             *until = Some(tokio::time::Instant::now() + Duration::from_secs(300));
         }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     fn sticky_index(&self) -> Option<usize> {
-        let len = self.members.len();
-        if len == 0 {
-            return None;
-        }
-        let now = tokio::time::Instant::now();
-        let fresh = self
-            .sticky_until
-            .lock()
-            .ok()
-            .and_then(|until| *until)
-            .is_some_and(|until| until > now);
-        if fresh
-            || self
-                .use_saved
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            Some(self.preferred.load(std::sync::atomic::Ordering::Relaxed) % len)
-        } else {
-            None
-        }
+        let until = self.sticky_until.lock().ok()?;
+        until
+            .is_some_and(|deadline| deadline > tokio::time::Instant::now())
+            .then(|| self.preferred.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn take_saved(&self) -> Option<usize> {
+        self.use_saved
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            .then(|| self.preferred.load(std::sync::atomic::Ordering::Relaxed))
     }
     async fn connect_at(
         &self,
@@ -162,7 +151,7 @@ impl Outbound for GroupOutbound {
             tokio::time::timeout(Duration::from_secs(10), async {
                 if self.kind == GroupKind::UrlTest {
                     let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
-                    if let Some(index) = self.sticky_index()
+                    if let Some(index) = self.sticky_index().or_else(|| self.take_saved())
                         && let Ok(stream) = self
                             .connect_at(index, &host, port, Duration::from_secs(3))
                             .await
@@ -182,13 +171,15 @@ impl Outbound for GroupOutbound {
                     }
                     return self.connect_fastest(&host, port).await;
                 }
-                let start = if self.kind == GroupKind::Fallback {
-                    self.sticky_index().unwrap_or_else(|| {
+                let (start, cached) = if self.kind == GroupKind::Fallback {
+                    let cached = self.sticky_index();
+                    let first = cached.or_else(|| self.take_saved()).unwrap_or_else(|| {
                         self.next_probe.load(std::sync::atomic::Ordering::Relaxed)
                             % self.members.len()
-                    })
+                    });
+                    (first, cached)
                 } else {
-                    0
+                    (0, None)
                 };
                 let attempts = if self.kind == GroupKind::Fallback {
                     self.members.len()
@@ -203,7 +194,9 @@ impl Outbound for GroupOutbound {
                 for offset in 0..attempts {
                     let index = (start + offset) % self.members.len();
                     if let Ok(stream) = self.connect_at(index, &host, port, per_try).await {
-                        if self.kind == GroupKind::Fallback {
+                        // A connection started before expiry may complete after it.
+                        // Only a new selection sets the next primary retry time.
+                        if self.kind == GroupKind::Fallback && cached != Some(index) {
                             self.next_probe
                                 .store(0, std::sync::atomic::Ordering::Relaxed);
                             self.remember(index);
@@ -641,6 +634,25 @@ mod tests {
         assert_eq!(a.load(Ordering::SeqCst), 3);
         assert_eq!(b.load(Ordering::SeqCst), 4);
     }
+    #[tokio::test(start_paused = true)]
+    async fn fallback_rechecks_the_primary_under_continuous_traffic() {
+        let mut group = counting_group(counting_probe(false));
+        let group = Arc::get_mut(&mut group).unwrap();
+        group.kind = GroupKind::Fallback;
+        let (down, _) = member(true, false);
+        let (backup, calls) = member(false, false);
+        group.members = vec![down, backup];
+        let _established = group.connect("example.invalid", 443).await.unwrap();
+        let (recovered, primary) = member(false, false);
+        group.members[0] = recovered;
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            group.connect("example.invalid", 443).await.unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(primary.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn fallback_reaches_members_beyond_the_first_deadline() {
         let mut group = counting_group(counting_probe(false));

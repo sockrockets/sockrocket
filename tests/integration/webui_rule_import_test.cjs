@@ -16,6 +16,7 @@ c.fetchRuleList();assert.equal(requests.length,0,'duplicate fetch is disabled');
 read[2]({ok:true,count:2,skipped:{'IP-ASN':5,'PROCESS-NAME':5},text:'DOMAIN,new.invalid,group:Japan\nGEOIP,CN,DIRECT'});
 assert.match(element('rule-import-state').textContent,/IP-ASN × 5、PROCESS-NAME × 5/);
 assert.match(element('rule-preview-summary').textContent,/IP-ASN × 5、PROCESS-NAME × 5/);
+assert.match(element('rule-preview-summary').textContent,/跳过组内已有规则.*其他组的相同规则会保留/);
 assert.equal(requests.length,0,'successful fetch must not apply');assert.equal(c.ruleWorkspaceDirty(),true);
 assert.match(element('rule-batch').value,/group:Japan/);c.previewRuleChanges();assert.equal(requests.length,0);
 element('rule-dup').value='replace';c.previewRuleChanges();c.applyRulePreview();let add=request('batch_add_rules');
@@ -128,7 +129,9 @@ assert.equal(element('rule-batch').value,yaml,'failed confirmation retains the o
 element('rule-source').value='';element('rule-dup').value='replace';
 c.previewRuleChanges();read=request('preview_rule_list');
 assert.equal(read[1].cache_preview,false);
-read[2]({...parsed,preview_token:'c'.repeat(96)});c.applyRulePreview();add=request('batch_add_rules');
+read[2]({...parsed,preview_token:'c'.repeat(96)});
+assert.match(element('rule-preview-summary').textContent,/仅替换组内有变化的规则.*其他组的相同规则会保留/);
+c.applyRulePreview();add=request('batch_add_rules');
 assert.equal(add[1].text,normalized);assert.equal(add[1].replace,true);assert.equal(add[1].group_only,false);
 add[2]({ok:false,msg:'retry'});request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'v8'});
 element('rule-dup').value='skip';c.previewRuleChanges();read=request('preview_rule_list');

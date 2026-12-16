@@ -20,8 +20,9 @@ WOUT_FAILS_FILE="$SOCKROCKET_DIR/.wout_fails"
 # Epoch seconds before which fail-open recovery must not restart dnsmasq.
 # A missed isolation check used to retry every few seconds and keep LAN DNS down.
 RECOVER_AFTER_FILE="$SOCKROCKET_DIR/.recover_after"
-SUPERVISOR_PID="$SOCKROCKET_DIR/sockrocket-supervisor.pid"
-GUARD_PID_FILE="$SOCKROCKET_DIR/sockrocket-guard.pid"
+SOCKROCKET_RUNTIME_DIR="${SOCKROCKET_RUNTIME_DIR:-/tmp/sockrocket-run}"
+SUPERVISOR_PID="$SOCKROCKET_RUNTIME_DIR/sockrocket-supervisor.pid"
+GUARD_PID_FILE="$SOCKROCKET_RUNTIME_DIR/sockrocket-guard.pid"
 # Crash forensics ("black box"): text history on jffs (tiny). Optional core
 # dumps live on /tmp (tmpfs) and are OFF by default — unlimited cores plus a
 # system-wide core_pattern rewrite can fill router RAM and affect other
@@ -375,6 +376,35 @@ do_restart() {
         return 0
     fi
     do_stop preserve-degraded && do_start
+}
+
+# A zero-node startup intentionally runs without --tun or DNS hijack. Only a
+# fresh launch can add TUN. Otherwise keep the listeners and existing sessions
+# while rebuilding the endpoint bypasses and UDP policy from the new catalog.
+do_refresh_nodes() {
+    local want_proxy pid
+    [ -f "$SOCKROCKET_DIR/stopped" ] && return 0
+    is_running || return 0
+    [ "$(count_section nodes)" != 0 ] || return 0
+    want_proxy=$(conf_bool transparent_proxy true)
+    if [ "$want_proxy" = true ]; then
+        pid=$(cat "$SOCKROCKET_PID" 2>/dev/null)
+        if ! tun_interface_ready || ! tr '\000' '\n' < "$PROC_BASE/$pid/cmdline" | grep -q '^--tun$'; then
+            do_restart
+            return $?
+        fi
+    fi
+    [ -f "$DEGRADED_FILE" ] && return 0
+    if [ "$(conf_bool dns_hijack false)" = true ] &&
+        [ ! -f "${SOCKROCKET_DNSMASQ_DIR:-/jffs/configs/dnsmasq.d}/sockrocket.conf" ]; then
+        do_restart
+        return $?
+    fi
+    # A repeated subscription can follow a failed first-node restart.
+    # Check TUN and DNS above, but leave a healthy firewall untouched.
+    [ "${1:-}" = ensure-nodes ] && return 0
+    [ "$want_proxy" = true ] || return 0
+    do_firewall_restore
 }
 
 # Installations made before nat-start existed only regain DNS hijack on the
@@ -808,9 +838,9 @@ dns_listener_healthy() {
     local dns_port
     dns_port=$(get_config_value dns_port)
     dns_port=${dns_port:-5300}
-    # A real answer is authoritative; a transient socket-table read must
-    # not classify a responding DNS service as dead.
-    "$SOCKROCKET_BIN" --dns-health "$dns_port" >/dev/null 2>&1
+    # Activation and recovery require a usable address. Only the loopback
+    # probe can establish that a running listener needs to be restarted.
+    "$SOCKROCKET_BIN" --dns-health "$dns_port" "${1:-upstream}" >/dev/null 2>&1
 }
 
 # rc may acknowledge restart_dnsmasq before the daemon has parsed its
@@ -1019,6 +1049,11 @@ update_dnsmasq() {
     fi
 }
 
+install_proxy_rules() {
+    "$SOCKROCKET_DIR/scripts/iptables.sh" start &&
+        "$SOCKROCKET_DIR/scripts/iptables.sh" verify ipv4
+}
+
 # Activate routing before DNS: fake-IP answers require a working data path.
 activate_startup_network() {
     if [ "$want_proxy" = "true" ]; then
@@ -1030,7 +1065,7 @@ activate_startup_network() {
             fi
             return 1
         fi
-        if ! "$SOCKROCKET_DIR/scripts/iptables.sh" start >> "$SOCKROCKET_LOG" 2>&1; then
+        if ! install_proxy_rules >> "$SOCKROCKET_LOG" 2>&1; then
             enter_lan_degraded "startup firewall/routing setup failed"
             return 1
         fi
@@ -1090,7 +1125,7 @@ do_start() {
     if [ "$(count_section nodes)" = "0" ]; then
         force_socks=1
         warn "No nodes in config -- starting in plain SOCKS/HTTP mode (transparent proxy and DNS hijack skipped)"
-        warn "Add a subscription or node in the Web UI first, then restart the service"
+        warn "Add a subscription or node in the Web UI to activate the saved network policy"
     fi
 
     # Transparent proxy is driven by its own config key, not by `mode`
@@ -1144,10 +1179,10 @@ do_start() {
     # installing LAN routes. Otherwise recovery cannot restore transparent
     # proxying: a SOCKS-only process never creates the missing interface.
     if [ "$launch_tun" = "true" ]; then
-        start_daemon_supervised 1
+        start_daemon_supervised 1 || return 1
         [ "$(get_config_value mode)" != "tun" ] && sed -i 's/^mode:.*/mode: "tun"/' "$SOCKROCKET_CONF" 2>/dev/null
     else
-        start_daemon_supervised 0
+        start_daemon_supervised 0 || return 1
         [ "$(get_config_value mode)" != "socks" ] && sed -i 's/^mode:.*/mode: "socks"/' "$SOCKROCKET_CONF" 2>/dev/null
     fi
     # Supervisor writes SOCKROCKET_PID; poll briefly instead of a fixed 1s sleep.
@@ -1161,7 +1196,7 @@ do_start() {
         ok "Sockrocket started (PID $(cat "$SOCKROCKET_PID"))"
         sync_softcenter_state
         # Keep recovery active even when synchronous activation fails below.
-        start_guard
+        start_guard || return 1
         # Softcenter offline install must not block 20–35s on TUN/DNS waits —
         # that freezes the software-center UI ("loading data"). FAST_START
         # applies rules in the background; normal starts wait as before.
@@ -1755,191 +1790,219 @@ kill_half_dead_daemon() {
     local reason="$1" pid
     [ -f "$SOCKROCKET_DIR/stopped" ] && return 0
     pid=$(cat "$SOCKROCKET_PID" 2>/dev/null)
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-        return 0
-    fi
+    case "$pid" in ''|*[!0-9]*|0*|1) return 0 ;; esac
+    is_running && [ "$(cat "$SOCKROCKET_PID" 2>/dev/null)" = "$pid" ] || return 0
     log_error "Half-dead daemon (pid $pid): ${reason} — killing for supervised restart"
     kill "$pid" 2>/dev/null || true
 }
 
-stop_supervisor() {
-    local pid
-    pid=$(cat "$SUPERVISOR_PID" 2>/dev/null)
-    # The waiter masks TERM (`trap '' HUP INT TERM`); SIGKILL immediately.
-    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
-    rm -f "$SUPERVISOR_PID"
+# A shell subshell retains its parent's argv. Launch the two roles with
+# explicit arguments so even a reused shell PID can be identified.
+controller_started() {
+    # Field 22 in /proc/PID/stat. The parenthesized comm may contain spaces.
+    awk '{sub(/^.*[)] /, ""); if ($20 ~ /^[0-9]+$/) print $20}' "$PROC_BASE/$1/stat" 2>/dev/null
 }
 
-stop_guard() {
-    local pid
-    pid=$(cat "$GUARD_PID_FILE" 2>/dev/null)
-    # Same as supervisor: the guard loop ignores TERM.
-    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
-    rm -f "$GUARD_PID_FILE"
+controller_owns_file() {
+    local pid started
+    [ -f "$1" ] && read -r pid started < "$1" && [ "$pid" = "$$" ]
 }
+
+start_controller() {
+    local file="$1" role="$2" pid started
+    mkdir -p "$SOCKROCKET_RUNTIME_DIR" || return 1
+    sh "$SOCKROCKET_SCRIPTS/sockrocket.sh" "$role" "${3:-}" </dev/null >> "$SOCKROCKET_LOG" 2>&1 &
+    pid=$!
+    started=$(controller_started "$pid") || started=
+    printf '%s %s\n' "$pid" "$started" > "$file"
+}
+
+stop_controller() {
+    local file="$1" role="$2" pid started cmd
+    # Older builds wrote bare PIDs to persistent storage. Never signal those.
+    rm -f "$SOCKROCKET_DIR/${file##*/}"
+    [ -f "$file" ] || return 0
+    read -r pid started < "$file" || pid=
+    rm -f "$file"
+    case "$pid" in ''|*[!0-9]*|0*|1) return 0 ;; esac
+    case "$started" in ''|*[!0-9]*) return 0 ;; esac
+    cmd="$PROC_BASE/$pid/cmdline"
+    [ -r "$cmd" ] || return 0
+    tr '\000' '\n' < "$cmd" | awk -v path="$SOCKROCKET_SCRIPTS/sockrocket.sh" -v role="$role" '
+        NR == 1 {shell=($0 ~ /(^|\/)(a?sh)$/)}
+        NR == 2 {script=($0 == path)}
+        NR == 3 {worker=($0 == role)}
+        END {exit !(shell && script && worker)}' || return 0
+    [ "$(controller_started "$pid")" = "$started" ] || return 0
+    # Both roles mask TERM. Never kill an unverified or recycled PID.
+    kill -9 "$pid" 2>/dev/null || true
+}
+
+stop_supervisor() { stop_controller "$SUPERVISOR_PID" supervise; }
+stop_guard() { stop_controller "$GUARD_PID_FILE" guard; }
 
 # Launch sockrocket-cli under a waiter that fail-opens the LAN the instant the
 # process exits (no waiting for cron), then respawns in a loop until stopped.
 start_daemon_supervised() {
-    local use_tun="$1"
     stop_supervisor
-    (
-        LOCK_HELD=0
-        trap - EXIT
-        trap '' HUP INT TERM
-        local fast_fails=0
-        while [ ! -f "$SOCKROCKET_DIR/stopped" ]; do
-            if [ "$use_tun" = "1" ]; then
-                nice -n 3 "$SOCKROCKET_BIN" "$SOCKROCKET_CONF" --tun >> "$SOCKROCKET_LOG" 2>&1 &
-            else
-                nice -n 3 "$SOCKROCKET_BIN" "$SOCKROCKET_CONF" >> "$SOCKROCKET_LOG" 2>&1 &
-            fi
-            local dpid=$!
-            echo "$dpid" > "$SOCKROCKET_PID"
-            local started
-            started=$(date +%s 2>/dev/null || echo 0)
-            # Poll death every 1s. Only fail-open on "DNS port lost" after we
-            # have observed the port UP at least once — otherwise startup races
-            # (TUN/DNS bind takes a few seconds) false-trigger degrade.
-            local dns_seen_up=0 dns_missing_checks=0 state_published=0
-            while kill -0 "$dpid" 2>/dev/null; do
-                if [ "$state_published" = 0 ] && is_running; then
-                    sync_softcenter_state
-                    state_published=1
-                fi
-                if [ -f "$SOCKROCKET_DIR/stopped" ]; then
-                    wait "$dpid" 2>/dev/null
-                    exit 0
-                fi
-                if [ "$(conf_bool dns_hijack false)" = "true" ]; then
-                    local dns_port
-                    dns_port=$(get_config_value dns_port)
-                    dns_port=${dns_port:-5300}
-                    if netstat -lun 2>/dev/null | grep -qE ":${dns_port}([[:space:]]|$)"; then
-                        dns_seen_up=1
-                        dns_missing_checks=0
-                    elif [ "$dns_seen_up" = "1" ] && [ ! -f "$DEGRADED_FILE" ]; then
-                        if dns_listener_healthy; then
-                            dns_missing_checks=0
-                        else
-                            dns_missing_checks=$((dns_missing_checks + 1))
-                        fi
-                        # Confirm repeated absence AND failed protocol probes.
-                        # A single netstat miss must not interrupt LAN traffic.
-                        if [ "$dns_missing_checks" -lt 3 ]; then
-                            sleep 1
-                            continue
-                        fi
-                        echo "daemon DNS port lost while pid $dpid still alive" > "$DEGRADED_FILE"
-                        sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
-                        log_error "LAN fail-open: DNS port lost while pid $dpid still alive"
-                        # Fail-open alone is not enough: the process can keep
-                        # SOCKS up with a dead DNS/TUN stack. Kill so this
-                        # wait loop ends and the outer supervisor respawns.
-                        log_error "Half-dead daemon (pid $dpid): DNS port lost — killing for supervised restart"
-                        kill "$dpid" 2>/dev/null || true
-                    fi
-                fi
-                sleep 1
-            done
-            wait "$dpid" 2>/dev/null
-            local rc=$?
-            if [ "$(cat "$SOCKROCKET_PID" 2>/dev/null)" = "$dpid" ]; then
-                rm -f "$SOCKROCKET_PID"
-            fi
-            sync_softcenter_state
-            if [ -f "$SOCKROCKET_DIR/stopped" ]; then
-                exit 0
-            fi
-            local ended lived
-            ended=$(date +%s 2>/dev/null || echo 0)
-            lived=$((ended - started))
-            if [ "$lived" -lt 5 ]; then
-                fast_fails=$((fast_fails + 1))
-            else
-                fast_fails=0
-            fi
-            echo "daemon exited rc=$rc" > "$DEGRADED_FILE"
-            sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
-            log_error "Daemon exited (pid $dpid rc=$rc) — fail-open LAN immediately"
-            # A config the process rejects at startup must not spin forever.
-            # The first two exits still retry; after that the LAN stays direct
-            # until the config file changes or the operator stops the service.
-            if [ "$fast_fails" -ge 3 ]; then
-                log_error "Daemon failed at startup $fast_fails times — LAN stays direct until the config changes"
-                local stamp now
-                stamp=$(cksum "$SOCKROCKET_CONF" 2>/dev/null || wc -c < "$SOCKROCKET_CONF")
-                while [ ! -f "$SOCKROCKET_DIR/stopped" ]; do
-                    sleep 5
-                    now=$(cksum "$SOCKROCKET_CONF" 2>/dev/null || wc -c < "$SOCKROCKET_CONF")
-                    if [ "$now" != "$stamp" ]; then
-                        fast_fails=0
-                        break
-                    fi
-                done
-                continue
-            fi
-            sleep 2
-        done
-    ) &
-    echo $! > "$SUPERVISOR_PID"
+    start_controller "$SUPERVISOR_PID" supervise "$1"
 }
 
-# 5-second poller: dead DNS listener while hijack is intended → fail-open;
-# degraded + healthy probe → re-arm proxy path.
-start_guard() {
-    stop_guard
-    (
-        LOCK_HELD=0
-        trap - EXIT
-        trap '' HUP INT TERM
-        local dns_miss=0 dns_tick=0
-        while true; do
-            sleep 3
-            dns_tick=$((dns_tick + 1))
-            [ -f "$SOCKROCKET_DIR/stopped" ] && exit 0
-
-            if [ -f "$DEGRADED_FILE" ]; then
-                if is_running; then
-                    # Prefer script entry so recover works even if functions
-                    # were not inherited by this subshell.
-                    sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" recover >> "$SOCKROCKET_LOG" 2>&1 || true
-                fi
-                continue
+run_supervisor() {
+    local use_tun="$1" fast_fails=0
+    trap '' HUP INT TERM
+    controller_owns_file "$SUPERVISOR_PID" || sleep 1
+    while controller_owns_file "$SUPERVISOR_PID" && [ ! -f "$SOCKROCKET_DIR/stopped" ]; do
+        if [ "$use_tun" = "1" ]; then
+            nice -n 3 "$SOCKROCKET_BIN" "$SOCKROCKET_CONF" --tun >> "$SOCKROCKET_LOG" 2>&1 &
+        else
+            nice -n 3 "$SOCKROCKET_BIN" "$SOCKROCKET_CONF" >> "$SOCKROCKET_LOG" 2>&1 &
+        fi
+        local dpid=$!
+        echo "$dpid" > "$SOCKROCKET_PID"
+        local started
+        started=$(date +%s 2>/dev/null || echo 0)
+        # Poll death every 1s. Only fail-open on "DNS port lost" after we
+        # have observed the port UP at least once — otherwise startup races
+        # (TUN/DNS bind takes a few seconds) false-trigger degrade.
+        local dns_seen_up=0 dns_missing_checks=0 state_published=0
+        while kill -0 "$dpid" 2>/dev/null; do
+            if [ "$state_published" = 0 ] && is_running; then
+                sync_softcenter_state
+                state_published=1
             fi
-
-            if ! is_running; then
-                echo "daemon not running (guard)" > "$DEGRADED_FILE"
-                sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
-                continue
+            controller_owns_file "$SUPERVISOR_PID" || return 0
+            if [ -f "$SOCKROCKET_DIR/stopped" ]; then
+                wait "$dpid" 2>/dev/null
+                exit 0
             fi
-
             if [ "$(conf_bool dns_hijack false)" = "true" ]; then
                 local dns_port
                 dns_port=$(get_config_value dns_port)
                 dns_port=${dns_port:-5300}
-                # Probe answers every 15s; still notice a lost port each tick.
-                if netstat -lun 2>/dev/null | grep -qE ":${dns_port}([[:space:]]|$)" &&
-                    [ "$((dns_tick % 5))" -ne 0 ]; then
-                    continue
-                fi
-                if dns_listener_healthy; then
-                    dns_miss=0
-                else
-                    dns_miss=$((dns_miss + 1))
-                    if [ "$dns_miss" -ge 2 ]; then
-                        echo "DNS port ${dns_port} dead (guard)" > "$DEGRADED_FILE"
-                        sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
-                        sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" kill-half-dead "DNS port ${dns_port} dead (guard)" >> "$SOCKROCKET_LOG" 2>&1 || true
-                        dns_miss=0
+                if netstat -lun 2>/dev/null | grep -qE ":${dns_port}([[:space:]]|$)"; then
+                    dns_seen_up=1
+                    dns_missing_checks=0
+                elif [ "$dns_seen_up" = "1" ] && [ ! -f "$DEGRADED_FILE" ]; then
+                    if dns_listener_healthy local; then
+                        dns_missing_checks=0
+                    else
+                        dns_missing_checks=$((dns_missing_checks + 1))
                     fi
+                    # Confirm repeated absence AND failed protocol probes.
+                    # A single netstat miss must not interrupt LAN traffic.
+                    if [ "$dns_missing_checks" -lt 3 ]; then
+                        sleep 1
+                        continue
+                    fi
+                    echo "daemon DNS port lost while pid $dpid still alive" > "$DEGRADED_FILE"
+                    sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
+                    log_error "LAN fail-open: DNS port lost while pid $dpid still alive"
+                    # Fail-open alone is not enough: the process can keep
+                    # SOCKS up with a dead DNS/TUN stack. Kill so this
+                    # wait loop ends and the outer supervisor respawns.
+                    log_error "Half-dead daemon (pid $dpid): DNS port lost — killing for supervised restart"
+                    kill "$dpid" 2>/dev/null || true
                 fi
-            else
-                dns_miss=0
             fi
+            sleep 1
         done
-    ) &
-    echo $! > "$GUARD_PID_FILE"
+        wait "$dpid" 2>/dev/null
+        local rc=$?
+        controller_owns_file "$SUPERVISOR_PID" || return 0
+        if [ "$(cat "$SOCKROCKET_PID" 2>/dev/null)" = "$dpid" ]; then
+            rm -f "$SOCKROCKET_PID"
+        fi
+        sync_softcenter_state
+        if [ -f "$SOCKROCKET_DIR/stopped" ]; then
+            exit 0
+        fi
+        local ended lived
+        ended=$(date +%s 2>/dev/null || echo 0)
+        lived=$((ended - started))
+        if [ "$lived" -lt 5 ]; then
+            fast_fails=$((fast_fails + 1))
+        else
+            fast_fails=0
+        fi
+        echo "daemon exited rc=$rc" > "$DEGRADED_FILE"
+        sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
+        log_error "Daemon exited (pid $dpid rc=$rc) — fail-open LAN immediately"
+        # A config the process rejects at startup must not spin forever.
+        # The first two exits still retry; after that the LAN stays direct
+        # until the config file changes or the operator stops the service.
+        if [ "$fast_fails" -ge 3 ]; then
+            log_error "Daemon failed at startup $fast_fails times — LAN stays direct until the config changes"
+            local stamp now
+            stamp=$(cksum "$SOCKROCKET_CONF" 2>/dev/null || wc -c < "$SOCKROCKET_CONF")
+            while controller_owns_file "$SUPERVISOR_PID" && [ ! -f "$SOCKROCKET_DIR/stopped" ]; do
+                sleep 5
+                now=$(cksum "$SOCKROCKET_CONF" 2>/dev/null || wc -c < "$SOCKROCKET_CONF")
+                if [ "$now" != "$stamp" ]; then
+                    fast_fails=0
+                    break
+                fi
+            done
+            continue
+        fi
+        sleep 2
+    done
+}
+
+# 3-second poller: dead DNS listener while hijack is intended → fail-open;
+# degraded + healthy probe → re-arm proxy path.
+start_guard() {
+    stop_guard
+    start_controller "$GUARD_PID_FILE" guard
+}
+
+run_guard() {
+    trap '' HUP INT TERM
+    local dns_miss=0 dns_tick=0
+    while true; do
+        sleep 3
+        controller_owns_file "$GUARD_PID_FILE" || return 0
+        dns_tick=$((dns_tick + 1))
+        [ -f "$SOCKROCKET_DIR/stopped" ] && exit 0
+
+        if [ -f "$DEGRADED_FILE" ]; then
+            if is_running; then
+                # Run recovery through the locked control entry point.
+                sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" recover >> "$SOCKROCKET_LOG" 2>&1 || true
+            fi
+            continue
+        fi
+
+        if ! is_running; then
+            echo "daemon not running (guard)" > "$DEGRADED_FILE"
+            sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
+            continue
+        fi
+
+        if [ "$(conf_bool dns_hijack false)" = "true" ]; then
+            local dns_port
+            dns_port=$(get_config_value dns_port)
+            dns_port=${dns_port:-5300}
+            # Probe answers every 15s; still notice a lost port each tick.
+            if netstat -lun 2>/dev/null | grep -qE ":${dns_port}([[:space:]]|$)" &&
+                [ "$((dns_tick % 5))" -ne 0 ]; then
+                continue
+            fi
+            if dns_listener_healthy local; then
+                dns_miss=0
+            else
+                dns_miss=$((dns_miss + 1))
+                if [ "$dns_miss" -ge 2 ]; then
+                    echo "DNS port ${dns_port} dead (guard)" > "$DEGRADED_FILE"
+                    sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" network-restore >> "$SOCKROCKET_LOG" 2>&1 || true
+                    sh "$SOCKROCKET_DIR/scripts/sockrocket.sh" kill-half-dead "DNS port ${dns_port} dead (guard)" >> "$SOCKROCKET_LOG" 2>&1 || true
+                    dns_miss=0
+                fi
+            fi
+        else
+            dns_miss=0
+        fi
+    done
 }
 
 # ── LAN fail-open / recover ───────────────────────────────────────────────────
@@ -2047,7 +2110,7 @@ try_recover_lan_proxy() {
             log_warn "Recovery waiting for TUN interface; retry in 60s"
             return 1
         fi
-        if ! "$SOCKROCKET_DIR/scripts/iptables.sh" start >> "$SOCKROCKET_LOG" 2>&1; then
+        if ! install_proxy_rules >> "$SOCKROCKET_LOG" 2>&1; then
             hold_recover 60
             enter_lan_degraded "recovery firewall setup failed"
             return 1
@@ -2138,7 +2201,7 @@ do_firewall_restore() {
     if [ "$(conf_bool transparent_proxy true)" = "true" ]; then
         # start can flush the old MARK chain before a later operation fails.
         # Without a verified path, fake-IP DNS must not remain installed.
-        if ! wait_for_tun 1 || ! "$SOCKROCKET_DIR/scripts/iptables.sh" start; then
+        if ! wait_for_tun 1 || ! install_proxy_rules; then
             hold_recover 60
             enter_lan_degraded "firewall rebuild failed"
             return 1
@@ -2293,9 +2356,10 @@ do_watchdog() {
             if tun_interface_ready && [ -x "$SOCKROCKET_DIR/scripts/iptables.sh" ]; then
                 "$SOCKROCKET_DIR/scripts/iptables.sh" repair-node-tcp
             fi
-            if tun_interface_ready && ! iptables -t mangle -L SOCKROCKET_MANGLE -n 2>/dev/null | grep -q "MARK"; then
-                log_warn "Watchdog: iptables rules missing, reapplying..."
-                [ -x "$SOCKROCKET_DIR/scripts/iptables.sh" ] && "$SOCKROCKET_DIR/scripts/iptables.sh" start >> "$SOCKROCKET_LOG" 2>&1
+            if [ "$(count_section nodes)" != "0" ] && \
+                ! "$SOCKROCKET_DIR/scripts/iptables.sh" verify ipv4 >> "$SOCKROCKET_LOG" 2>&1; then
+                log_warn "Watchdog: transparent routing incomplete, rebuilding..."
+                do_firewall_restore >> "$SOCKROCKET_LOG" 2>&1 || log_warn "Watchdog: firewall restore failed"
                 issues=$((issues + 1))
             fi
         else
@@ -2361,7 +2425,7 @@ do_watchdog() {
     else
         local port_ok=0 i
         for i in 1 2; do
-            if dns_listener_healthy; then
+            if dns_listener_healthy local; then
                 port_ok=1
                 break
             fi
@@ -2523,6 +2587,9 @@ case "$1" in
     restart|reload)
         run_locked 15 do_restart
         ;;
+    refresh-nodes|ensure-nodes)
+        run_locked 15 do_refresh_nodes "$1"
+        ;;
     status)  do_status ;;
     software-center-status) do_softcenter_status ;;
     install-cgi) restore_cgi ;;
@@ -2590,6 +2657,8 @@ case "$1" in
     nat-restore)
         run_locked 5 do_nat_restore
         ;;
+    supervise) run_supervisor "$2" ;;
+    guard) run_guard ;;
     kill-half-dead)
         # Called by the guard subshell (cannot inherit functions). Optional
         # reason is $2; does not write the manual-stop marker.
@@ -2597,7 +2666,7 @@ case "$1" in
         ;;
     diagnose)  cmd_diagnose ;;
     *)
-        echo "Usage: $0 {boot|start|stop|restart|reload|status|software-center-status|log|diagnose|update-subs|watchdog|api-start|api-stop|api-restart|ensure-tun|ensure-sshd|dns-on|dns-off|pin-dns|proxy-off|network-restore|refresh-rule-sources|reapply-policy|recover|firewall-restore|nat-restore|kill-half-dead}"
+        echo "Usage: $0 {boot|start|stop|restart|reload|status|software-center-status|log|diagnose|update-subs|watchdog|api-start|api-stop|api-restart|ensure-tun|ensure-sshd|dns-on|dns-off|pin-dns|proxy-off|network-restore|refresh-nodes|ensure-nodes|refresh-rule-sources|reapply-policy|recover|firewall-restore|nat-restore|kill-half-dead}"
         exit 1
         ;;
 esac

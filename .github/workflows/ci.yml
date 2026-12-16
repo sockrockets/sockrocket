@@ -102,10 +102,21 @@ jobs:
           node tests/integration/webui_proxy_groups_test.cjs
           node tests/integration/site_downloads_test.cjs
           sh tests/integration/merlin_ipv6_policy_test.sh
+          sh tests/integration/sockrocket_sh_test.sh
+          sh tests/integration/merlin_tcp_metrics_test.sh
+          python3 tests/integration/dnsmasq_postconf_atomic_test.py
+          node tests/integration/webui_save_failure_test.mjs
 
       # ── Build ──────────────────────────────────────────────────────────────
       - name: Build (CLI)
         run: cargo build --package sockrocket-cli ${{ runner.os == 'Windows' && '--release' || '' }} --target ${{ matrix.target }}
+
+      - name: Verify rule hot reload and speed tests against the built CLI
+        if: runner.os == 'Linux'
+        run: |
+          cli="target/${{ matrix.target }}/debug/sockrocket-cli"
+          python3 tests/integration/merlin_rule_hot_reload_test.py "$cli"
+          python3 tests/integration/merlin_speedtest_jobs_test.py "$cli"
 
       - name: Build (GUI)
         # GUI may not build headlessly on Linux CI; mark as allowed to fail

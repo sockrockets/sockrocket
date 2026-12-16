@@ -235,9 +235,27 @@ pub(crate) async fn serve_tcp_dns_client(
     Ok(())
 }
 
-/// Probe the complete local DNS query path, not merely an open socket.
+// Answer this exact loopback-only question before the upstream request budget.
+// A WAN outage must not make the local listener appear unresponsive.
+pub(super) fn local_probe() -> Vec<u8> {
+    build_dns_query("sockrocket-health.invalid", 1)
+}
+
+fn probe_succeeded(query: &[u8], response: &[u8], local: bool) -> Result<bool> {
+    validate_response(query, response)?;
+    if local {
+        return Ok(response[3] & 15 == 3);
+    }
+    Ok(!parse_dns_response(response)?.is_empty())
+}
+
+/// The active resolver suppresses one family with NODATA under IPv4/IPv6-only
+/// policies. Let its answer guide the probe, including through dnsmasq on :53.
 pub async fn check_listener(address: std::net::SocketAddr) -> Result<()> {
-    let query = build_dns_query("www.baidu.com", 1);
+    probe_listener(address, false).await
+}
+
+pub async fn probe_listener(address: std::net::SocketAddr, local: bool) -> Result<()> {
     let socket = UdpSocket::bind(if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -245,13 +263,78 @@ pub async fn check_listener(address: std::net::SocketAddr) -> Result<()> {
     })
     .await?;
     socket.connect(address).await?;
-    socket.send(&query).await?;
     let mut buffer = [0; 4096];
-    let size = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buffer)).await??;
-    validate_response(&query, &buffer[..size])?;
-    anyhow::ensure!(
-        !parse_dns_response(&buffer[..size])?.is_empty(),
-        "DNS health probe returned no addresses"
-    );
-    Ok(())
+    for kind in [1, 28] {
+        let query = if local {
+            local_probe()
+        } else {
+            build_dns_query("www.baidu.com", kind)
+        };
+        socket.send(&query).await?;
+        let size = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buffer)).await??;
+        if probe_succeeded(&query, &buffer[..size], local)? {
+            return Ok(());
+        }
+        if local {
+            break;
+        }
+    }
+    bail!("DNS health probe failed")
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    fn ipv6_only_resolver() -> DnsResolver {
+        let addresses = vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        DnsResolver::with_config(DnsConfig {
+            hosts: HashMap::from([("www.baidu.com".to_string(), addresses)]),
+            strategy: crate::config::dns::AddressStrategy::Ipv6Only,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn dns_probe_distinguishes_filtered_addresses_and_local_health() {
+        let a = build_dns_query("www.baidu.com", 1);
+        let aaaa = build_dns_query("www.baidu.com", 28);
+        let local = local_probe();
+        let mut resolver = ipv6_only_resolver();
+        // Before dual-stack activation, even ipv6_only retains A answers.
+        resolver.set_client_ipv4_only(true);
+        let ipv4 = answer_raw_dns_query(&resolver, &a).await;
+        assert!(probe_succeeded(&a, &ipv4, false).unwrap());
+        resolver.set_client_ipv4_only(false);
+        let no_data = answer_raw_dns_query(&resolver, &a).await;
+        let ipv6 = answer_raw_dns_query(&resolver, &aaaa).await;
+        assert!(!probe_succeeded(&a, &no_data, false).unwrap());
+        assert!(probe_succeeded(&aaaa, &ipv6, false).unwrap());
+        assert!(probe_succeeded(&a, &build_dns_error_response(&a, 2), false).is_err());
+        let response = build_dns_error_response(&local, 3);
+        assert!(probe_succeeded(&local, &response, true).unwrap());
+        assert!(probe_succeeded(&local, &response, false).is_err());
+        assert!(probe_succeeded(&local, &ipv4, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn dns_probe_retries_aaaa_after_filtered_a() {
+        for limit in [2, 0] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let shutdown = Arc::new(tokio::sync::Notify::new());
+            let peer = tokio::spawn(serve_dns_socket(
+                socket,
+                ipv6_only_resolver(),
+                shutdown.clone(),
+                limit,
+                None,
+            ));
+            // Local control queries work even when no upstream slots remain.
+            assert_eq!(check_listener(address).await.is_ok(), limit > 0);
+            probe_listener(address, true).await.unwrap();
+            shutdown.notify_one();
+            peer.await.unwrap().unwrap();
+        }
+    }
 }

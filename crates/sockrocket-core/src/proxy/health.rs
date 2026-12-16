@@ -56,6 +56,35 @@ pub struct HealthCheckSetup {
     pub outbound_factory: OutboundFactory,
 }
 
+impl HealthCheckSetup {
+    /// Keep the published routing policy and group caches when replacing
+    /// the default proxy. No configuration or extra rule snapshot is needed.
+    pub fn for_live_proxy(
+        config: HealthCheckConfig,
+        nodes: Vec<Node>,
+        active_node: Option<usize>,
+        swappable: Arc<SwappableOutbound>,
+    ) -> Self {
+        let live = swappable.clone();
+        Self {
+            config,
+            nodes,
+            active_node,
+            swappable,
+            outbound_factory: Arc::new(move |node| {
+                let base = super::factory::create_outbound(node).ok()?;
+                let current = live.current();
+                Some(
+                    current
+                        .0
+                        .with_default_proxy(base.clone())
+                        .unwrap_or_else(|| if current.0.is_direct() { current } else { base }),
+                )
+            }),
+        }
+    }
+}
+
 /// Health check progress, for UIs and logs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HealthEvent {
@@ -79,13 +108,18 @@ pub enum HealthEvent {
     SwitchFailed { reason: String },
 }
 
+// The service owns quarantine deadlines across monitor restarts. Node
+// indices can change on a subscription refresh; aliases share a fingerprint.
+pub(super) type Avoided =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>>;
+
 /// Counts consecutive probe failures and decides when to fail over.
 struct FailureTracker {
     threshold: u32,
     consecutive: u32,
     candidate_cursor: usize,
     current: Option<usize>,
-    avoided: std::collections::HashMap<usize, tokio::time::Instant>,
+    avoided: Avoided,
     last_outbound: Option<SharedOutbound>,
 }
 
@@ -133,8 +167,16 @@ impl HealthMonitor {
     /// Spawn the monitor loop. Does nothing by itself when
     /// `setup.config.enabled` is false — callers should check beforehand.
     pub fn spawn(setup: HealthCheckSetup, events_tx: watch::Sender<Option<HealthEvent>>) -> Self {
+        Self::spawn_with_avoidance(setup, events_tx, Avoided::default())
+    }
+
+    pub(super) fn spawn_with_avoidance(
+        setup: HealthCheckSetup,
+        events_tx: watch::Sender<Option<HealthEvent>>,
+        avoided: Avoided,
+    ) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = tokio::spawn(run(setup, shutdown_rx, events_tx));
+        let handle = tokio::spawn(run(setup, shutdown_rx, events_tx, avoided));
         Self {
             shutdown_tx: Some(shutdown_tx),
             handle: Some(handle),
@@ -236,12 +278,11 @@ async fn probe_once(
             }
             // Reset so a failed failover does not re-trigger on every tick.
             tracker.reset();
-            let now = tokio::time::Instant::now();
-            tracker.avoided.retain(|_, until| *until > now);
-            if let Some(index) = tracker.current {
-                tracker
-                    .avoided
-                    .insert(index, now + std::time::Duration::from_secs(120));
+            if let Some(node) = tracker.current.and_then(|i| setup.nodes.get(i)) {
+                tracker.avoided.lock().unwrap().insert(
+                    crate::config::dedup::node_fingerprint(node),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+                );
             }
 
             let best = tokio::select! {
@@ -262,8 +303,12 @@ async fn probe_once(
                     }
                     if let Ok(latency_ms) = recovered {
                         tracker.record_success();
-                        if let Some(current) = tracker.current {
-                            tracker.avoided.remove(&current);
+                        if let Some(node) = tracker.current.and_then(|i| setup.nodes.get(i)) {
+                            tracker
+                                .avoided
+                                .lock()
+                                .unwrap()
+                                .remove(&crate::config::dedup::node_fingerprint(node));
                         }
                         let _ = events_tx.send(Some(HealthEvent::ProbeOk { latency_ms }));
                         return true;
@@ -274,7 +319,10 @@ async fn probe_once(
                             if !Arc::ptr_eq(&snapshot.0, &setup.swappable.current().0) {
                                 return true;
                             }
-                            if !setup.swappable.set_if_current(&snapshot, outbound.clone()) {
+                            if !setup
+                                .swappable
+                                .set_if_current(&snapshot, outbound.clone(), index)
+                            {
                                 return true;
                             }
                             tracker.last_outbound = Some(outbound);
@@ -321,12 +369,14 @@ async fn run(
     setup: HealthCheckSetup,
     mut shutdown_rx: watch::Receiver<bool>,
     events_tx: watch::Sender<Option<HealthEvent>>,
+    avoided: Avoided,
 ) {
     let config = setup.config.clone();
     let interval_secs = config.interval_secs.clamp(5, 3600);
 
     let mut tracker = FailureTracker::new(config.failure_threshold);
     tracker.current = setup.active_node;
+    tracker.avoided = avoided;
 
     tracing::info!(
         "health check started: startup burst {}×{}s then every {}s, {} consecutive failure(s) trigger failover (auto_switch={})",
@@ -375,22 +425,17 @@ async fn run(
     tracing::info!("health check stopped");
 }
 
-fn eligible_candidates<'a>(
-    nodes: &'a [Node],
-    avoided: &std::collections::HashMap<usize, tokio::time::Instant>,
-) -> Vec<(usize, &'a Node)> {
-    let excluded: std::collections::HashSet<_> = avoided
-        .keys()
-        .filter_map(|i| nodes.get(*i))
-        .map(crate::config::dedup::node_fingerprint)
-        .collect();
+fn eligible_candidates<'a>(nodes: &'a [Node], avoided: &Avoided) -> Vec<(usize, &'a Node)> {
+    let now = tokio::time::Instant::now();
+    let mut excluded = avoided.lock().unwrap();
+    excluded.retain(|_, deadline| *deadline > now);
     let mut seen = std::collections::HashSet::new();
     nodes
         .iter()
         .enumerate()
         .filter(|(_, node)| {
             let key = crate::config::dedup::node_fingerprint(node);
-            !excluded.contains(&key) && seen.insert(key)
+            !excluded.contains_key(&key) && seen.insert(key)
         })
         .collect()
 }
@@ -514,10 +559,14 @@ mod tests {
         let live = SwappableOutbound::new(old.clone());
         let manual = SharedOutbound::direct();
         live.set(manual.clone());
-        assert!(!live.set_if_current(&old, SharedOutbound::direct()));
+        assert!(!live.set_if_current(&old, SharedOutbound::direct(), 3));
         assert!(Arc::ptr_eq(&manual.0, &live.current().0));
-        assert!(live.set_if_current(&manual, old.clone()));
+        assert_eq!(live.failover_index(), None);
+        assert!(live.set_if_current(&manual, old.clone(), 1));
+        assert_eq!(live.failover_index(), Some(1));
         assert!(Arc::ptr_eq(&old.0, &live.current().0));
+        live.set(manual);
+        assert_eq!(live.failover_index(), None);
     }
 
     #[test]
@@ -564,9 +613,12 @@ mod tests {
         let mut b = dead_node("b");
         b.port = 2;
         let nodes = vec![a, alias, b];
-        let mut avoided = std::collections::HashMap::new();
+        let avoided = Avoided::default();
         assert_eq!(eligible_candidates(&nodes, &avoided).len(), 2);
-        avoided.insert(0, tokio::time::Instant::now());
+        avoided.lock().unwrap().insert(
+            crate::node_fingerprint(&nodes[0]),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+        );
         let candidates = eligible_candidates(&nodes, &avoided);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0, 2);
@@ -592,12 +644,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn quarantine_keeps_original_deadline_across_a_catalog_reorder() {
+        use std::time::Duration;
+        let mut nodes = distinct_nodes(2);
+        let old = FailureTracker::new(1);
+        old.avoided.lock().unwrap().insert(
+            crate::node_fingerprint(&nodes[0]),
+            tokio::time::Instant::now() + Duration::from_secs(120),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        nodes.swap(0, 1);
+        let renewed = FailureTracker {
+            avoided: old.avoided.clone(),
+            ..FailureTracker::new(2)
+        };
+        drop(old);
+        let now = eligible_candidates(&nodes, &renewed.avoided);
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].1.port, 2);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(eligible_candidates(&nodes, &renewed.avoided).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn fastest_live_candidate_wins_even_when_tested_last() {
         let mut nodes = distinct_nodes(7);
         nodes[1].latency_ms = Some(1);
         nodes[6].latency_ms = Some(999);
         let mut tracker = FailureTracker::new(2);
-        tracker.avoided.insert(0, tokio::time::Instant::now());
+        tracker.avoided.lock().unwrap().insert(
+            crate::node_fingerprint(&nodes[0]),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+        );
         let winner = find_replacement_with(&nodes, &mut tracker, |node| async move {
             assert_ne!(node.name, "0");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -730,7 +808,7 @@ mod tests {
                 assert!(
                     matches!(&*events_rx.borrow(), Some(HealthEvent::ProbeFailed {consecutive_failures, ..}) if *consecutive_failures == expected)
                 );
-                assert!(tracker.avoided.is_empty());
+                assert!(tracker.avoided.lock().unwrap().is_empty());
                 assert!(Arc::ptr_eq(&original.0, &setup.swappable.current().0));
             }
         }

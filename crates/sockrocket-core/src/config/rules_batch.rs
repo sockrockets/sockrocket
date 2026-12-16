@@ -15,9 +15,10 @@ use crate::config::{
     model::RoutingRule,
     rule_list::{MAX_RULE_LIST_BYTES, MAX_RULE_LIST_RULES},
 };
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
-/// How to handle an incoming rule that already exists (same type + pattern).
+/// Conflicts are local to a rule group and client source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BatchConflict {
     /// Keep the existing rule; count as skipped.
@@ -25,6 +26,8 @@ pub enum BatchConflict {
     Skip,
     /// Overwrite target / enabled / priority on the existing entry.
     Replace,
+    /// As above, but keep the matched rule's priority when none was supplied.
+    ReplaceKeepPriority,
 }
 
 /// One failed line from a batch parse.
@@ -249,6 +252,10 @@ pub fn make_typed_rule(
     let typ = known_rule_type(rule_type).unwrap_or("domain-suffix");
     let mut rule = build_rule(typ, pattern.trim(), target)?;
     rule.group = group.trim().to_string();
+    if typ == "domain-set" {
+        let (_, keep) = index_batch(std::slice::from_ref(&rule), BatchConflict::Replace);
+        retain_members(&mut rule, &mut keep.into_iter());
+    }
     Ok(rule)
 }
 
@@ -389,175 +396,350 @@ pub fn format_rules_export(rules: &[RoutingRule]) -> String {
     lines.join("\n")
 }
 
-/// Merge `incoming` into `existing` according to `conflict`.
-///
-/// New rules are prepended (higher list position) so they win over older peers
-/// at the same priority, matching single-rule add behaviour.
+// Index only the incoming scopes. Importing one line must not expand an
+// unrelated group's MRS sets or build a second index over the whole config.
+type Scope<'a> = (&'a str, Cow<'a, str>);
+type RuleMatch<'a> = (&'a str, Cow<'a, str>);
+type Pending<'a> = HashMap<Scope<'a>, HashMap<RuleMatch<'a>, Member>>;
+
+#[derive(Clone, Copy)]
+struct Member {
+    line: usize,
+    offset: usize,
+}
+
+fn same_scope(a: &RoutingRule, b: &RoutingRule) -> bool {
+    a.group == b.group && a.source == b.source
+}
+
+fn scope<'a>(group: &'a str, source: &'a str) -> Scope<'a> {
+    let source = source.trim();
+    let source = if source.is_empty() {
+        Cow::Borrowed("")
+    } else {
+        crate::router::normalize_rule_source(source)
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(source))
+    };
+    (group.trim(), source)
+}
+
+// DOMAIN-SET is a storage format. Its members have the same identity as
+// standalone exact / suffix rules, even in a manually edited configuration.
+fn match_key<'a>(kind: &'a str, value: &'a str) -> RuleMatch<'a> {
+    let (kind, value) = match kind {
+        "domain-set" => match value.strip_prefix("+.") {
+            Some(suffix) => ("domain-suffix", suffix),
+            None => ("domain", value),
+        },
+        "match" | "final" => return ("match", Cow::Borrowed("*")),
+        "domain" | "domain-suffix" => (kind, value),
+        _ => return (kind, Cow::Borrowed(value)),
+    };
+    let domain = value.trim().trim_matches('.');
+    let name = if domain
+        .bytes()
+        .any(|c| c.is_ascii_uppercase() || !c.is_ascii())
+    {
+        normalize_domain(domain)
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(domain))
+    } else {
+        Cow::Borrowed(domain)
+    };
+    (kind, name)
+}
+
+fn members(rule: &RoutingRule) -> impl Iterator<Item = &str> {
+    let limit = if rule.rule_type == "domain-set" {
+        usize::MAX
+    } else {
+        1
+    };
+    rule.pattern.splitn(limit, '|')
+}
+
+/// Build once per single-row edit, including when the new rule is a large set.
+/// Editors reject overlaps instead of silently removing part of the submission.
+pub fn rule_conflict_checker(incoming: &RoutingRule) -> impl Fn(&RoutingRule) -> bool + '_ {
+    let (index, _) = index_batch(std::slice::from_ref(incoming), BatchConflict::Skip);
+    move |other| {
+        index
+            .get(&scope(&other.group, &other.source))
+            .is_some_and(|matches| {
+                members(other).any(|s| matches.contains_key(&match_key(&other.rule_type, s)))
+            })
+    }
+}
+
+// One flag per logical match, in paste order. Existing matches clear flags
+// directly, so even a partial MRS import never needs a second hash lookup.
+fn index_batch(incoming: &[RoutingRule], conflict: BatchConflict) -> (Pending<'_>, Vec<bool>) {
+    use std::collections::hash_map::Entry;
+    let mut pending = Pending::new();
+    let mut keep = Vec::with_capacity(incoming.len());
+    let mut line = 0;
+    for group in incoming.chunk_by(same_scope) {
+        let matches = pending
+            .entry(scope(&group[0].group, &group[0].source))
+            .or_default();
+        for rule in group {
+            for member in members(rule) {
+                let current = Member {
+                    line,
+                    offset: keep.len(),
+                };
+                let entry = matches.entry(match_key(&rule.rule_type, member));
+                // Skip historically keeps the last occurrence in the input.
+                // Replacement and whole-group editing keep the first.
+                match entry {
+                    Entry::Vacant(slot) => {
+                        slot.insert(current);
+                        keep.push(true);
+                    }
+                    Entry::Occupied(mut slot) if conflict == BatchConflict::Skip => {
+                        keep[slot.insert(current).offset] = false;
+                        keep.push(true);
+                    }
+                    Entry::Occupied(_) => keep.push(false),
+                }
+            }
+            line += 1;
+        }
+    }
+    (pending, keep)
+}
+
+fn retain_members(rule: &mut RoutingRule, keep: &mut impl Iterator<Item = bool>) -> bool {
+    if rule.rule_type != "domain-set" {
+        return keep.next().unwrap();
+    }
+    let mut duplicate = false;
+    let kept: Vec<_> = members(rule)
+        .filter(|_| {
+            let take = keep.next().unwrap();
+            duplicate |= !take;
+            take
+        })
+        .collect();
+    if kept.is_empty() {
+        return false;
+    }
+    if duplicate {
+        rule.pattern = kept.join("|");
+    }
+    true
+}
+
+pub(super) fn deduplicate_group(incoming: &mut Vec<RoutingRule>) {
+    let (_, keep) = index_batch(incoming, BatchConflict::Replace);
+    let mut keep = keep.into_iter();
+    incoming.retain_mut(|rule| retain_members(rule, &mut keep));
+}
+
+fn needs_update(old: &RoutingRule, new: &RoutingRule, conflict: BatchConflict) -> bool {
+    conflict != BatchConflict::Skip
+        && (old.target != new.target
+            || old.enabled != new.enabled
+            || (conflict == BatchConflict::Replace && old.priority != new.priority)
+            || (!new.name.is_empty() && new.name != old.name))
+}
+
+// Replacements take effect in reverse paste order. Remember a changed
+// priority so a later pasted line sees the priority before this replacement.
+struct PriorityChange {
+    position: usize,
+    line: usize,
+    before: i32,
+}
+
+struct BatchUpdates {
+    changed: Vec<bool>,
+    priorities: Vec<PriorityChange>,
+    split: Vec<(usize, RoutingRule)>,
+}
+
+// Consume only the first matching saved row. Unrelated groups and
+// pre-existing duplicate rows are never rewritten as a side effect.
+fn update_existing(
+    existing: &mut [RoutingRule],
+    incoming: &[RoutingRule],
+    conflict: BatchConflict,
+    pending: &Pending<'_>,
+    keep: &mut [bool],
+) -> BatchUpdates {
+    let mut changed = vec![false; incoming.len()];
+    let mut priorities = Vec::new();
+    let mut split = Vec::new();
+    for (pos, old) in existing.iter_mut().enumerate() {
+        let Some(matches) = pending.get(&scope(&old.group, &old.source)) else {
+            continue;
+        };
+        let mut replacement = |row: &RoutingRule, member: &str| {
+            let &Member { line: i, offset } = matches.get(&match_key(&row.rule_type, member))?;
+            if !std::mem::take(&mut keep[offset]) || !needs_update(row, &incoming[i], conflict) {
+                return None;
+            }
+            changed[i] = true;
+            Some(i)
+        };
+        let mut apply = |row: &mut RoutingRule, i: usize, position: usize| {
+            let new = &incoming[i];
+            if conflict == BatchConflict::Replace && row.priority != new.priority {
+                priorities.push(PriorityChange {
+                    position,
+                    line: i,
+                    before: row.priority,
+                });
+                row.priority = new.priority;
+            }
+            row.target.clone_from(&new.target);
+            row.enabled = new.enabled;
+            if !new.name.is_empty() {
+                row.name.clone_from(&new.name);
+            }
+        };
+        if old.rule_type != "domain-set" {
+            if let Some(i) = replacement(old, &old.pattern) {
+                apply(old, i, pos + split.len());
+            }
+            continue;
+        }
+
+        // Split only at changes of action, retaining the original metadata
+        // and position of unaffected members. Don't clone the large pattern.
+        let pattern = std::mem::take(&mut old.pattern);
+        let mut start = 0;
+        let mut offset = 0;
+        let mut previous: Option<usize> = None;
+        for member in pattern.split('|') {
+            let patch = replacement(old, member);
+            let same = match (previous, patch) {
+                (Some(a), Some(b)) => {
+                    a == b
+                        || (incoming[a].name == incoming[b].name
+                            && !needs_update(&incoming[a], &incoming[b], conflict))
+                }
+                _ => previous == patch,
+            };
+            if offset > 0 && !same {
+                let mut part = RoutingRule {
+                    pattern: pattern[start..offset - 1].to_owned(),
+                    ..old.clone()
+                };
+                if let Some(i) = previous {
+                    apply(&mut part, i, pos + split.len());
+                }
+                split.push((pos, part));
+                start = offset;
+            }
+            previous = patch;
+            offset += member.len() + 1;
+        }
+        old.pattern = pattern;
+        if start != 0 {
+            old.pattern.drain(..start);
+        }
+        if let Some(i) = previous {
+            apply(old, i, pos + split.len());
+        }
+    }
+    BatchUpdates {
+        changed,
+        priorities,
+        split,
+    }
+}
+
+/// Compatibility entry point. All imports now respect group boundaries.
+#[deprecated(note = "use merge_batch_rules; duplicate matching is always group-local")]
+pub fn merge_rules(
+    existing: &mut Vec<RoutingRule>,
+    incoming: Vec<RoutingRule>,
+    conflict: BatchConflict,
+    _within_group: bool,
+) -> BatchMergeStats {
+    merge_batch_rules(existing, incoming, conflict)
+}
+
+/// Merge a batch within each group and source, keeping old rows in place.
+/// A partially new set counts as one addition. A changed existing row
+/// counts as a replacement only when the input row adds no new members.
 pub fn merge_batch_rules(
     existing: &mut Vec<RoutingRule>,
     incoming: Vec<RoutingRule>,
     conflict: BatchConflict,
 ) -> BatchMergeStats {
-    merge_rules(existing, incoming, conflict, false)
-}
-
-pub fn merge_rules(
-    existing: &mut Vec<RoutingRule>,
-    incoming: Vec<RoutingRule>,
-    conflict: BatchConflict,
-    within_group: bool,
-) -> BatchMergeStats {
-    if matches!(conflict, BatchConflict::Skip) {
-        return insert_new_rules(existing, incoming, within_group);
-    }
-    let mut stats = BatchMergeStats::default();
-    // Insert newest-first among the batch so the first pasted line stays highest.
-    for rule in incoming.into_iter().rev() {
-        if let Some(pos) = existing.iter().position(|e| {
-            (!within_group || e.group.trim() == rule.group.trim())
-                && e.rule_type == rule.rule_type
-                && e.pattern == rule.pattern
-                && e.source == rule.source
+    // A repeated list usually has the same order, possibly with other
+    // groups interleaved. One forward scan avoids indexing large MRS sets.
+    if conflict == BatchConflict::Skip && incoming.len() <= existing.len() {
+        let mut saved = existing.iter();
+        if incoming.iter().all(|rule| {
+            saved.any(|old| {
+                same_scope(old, rule)
+                    && old.rule_type == rule.rule_type
+                    && old.pattern == rule.pattern
+            })
         }) {
-            existing[pos].target = rule.target;
-            existing[pos].enabled = rule.enabled;
-            existing[pos].priority = rule.priority;
-            if !rule.name.is_empty() {
-                existing[pos].name = rule.name;
-            }
-            if !rule.group.is_empty() {
-                existing[pos].group = rule.group;
-            }
+            return BatchMergeStats {
+                skipped: incoming.len(),
+                ..Default::default()
+            };
+        }
+    }
+    let (pending, mut keep) = index_batch(&incoming, conflict);
+    let BatchUpdates {
+        changed,
+        priorities,
+        split,
+    } = update_existing(existing, &incoming, conflict, &pending, &mut keep);
+    drop(pending);
+    let mut keep = keep.into_iter();
+    let mut stats = BatchMergeStats::default();
+    let mut new = Vec::new();
+    for (i, mut rule) in incoming.into_iter().enumerate() {
+        if retain_members(&mut rule, &mut keep) {
+            new.push((i, rule));
+        } else if changed[i] {
             stats.replaced += 1;
-            continue;
+        } else {
+            stats.skipped += 1;
         }
-        let insert_at = existing
-            .iter()
-            .position(|r| r.priority <= rule.priority)
-            .unwrap_or(existing.len());
-        existing.insert(insert_at, rule);
-        stats.added += 1;
     }
+    stats.added = new.len();
+    if new.is_empty() && split.is_empty() {
+        return stats;
+    }
+    new.sort_by_key(|(_, rule)| std::cmp::Reverse(rule.priority));
+    let mut new = new.into_iter().peekable();
+    let mut split = split.into_iter().peekable();
+    let mut priorities = priorities.into_iter().peekable();
+    let mut result = Vec::with_capacity(existing.len() + stats.added + split.len());
+    let mut position = 0;
+    let mut append = |old: RoutingRule| {
+        let change = priorities.next_if(|p| p.position == position);
+        position += 1;
+        while let Some((line, rule)) = new.peek() {
+            let priority = change
+                .as_ref()
+                .filter(|p| *line > p.line)
+                .map_or(old.priority, |p| p.before);
+            if rule.priority < priority {
+                break;
+            }
+            result.push(new.next().unwrap().1);
+        }
+        result.push(old);
+    };
+    for (pos, old) in existing.drain(..).enumerate() {
+        while let Some((_, part)) = split.next_if(|(i, _)| *i == pos) {
+            append(part);
+        }
+        append(old);
+    }
+    result.extend(new.map(|(_, rule)| rule));
+    *existing = result;
     stats
-}
-
-/// A packed member and its original standalone rule have the same duplicate
-/// identity. Compare borrowed names before changing the incoming patterns.
-fn remove_packed_duplicates(
-    existing: &[RoutingRule],
-    incoming: &mut Vec<RoutingRule>,
-    within_group: bool,
-) {
-    if !existing
-        .iter()
-        .chain(incoming.iter())
-        .any(|r| r.rule_type == "domain-set")
-    {
-        return;
-    }
-    let mut scopes = std::collections::HashMap::new();
-    let mut replacements = Vec::new();
-    for (index, rule) in existing
-        .iter()
-        .map(|r| (None, r))
-        .chain(incoming.iter().enumerate().rev().map(|(i, r)| (Some(i), r)))
-    {
-        let group = if within_group { rule.group.trim() } else { "" };
-        let seen = scopes
-            .entry((group, rule.source.as_str()))
-            .or_insert_with(std::collections::HashSet::new);
-        match rule.rule_type.as_str() {
-            "domain" | "domain-suffix" => {
-                if !seen.insert((rule.rule_type == "domain-suffix", rule.pattern.as_str()))
-                    && let Some(i) = index
-                {
-                    replacements.push((i, String::new()));
-                }
-            }
-            "domain-set" => {
-                let mut members = Vec::new();
-                let mut duplicate = false;
-                for member in rule.pattern.split('|') {
-                    let suffix = member.strip_prefix("+.");
-                    if seen.insert((suffix.is_some(), suffix.unwrap_or(member))) {
-                        if index.is_some() {
-                            members.push(member);
-                        }
-                    } else {
-                        duplicate = true;
-                    }
-                }
-                if duplicate && let Some(i) = index {
-                    replacements.push((i, members.join("|")));
-                }
-            }
-            _ => {}
-        }
-    }
-    for (i, pattern) in replacements {
-        incoming[i].pattern = pattern;
-    }
-    incoming.retain(|r| {
-        !r.pattern.is_empty()
-            || !matches!(
-                r.rule_type.as_str(),
-                "domain-set" | "domain" | "domain-suffix"
-            )
-    });
-}
-
-/// A large imported list commonly has one priority and thousands of new IPs.
-/// Index duplicate keys before moving the rules, then merge in a single pass.
-fn insert_new_rules(
-    existing: &mut Vec<RoutingRule>,
-    mut incoming: Vec<RoutingRule>,
-    within_group: bool,
-) -> BatchMergeStats {
-    let total = incoming.len();
-    remove_packed_duplicates(existing, &mut incoming, within_group);
-    fn key(rule: &RoutingRule, within_group: bool) -> (&str, &str, &str, &str) {
-        (
-            if within_group { rule.group.trim() } else { "" },
-            &rule.rule_type,
-            &rule.pattern,
-            &rule.source,
-        )
-    }
-    let mut keep = vec![false; incoming.len()];
-    {
-        let mut seen: std::collections::HashSet<_> = existing
-            .iter()
-            .map(|rule| key(rule, within_group))
-            .collect();
-        // As before, the last occurrence in the pasted list wins on duplicates.
-        for (index, rule) in incoming.iter().enumerate().rev() {
-            keep[index] = seen.insert(key(rule, within_group));
-        }
-    }
-    let mut new: Vec<_> = incoming
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(rule, keep)| keep.then_some(rule))
-        .collect();
-    let added = new.len();
-    if added > 0 {
-        new.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
-        let mut new = new.into_iter().peekable();
-        let mut result = Vec::with_capacity(existing.len() + added);
-        for old in existing.drain(..) {
-            while new.peek().is_some_and(|rule| rule.priority >= old.priority) {
-                result.push(new.next().unwrap());
-            }
-            result.push(old);
-        }
-        result.extend(new);
-        *existing = result;
-    }
-    BatchMergeStats {
-        added,
-        skipped: total - added,
-        replaced: 0,
-    }
 }
 
 fn parse_one_line(line: &str, default_target: &str, provider: bool) -> Result<RoutingRule, String> {
@@ -1007,16 +1189,182 @@ mod tests {
         let parse = |text| parse_batch_rules_in_group(text, "proxy", "CN").rules;
         let mut existing = parse("DOMAIN-SUFFIX,old.test,REJECT");
         let packed = parse("DOMAIN-SET,+.old.test|+.new.test|exact.test,DIRECT");
-        merge_rules(&mut existing, packed, BatchConflict::Skip, true);
+        merge_batch_rules(&mut existing, packed, BatchConflict::Skip);
         assert_eq!(existing[0].pattern, "+.new.test|exact.test");
         assert_eq!(existing[1].target, "reject");
-        let added = merge_rules(
+        let added = merge_batch_rules(
             &mut existing,
             parse("DOMAIN,exact.test,PROXY\nDOMAIN,new.test,PROXY"),
             BatchConflict::Skip,
-            true,
         );
         assert_eq!((added.added, added.skipped), (1, 1));
+    }
+
+    #[test]
+    fn import_conflicts_are_local_to_group_source_and_match_kind() {
+        let mut rules = parse_batch_rules(
+            "DOMAIN,example.test,DIRECT\n# @group A\nDOMAIN,example.test,PROXY",
+            "direct",
+        )
+        .rules;
+        let batch = parse_batch_rules_in_group(
+            "DOMAIN,EXAMPLE.test.,REJECT\nDOMAIN-SUFFIX,example.test,PROXY\n\
+             SOURCE,192.0.2.1,DOMAIN,example.test,DIRECT\n\
+             # @group B\nDOMAIN,example.test,DIRECT\nDOMAIN,example.test,REJECT",
+            "direct",
+            " A ",
+        )
+        .rules;
+        let stats = merge_batch_rules(&mut rules, batch.clone(), BatchConflict::Skip);
+        assert_eq!((stats.added, stats.skipped), (3, 2));
+        assert_eq!(rules.iter().filter(|r| r.group == "A").count(), 3);
+        assert_eq!(
+            rules.iter().find(|r| r.group == "B").unwrap().target,
+            "reject"
+        );
+        let stats = merge_batch_rules(&mut rules, batch.clone(), BatchConflict::Replace);
+        assert_eq!((stats.added, stats.replaced, stats.skipped), (0, 2, 3));
+        assert_eq!(rules.len(), 5);
+        assert_eq!(
+            rules.iter().find(|r| r.group.is_empty()).unwrap().target,
+            "direct"
+        );
+        assert_eq!(
+            rules.iter().find(|r| r.group == "B").unwrap().target,
+            "direct"
+        );
+        let before = serde_yaml::to_string(&rules).unwrap();
+        let stats = merge_batch_rules(&mut rules, batch, BatchConflict::Replace);
+        assert_eq!((stats.added, stats.replaced, stats.skipped), (0, 0, 5));
+        assert_eq!(serde_yaml::to_string(&rules).unwrap(), before);
+    }
+
+    #[test]
+    fn skip_handles_interleaved_groups_partial_reimports_and_legacy_sources() {
+        let parse = |text| parse_batch_rules_in_group(text, "proxy", "A").rules;
+        let mut rules =
+            parse("DOMAIN,a.test\n# @group B\nDOMAIN,b.test\n# @group A\nDOMAIN,c.test");
+        let stats = merge_batch_rules(
+            &mut rules,
+            parse("DOMAIN,a.test\nDOMAIN,c.test"),
+            BatchConflict::Skip,
+        );
+        assert_eq!(stats.skipped, 2);
+        let stats = merge_batch_rules(
+            &mut rules,
+            parse("DOMAIN,a.test\nDOMAIN,b.test"),
+            BatchConflict::Skip,
+        );
+        assert_eq!((stats.added, stats.skipped), (1, 1));
+        assert_eq!(rules[0].group, "A");
+        assert_eq!(rules[0].pattern, "b.test");
+        rules[0].source = "192.0.2.1".into();
+        rules[0].pattern = "B.TEST.".into();
+        let batch = parse("SOURCE,192.0.2.1/32,DOMAIN,b.test,DIRECT\nDOMAIN,b.test");
+        let stats = merge_batch_rules(&mut rules, batch, BatchConflict::Skip);
+        assert_eq!((stats.added, stats.skipped), (1, 1));
+        assert!(rules[0].source.is_empty());
+    }
+
+    #[test]
+    fn replace_preserves_other_groups_and_unmatched_packed_members() {
+        let mut old =
+            make_typed_rule("domain-set", "a.test|+.b.test|c.test", "direct", "A").unwrap();
+        old.priority = 17;
+        old.name = "keep".into();
+        old.enabled = false;
+        let mut other = old.clone();
+        other.group = "B".into();
+        let mut rules = vec![old, other];
+        let import = parse_batch_rules_in_group(
+            "DOMAIN-SUFFIX,b.test,REJECT\nDOMAIN,b.test,PROXY",
+            "proxy",
+            "A",
+        )
+        .rules;
+        let stats = merge_batch_rules(
+            &mut rules,
+            import.clone(),
+            BatchConflict::ReplaceKeepPriority,
+        );
+        assert_eq!((stats.added, stats.replaced, stats.skipped), (1, 1, 0));
+        let find = |group: &str, pattern: &str| {
+            rules
+                .iter()
+                .find(|r| r.group == group && r.pattern.split('|').any(|v| v == pattern))
+                .unwrap()
+        };
+        for row in [
+            find("A", "a.test"),
+            find("A", "c.test"),
+            find("B", "+.b.test"),
+        ] {
+            assert!(!row.enabled);
+            assert_eq!(row.target, "direct");
+            assert_eq!(row.priority, 17);
+            assert_eq!(row.name, "keep");
+        }
+        let changed = find("A", "+.b.test");
+        assert!(changed.enabled);
+        assert_eq!(changed.target, "reject");
+        assert_eq!(changed.name, "keep");
+        assert_eq!(changed.priority, 17);
+        assert_eq!(find("A", "b.test").priority, 0);
+        let stats = merge_batch_rules(&mut rules, import, BatchConflict::ReplaceKeepPriority);
+        assert_eq!(stats.skipped, 2);
+    }
+
+    #[test]
+    fn packed_replace_updates_plain_and_packed_matches_without_double_counting() {
+        let parse = |text| parse_batch_rules_in_group(text, "direct", "Media").rules;
+        let mut rules = parse("DOMAIN-SET,a.test|b.test,DIRECT\nDOMAIN,c.test,DIRECT");
+        let batch = parse("DOMAIN-SET,a.test|c.test|d.test|d.test,PROXY");
+        let stats = merge_batch_rules(&mut rules, batch.clone(), BatchConflict::Replace);
+        assert_eq!((stats.added, stats.replaced, stats.skipped), (1, 0, 0));
+        assert_eq!(rules.iter().flat_map(members).count(), 4);
+        for r in &rules {
+            assert_eq!(
+                r.target,
+                if r.pattern == "b.test" {
+                    "direct"
+                } else {
+                    "proxy"
+                }
+            );
+        }
+        let stats = merge_batch_rules(&mut rules, batch, BatchConflict::Replace);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(rules.iter().flat_map(members).count(), 4);
+    }
+
+    #[test]
+    fn replace_preserves_order_when_priority_changes_among_new_peers() {
+        let mut existing = parse_batch_rules("a.test\nb.test", "proxy").rules;
+        existing[0].priority = 10;
+        let incoming = parse_batch_rules("a.test\nx.test", "direct").rules;
+        merge_batch_rules(&mut existing, incoming, BatchConflict::Replace);
+        assert_eq!(
+            existing
+                .iter()
+                .map(|r| r.pattern.as_str())
+                .collect::<Vec<_>>(),
+            ["a.test", "x.test", "b.test"]
+        );
+    }
+
+    #[test]
+    fn large_replace_is_idempotent_and_keeps_first_and_last_lines_in_order() {
+        let batch: Vec<_> = (0..8192)
+            .map(|i| make_typed_rule("domain", &format!("s{i}.test"), "proxy", "A").unwrap())
+            .collect();
+        let mut rules = Vec::new();
+        let stats = merge_batch_rules(&mut rules, batch.clone(), BatchConflict::Replace);
+        assert_eq!(stats.added, batch.len());
+        assert_eq!(rules[0].pattern, "s0.test");
+        assert_eq!(rules.last().unwrap().pattern, "s8191.test");
+        let stats = merge_batch_rules(&mut rules, batch, BatchConflict::Replace);
+        assert_eq!(stats.skipped, 8192);
+        assert_eq!(rules.len(), 8192);
     }
 
     #[test]
@@ -1109,7 +1457,7 @@ mod tests {
         incoming[0].priority = 20;
         incoming[1].target = "reject".into();
         incoming[2].priority = 5;
-        let result = merge_rules(&mut existing, incoming, BatchConflict::Skip, true);
+        let result = merge_batch_rules(&mut existing, incoming, BatchConflict::Skip);
         assert_eq!((result.added, result.skipped), (4, 1));
         assert_eq!(
             existing

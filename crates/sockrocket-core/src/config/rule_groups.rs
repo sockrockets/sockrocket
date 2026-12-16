@@ -216,9 +216,10 @@ pub fn replace_rule_group(
 pub fn replace_rule_group_where(
     rules: &mut Vec<RoutingRule>,
     old_group: &str,
-    incoming: Vec<RoutingRule>,
+    mut incoming: Vec<RoutingRule>,
     include: impl Fn(&RoutingRule) -> bool,
 ) -> Result<usize, String> {
+    super::rules_batch::deduplicate_group(&mut incoming);
     if incoming.is_empty() {
         return Err("分组里至少要有一条规则".into());
     }
@@ -306,6 +307,25 @@ mod tests {
         let clash = vec![r("B", "nope.com")];
         assert!(replace_rule_group(&mut rules, "A", clash).is_err());
         assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn whole_group_deduplicates_after_selection_without_touching_other_groups() {
+        let mut rules = vec![r("B", "a.com"), r("A", "old.com")];
+        let incoming = crate::parse_batch_rules_in_group(
+            "DOMAIN-SUFFIX,a.com,DIRECT\nDOMAIN-SET,+.a.com|b.com|b.com,PROXY\n\
+             DOMAIN-SUFFIX,a.com,REJECT\nSOURCE,192.0.2.1,DOMAIN-SUFFIX,a.com,PROXY",
+            "proxy",
+            "A",
+        )
+        .rules;
+        assert_eq!(replace_rule_group(&mut rules, "A", incoming).unwrap(), 3);
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0].group, "B");
+        assert_eq!(rules[0].target, "proxy");
+        assert_eq!(rules[1].target, "direct");
+        assert_eq!(rules[2].pattern, "b.com");
+        assert_eq!(rules[3].source, "192.0.2.1/32");
     }
 
     #[test]

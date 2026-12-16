@@ -47,7 +47,11 @@ otherwise allocate a fake-IP so TUN still dials by name for unlock exits.
 | `sockrocket-cli api 18188` | JSON API for Web UI (separate process) |
 | dnsmasq | LAN DNS; upstream `127.0.0.1#5300` |
 
-Watchdog cron restarts the daemon; `sockrocket.sh start` rebuilds iptables/ipset after crashes.
+The watchdog can restart a failed daemon. The guard and supervisor record their process IDs and start times under `/tmp/sockrocket-run`. A stop request checks the process role and start time before signaling it. Legacy PID files on JFFS are discarded.
+
+When TUN is active, recovery checks the PREROUTING jump, packet mark, policy rule, table 5370 default route and Fake-IP return path. If repair fails, LAN devices fall back to direct routing and DNS until recovery succeeds. The saved switches keep their configured values.
+
+Startup and recovery test actual DNS resolution. A successful empty A response leads to an AAAA query, so IPv6-only answers work after dual-stack interception takes effect. The running guard checks the local listener separately. An upstream outage alone does not justify killing the daemon.
 
 ---
 
@@ -64,7 +68,8 @@ Priority: server domain match → longest suffix → primary.
 
 - The pool holds up to 8,192 names. IPv4 tokens come from **198.18.0.0/16**. Dual-stack IPv6 tokens encode the same allocation. Synthetic answers have a five-second TTL.
 - Merlin dual-stack mode supports both A and AAAA. In IPv4 compatibility mode, the client DNS listener suppresses AAAA answers.
-- Evicted mapping → drop flow; short TTL refreshes.
+- Each answer renews the shared five-second lease. Only expired mappings can be evicted. If every lease is still active, queries for new names receive a temporary DNS failure (SERVFAIL).
+- The daemon checkpoints changed allocations to `fakeip.store` at most every 15 minutes under continuous load and flushes on normal shutdown. After an interrupted shutdown, `fakeip.store.active` signals that the last checkpoint may be stale. The daemon pauses synthetic answers and reverse lookups for one TTL so cached tokens cannot reach the wrong domain.
 
 ### Domestic direct table
 
@@ -99,7 +104,9 @@ DoT via proxy for primary; transaction ID check; node domains via bootstrap UDP 
 
 ## 4. Rules (`router/`)
 
-Types: `domain`, `domain-suffix`, `domain-keyword`, `ip-cidr`, `geoip`, `final`. Actions: `direct`, `proxy`, `reject`. User non-final rules first, then built-in China-direct (`geoip:CN`), then `final`. Rule changes on router may require daemon restart (API may auto-restart). Reject shows as timeout to clients.
+Types: `domain`, `domain-suffix`, `domain-keyword`, `ip-cidr`, `geoip`, `final`. Actions: `direct`, `proxy`, `reject`. User non-final rules first, then built-in China-direct (`geoip:CN`), then `final`. Reject shows as timeout to clients.
+
+Adding, editing, deleting, moving or importing rules saves the configuration and schedules a hot reload. Existing connections keep their exit. New connections use the updated rules once the daemon has applied them. With domestic acceleration enabled, the router also refreshes the kernel policy when the set of affected clients changes. A stopped service picks up edits on its next start.
 
 ---
 
@@ -119,7 +126,9 @@ The monitor checks HTTPS through the selected node twice at startup, about three
 
 The search runs up to four probes at a time for 20 seconds. The lowest measured HTTPS latency among successful candidates wins. This includes connecting through the proxy and receiving a valid 204 response. Node-list TCP latency and download throughput measure different things. Large lists may take more than one round to cover. The daemon saves the new `active_node` in `config.yaml`. It never switches back just because another node becomes faster. Fixed rule targets and explicit group policies are independent.
 
-Runtime status is in `/tmp/sockrocket_health.json`.
+After an automatic switch the failed node stays out of the candidate pool for 120 seconds, even if the configuration is reloaded. A write that only records the live selection leaves the monitor running.
+
+Runtime status is in `/tmp/sockrocket_health.json`. The WebUI distinguishes saved settings awaiting reload from applied settings, rejected edits and changes awaiting a restart. For configurations of 64 KiB or larger, the CGI caches a small summary in a private temporary directory. It checks the current file contents, process ID, version and requested revisions on each poll. The daemon state and network observations are read live.
 
 ### TUN / DNS toggles
 

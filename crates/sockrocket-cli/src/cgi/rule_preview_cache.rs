@@ -16,31 +16,6 @@ pub(super) fn root() -> PathBuf {
     std::env::temp_dir().join(format!("sockrocket-rule-previews-{:x}", scope))
 }
 
-fn private_dir(dir: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    if let Err(e) = builder.create(dir)
-        && e.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(e.into());
-    }
-    let metadata = fs::symlink_metadata(dir)?;
-    ensure!(metadata.is_dir(), "Invalid preview directory");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
-            "Invalid preview directory permissions"
-        );
-    }
-    Ok(())
-}
-
 fn valid_token(token: &str) -> bool {
     token.len() == 96
         && token
@@ -56,7 +31,7 @@ pub(super) fn store(text: &str) -> Option<String> {
 }
 
 fn store_at(dir: &Path, text: &str) -> Result<String> {
-    private_dir(dir)?;
+    super::storage::private_dir(dir)?;
     let _guard = MutationGuard::acquire(&dir.join("previews"))?;
     let mut live = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -99,7 +74,7 @@ pub(super) fn load(token: &str) -> Result<String> {
 
 fn load_at(dir: &Path, token: &str, now: SystemTime) -> Result<String> {
     ensure!(valid_token(token), "Invalid preview token");
-    private_dir(dir)?;
+    super::storage::private_dir(dir)?;
     let _guard = MutationGuard::acquire(&dir.join("previews"))?;
     let path = dir.join(token);
     let mut options = fs::OpenOptions::new();

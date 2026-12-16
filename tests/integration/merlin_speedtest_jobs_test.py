@@ -1,6 +1,6 @@
 """Exercise the real detached batch worker against local TCP fixtures."""
-import os, pathlib, subprocess, tempfile, json, socket, threading, time
-binary = str(pathlib.Path('target/debug/sockrocket-cli').resolve())
+import os, pathlib, subprocess, sys, tempfile, json, socket, threading, time
+binary = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/sockrocket-cli').resolve())
 with tempfile.TemporaryDirectory(prefix='sockrocket-speedtest-fixture-') as tmp:
     root = pathlib.Path(tmp)
     listener = socket.socket(); listener.bind(('127.0.0.1',0)); listener.listen(128)
@@ -34,6 +34,17 @@ with tempfile.TemporaryDirectory(prefix='sockrocket-speedtest-fixture-') as tmp:
     replay=api('speedtest_start',{'mode':'tcp','request_id':'fixture-1'})['job']
     assert replay['id']==job['id'] and replay['state']=='finished'
     assert api('speedtest_job')['job']['results']==state['results']
+    # Before and after a catalog refresh the same index may refer to different nodes.
+    row = {'index': 0, 'expected_id': details[0]['test_id']}
+    single = api('speedtest_node', row)
+    assert single['ok'] and single['test_id'] == row['expected_id'] and single['latency'] >= 0
+    replacement = dict(nodes[0], name='replacement')
+    (root/'config.yaml').write_text(json.dumps({'nodes': [replacement]}))
+    stale = api('speedtest_node', row)
+    assert not stale['ok'] and 'test_id' not in stale, stale
+    row['expected_id'] = api('node_details')['nodes'][0]['test_id']
+    single = api('speedtest_node', row)
+    assert single['ok'] and single['test_id'] == row['expected_id'], single
     # A bad node must finish as a failure without stopping its healthy peers.
     bad=dict(nodes[0], protocol={'type':'not-a-protocol'})
     (root/'config.yaml').write_text(json.dumps({'nodes':[bad,nodes[0]]}))
@@ -50,5 +61,7 @@ with tempfile.TemporaryDirectory(prefix='sockrocket-speedtest-fixture-') as tmp:
     assert by_key[details[1]['test_id']]>=0
     bad_result=next(r for r in mixed['results'] if r['key']==details[0]['test_id'])
     assert bad_result['failure']=='invalid node',bad_result
+    failed = api('speedtest_node', {'index': 0, 'expected_id': details[0]['test_id']})
+    assert failed['test_id'] == details[0]['test_id'] and failed['failure'] == 'invalid node', failed
     listener.close()
 print('PASS: 128 duplicate nodes all tested, detached lifetime, cached results, idempotent launch')

@@ -132,6 +132,8 @@ impl SubscriptionRefreshSnapshot {
 
 pub struct SubscriptionRefreshCommit {
     pub config: super::model::AppConfig,
+    /// Runtime inputs changed, beyond rotating the subscription revision and timestamp.
+    pub runtime_changed: bool,
     pub applied_urls: Vec<String>,
     pub skipped_entries: usize,
     pub retained_entries: usize,
@@ -141,6 +143,38 @@ pub fn new_subscription_revision() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Ordered identity for the node selector and health monitor. Fingerprints
+/// include endpoint, credentials, transport, UDP capabilities and server DNS.
+pub fn node_catalog_identity(
+    nodes: &[super::model::Node],
+) -> Vec<(String, String, Option<String>)> {
+    nodes
+        .iter()
+        .map(|node| {
+            // Importing a manual node from a subscription or changing shared
+            // ownership must still persist the new source memberships.
+            let sources = node
+                .extra
+                .get("subscription_names")
+                .or_else(|| node.extra.get(super::dedup::SUB_URL_EXTRA_KEY));
+            (
+                node.name.clone(),
+                super::dedup::node_fingerprint(node),
+                sources.cloned(),
+            )
+        })
+        .collect()
+}
+
+fn mutation_outside_upgrade(path: &Path) -> Result<MutationGuard> {
+    let guard = MutationGuard::acquire(path)?;
+    anyhow::ensure!(
+        !path.with_file_name(".update-transaction").exists(),
+        "Software update in progress"
+    );
+    Ok(guard)
+}
+
 /// Fetches happen outside this transaction. Re-read current sources before
 /// merging results so deleted, replaced, or more recently refreshed sources
 /// cannot receive an older download.
@@ -148,7 +182,17 @@ pub fn commit_subscription_refresh(
     path: &std::path::Path,
     refreshed: Vec<(SubscriptionRefreshSnapshot, Vec<super::model::Node>)>,
 ) -> Result<SubscriptionRefreshCommit> {
-    let _guard = MutationGuard::acquire(path)?;
+    commit_subscription_for_apply(path, refreshed).map(|(commit, _guard)| commit)
+}
+
+/// The Merlin updater creates its transaction marker before waiting on the
+/// config lock. Keep this lock through the lifecycle action, so an older
+/// download cannot race installer snapshots, service stop or rollback.
+pub fn commit_subscription_for_apply(
+    path: &Path,
+    refreshed: Vec<(SubscriptionRefreshSnapshot, Vec<super::model::Node>)>,
+) -> Result<(SubscriptionRefreshCommit, MutationGuard)> {
+    let guard = mutation_outside_upgrade(path)?;
     let mut current = super::model::AppConfig::from_yaml_str(&fs::read_to_string(path)?)?;
     let mut applicable: Vec<_> = refreshed
         .into_iter()
@@ -173,6 +217,9 @@ pub fn commit_subscription_refresh(
         .collect();
     applied_urls.sort_unstable();
     applied_urls.dedup();
+    let old_nodes = node_catalog_identity(&current.nodes);
+    let old_active = current.active_node.unwrap_or(0);
+    let mut runtime_changed = false;
     if let Some(migrations) = super::dedup::refresh_with_dns_migrations(
         &mut current,
         applicable
@@ -180,14 +227,35 @@ pub fn commit_subscription_refresh(
             .map(|(snapshot, nodes)| (snapshot.url, nodes))
             .collect(),
     ) {
-        write_subscription_state(path, &current, &migrations)?;
+        runtime_changed = !migrations.is_empty()
+            || old_active != current.active_node.unwrap_or(0)
+            || old_nodes != node_catalog_identity(&current.nodes);
+        if runtime_changed {
+            write_subscription_state(path, &current, &migrations)?;
+        } else {
+            // A successful poll must invalidate stale downloads, but leave
+            // the original node order, latency, optional fields and rules alone.
+            let mut raw = parse_yaml_document(&fs::read_to_string(path)?)?;
+            for (i, source) in current.subscriptions.iter().enumerate() {
+                if applied_urls.contains(&source.url) {
+                    let saved = &mut raw["subscriptions"][i];
+                    saved["last_updated"] = serde_yaml::to_value(source.last_updated)?;
+                    saved["refresh_revision"] = source.refresh_revision.clone().into();
+                }
+            }
+            atomic_write_private(path, &serde_yaml::to_string(&raw)?, true)?;
+        }
     }
-    Ok(SubscriptionRefreshCommit {
-        config: current,
-        applied_urls,
-        skipped_entries,
-        retained_entries,
-    })
+    Ok((
+        SubscriptionRefreshCommit {
+            config: current,
+            runtime_changed,
+            applied_urls,
+            skipped_entries,
+            retained_entries,
+        },
+        guard,
+    ))
 }
 
 pub fn atomic_write_private(
@@ -253,15 +321,7 @@ pub fn atomic_write_private(
 /// Commit a failover only if the user still has the failed node selected.
 /// Return false for an event superseded by a manual change or a disabled policy.
 pub fn persist_active_node(path: &Path, previous: Option<&str>, fingerprint: &str) -> Result<bool> {
-    let _transaction = MutationGuard::acquire(path)?;
-    anyhow::ensure!(
-        !path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(".update-transaction")
-            .exists(),
-        "Software update in progress"
-    );
+    let _transaction = mutation_outside_upgrade(path)?;
     let mut value = parse_yaml_document(&fs::read_to_string(path)?)?;
     let current = super::model::AppConfig::from_yaml_value(value.clone())?;
     // Re-read under the same lock as manual selection. The daemon can be up
@@ -495,6 +555,7 @@ mod tests {
         let applied =
             commit_subscription_refresh(&path, vec![(source.clone(), vec![first])]).unwrap();
         assert_eq!(applied.applied_urls, [url]);
+        assert!(applied.runtime_changed);
         assert_ne!(
             applied.config.subscriptions[0].refresh_revision,
             first_revision
@@ -514,6 +575,64 @@ mod tests {
         let readded = commit_subscription_refresh(&path, vec![(source, vec![older])]).unwrap();
         assert!(readded.applied_urls.is_empty());
         assert!(readded.config.nodes.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identical_refresh_rotates_revision_and_cannot_commit_during_upgrade() {
+        use crate::config::model::{AppConfig, Subscription};
+        let dir = std::env::temp_dir().join(format!("sockrocket-reapply-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let url = "https://example.invalid/sub";
+        let mut config = AppConfig::default();
+        config.subscriptions.push(Subscription {
+            name: "Demo".into(),
+            url: url.into(),
+            format: "auto".into(),
+            last_updated: None,
+            refresh_interval_hours: 24,
+            refresh_revision: String::new(),
+        });
+        fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        let apply = |config: &AppConfig, node| {
+            let source = SubscriptionRefreshSnapshot {
+                url: url.into(),
+                revision: config.subscriptions[0].refresh_revision.clone(),
+                skipped_entries: 0,
+            };
+            commit_subscription_refresh(&path, vec![(source, vec![node])])
+        };
+        let first = apply(&config, node_for_persist()).unwrap();
+        assert!(first.runtime_changed);
+        let mut raw = parse_yaml_document(&fs::read_to_string(&path).unwrap()).unwrap();
+        raw["nodes"][0]["latency_ms"] = 42.into();
+        raw["nodes"][0]["custom"] = "preserve".into();
+        raw["subscriptions"][0]["custom"] = "preserve".into();
+        raw.as_mapping_mut().unwrap().remove("active_node");
+        fs::write(&path, serde_yaml::to_string(&raw).unwrap()).unwrap();
+        let second = apply(&first.config, node_for_persist()).unwrap();
+        assert!(!second.runtime_changed);
+        let actual = parse_yaml_document(&fs::read_to_string(&path).unwrap()).unwrap();
+        for key in ["last_updated", "refresh_revision"] {
+            raw["subscriptions"][0][key] = actual["subscriptions"][0][key].clone();
+        }
+        assert_eq!(actual, raw);
+        assert!(second.config.subscriptions[0].last_updated.is_some());
+        assert_ne!(
+            second.config.subscriptions[0].refresh_revision,
+            first.config.subscriptions[0].refresh_revision
+        );
+
+        let mut rotated = node_for_persist();
+        rotated.port += 1;
+        let saved = fs::read(&path).unwrap();
+        let marker = dir.join(".update-transaction");
+        fs::create_dir(&marker).unwrap();
+        assert!(apply(&second.config, rotated.clone()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_dir(marker).unwrap();
+        assert!(apply(&second.config, rotated).unwrap().runtime_changed);
         fs::remove_dir_all(dir).unwrap();
     }
 

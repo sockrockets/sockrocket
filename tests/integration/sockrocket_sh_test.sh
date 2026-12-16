@@ -73,12 +73,15 @@ SH
 setup() {
     SANDBOX=$(mktemp -d)
     SOCKROCKET_DIR="$SANDBOX/Sockrocket"
+    SOCKROCKET_RUNTIME_DIR="$SANDBOX/run"
+    export SOCKROCKET_RUNTIME_DIR
     DNS_DIR="$SANDBOX/dnsmasq.d"
     PROC_FAKE="$SANDBOX/proc"
     mkdir -p "$SOCKROCKET_DIR/scripts" "$SANDBOX/stub" "$DNS_DIR" "$PROC_FAKE"
 
     sed "s#^SOCKROCKET_DIR=\"/jffs/addons/sockrocket\"#SOCKROCKET_DIR=\"$SOCKROCKET_DIR\"#" "$SOCKROCKET_SH" \
         > "$SANDBOX/sockrocket.sh"
+    cp "$SANDBOX/sockrocket.sh" "$SOCKROCKET_DIR/scripts/sockrocket.sh"
 
     cat > "$SOCKROCKET_DIR/config.yaml" <<'YAML'
 mode: "tun"
@@ -110,6 +113,7 @@ echo "iptables.sh \$1" >> "$SANDBOX/iptables.calls"
 case "\$1" in
     stop)  rm -f "$SANDBOX/mangle_chain" ;;
     start) touch "$SANDBOX/mangle_chain" ;;
+    verify) [ -f "$SANDBOX/mangle_chain" ] || exit 1 ;;
 esac
 exit 0
 SH
@@ -247,9 +251,9 @@ teardown() {
     local pids="" f pid
     [ -n "${FAKE_PID:-}" ] && pids="$FAKE_PID"
     if [ -n "${SOCKROCKET_DIR:-}" ]; then
-        for f in "$SOCKROCKET_DIR/sockrocket-guard.pid" "$SOCKROCKET_DIR/sockrocket-supervisor.pid" "$SOCKROCKET_DIR/sockrocket.pid" "$SOCKROCKET_DIR/sockrocket-api.pid"; do
+        for f in "$SOCKROCKET_RUNTIME_DIR/sockrocket-guard.pid" "$SOCKROCKET_RUNTIME_DIR/sockrocket-supervisor.pid" "$SOCKROCKET_DIR/sockrocket.pid" "$SOCKROCKET_DIR/sockrocket-api.pid"; do
             [ -f "$f" ] || continue
-            pid=$(cat "$f" 2>/dev/null)
+            pid=$(awk '{print $1}' "$f" 2>/dev/null)
             [ -n "$pid" ] && pids="$pids $pid"
         done
     fi

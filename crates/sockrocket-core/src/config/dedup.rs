@@ -158,6 +158,38 @@ pub fn apply_subscription_refresh(
     refresh_with_dns_migrations(config, refreshed).is_some()
 }
 
+/// Resolve a previous selection or live connection independently. The GUI's
+/// highlighted row may differ from the endpoint currently serving traffic.
+pub fn refreshed_node_index(
+    previous: &Node,
+    merged: &[Node],
+    migrations: &HashMap<String, String>,
+) -> Option<usize> {
+    let fingerprint = node_fingerprint(previous);
+    let fingerprint = migrations.get(&fingerprint).unwrap_or(&fingerprint);
+    merged
+        .iter()
+        .position(|node| node.name == previous.name && node_fingerprint(node) == *fingerprint)
+        .or_else(|| {
+            merged
+                .iter()
+                .position(|node| node_fingerprint(node) == *fingerprint)
+        })
+        .or_else(|| {
+            // Providers can rotate credentials or endpoints while retaining
+            // the selected remark. Only accept an unambiguous match from the
+            // same subscription; another provider's equal name is unrelated.
+            let names = subscription_names(previous);
+            let mut matches = merged.iter().enumerate().filter(|(_, node)| {
+                subscription_names(node)
+                    .iter()
+                    .any(|(source, name)| names.get(source) == Some(name))
+            });
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        })
+}
+
 /// Return changed fingerprints so persisted and live selections can follow a
 /// subscription that changes the resolver policy for an existing endpoint.
 pub fn refresh_with_dns_migrations(
@@ -176,10 +208,7 @@ pub fn refresh_with_dns_migrations(
     }
     // The daemon and Merlin UI use the first node when active_node is unset.
     // Preserve that exit even when a refresh prepends or reorders nodes.
-    let active = config.nodes.get(config.active_node.unwrap_or(0));
-    let active_fp = active.map(node_fingerprint);
-    let active_name = active.map(|node| node.name.clone());
-    let active_names = active.map(subscription_names).unwrap_or_default();
+    let active = config.nodes.get(config.active_node.unwrap_or(0)).cloned();
     let urls: HashSet<String> = refreshed.iter().map(|(url, _)| url.clone()).collect();
     let mut migrations = dns_migrations(&config.nodes, &refreshed);
     let mut kept = std::mem::take(&mut config.nodes);
@@ -218,32 +247,9 @@ pub fn refresh_with_dns_migrations(
             }
         }
     }
-    config.active_node = active_fp.and_then(|fingerprint| {
-        let fingerprint = migrations.get(&fingerprint).unwrap_or(&fingerprint);
-        let named = active_name.as_ref().and_then(|name| {
-            merged
-                .iter()
-                .position(|node| node.name == *name && node_fingerprint(node) == *fingerprint)
-        });
-        named
-            .or_else(|| {
-                merged
-                    .iter()
-                    .position(|node| node_fingerprint(node) == *fingerprint)
-            })
-            .or_else(|| {
-                // Providers can rotate credentials or endpoints while retaining
-                // the selected remark. Only accept an unambiguous match from the
-                // same subscription; another provider's equal name is unrelated.
-                let mut matches = merged.iter().enumerate().filter(|(_, node)| {
-                    subscription_names(node)
-                        .iter()
-                        .any(|(source, name)| active_names.get(source) == Some(name))
-                });
-                let (index, _) = matches.next()?;
-                matches.next().is_none().then_some(index)
-            })
-    });
+    config.active_node = active
+        .as_ref()
+        .and_then(|node| refreshed_node_index(node, &merged, &migrations));
     uniquify_node_names(&mut merged);
     config.nodes = merged;
     let now = std::time::SystemTime::now()
@@ -881,6 +887,32 @@ mod tests {
             .unwrap()
             .public_key = "key-two".to_string();
         assert_ne!(node_fingerprint(&r1), node_fingerprint(&r2));
+    }
+
+    #[test]
+    fn refresh_tracks_the_live_node_separately_from_the_highlighted_row() {
+        let url = "https://example.com/live";
+        let mut live = ss("Tokyo", "192.0.2.1", 443, "old");
+        tag_subscription_nodes(std::slice::from_mut(&mut live), url);
+        let highlighted = ss("Other", "192.0.2.2", 443, "manual");
+        let mut updated = vec![
+            ss("New", "192.0.2.3", 443, "new"),
+            ss("Tokyo", "192.0.2.4", 443, "rotated"),
+        ];
+        tag_subscription_nodes(&mut updated, url);
+        updated.push(highlighted.clone());
+        let migrations = HashMap::new();
+        assert_eq!(refreshed_node_index(&live, &updated, &migrations), Some(1));
+        assert_eq!(
+            refreshed_node_index(&highlighted, &updated, &migrations),
+            Some(2)
+        );
+        updated.remove(1);
+        assert_eq!(refreshed_node_index(&live, &updated, &migrations), None);
+        assert_eq!(
+            refreshed_node_index(&highlighted, &updated, &migrations),
+            Some(1)
+        );
     }
 
     #[test]

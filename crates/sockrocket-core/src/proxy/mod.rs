@@ -379,6 +379,39 @@ impl ProxyStats {
 
 pub(crate) const PROXY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A failed accept can concern just the next client (for example, a reset
+/// in the listen queue). Reap finished tasks without resetting the retry
+/// budget. The outer shutdown select can cancel an accept or a backoff.
+async fn accept_with_retry<T, F>(
+    connections: &mut tokio::task::JoinSet<()>,
+    mut accept: impl FnMut() -> F,
+) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut retries = 0;
+    loop {
+        let result = tokio::select! {
+            biased;
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = accept() => accepted,
+        };
+        match result {
+            Err(error)
+                if retries < 6
+                    && !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                    ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50 << retries)).await;
+                retries += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 pub(crate) struct ConnectionSlot {
     stats: ProxyStats,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -541,6 +574,36 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ObservedIo<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_accept_error_keeps_active_clients_and_allows_the_next_one() {
+        let mut connections = tokio::task::JoinSet::new();
+        connections.spawn(std::future::pending());
+        let mut results = [Err(std::io::ErrorKind::ConnectionAborted.into()), Ok(42)].into_iter();
+        let started = tokio::time::Instant::now();
+        let accepted = accept_with_retry(&mut connections, || {
+            std::future::ready(results.next().unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted, 42);
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(50));
+        assert_eq!(connections.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_accept_errors_are_bounded_and_reported() {
+        let mut connections = tokio::task::JoinSet::new();
+        let mut attempts = 0;
+        let error = accept_with_retry(&mut connections, || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(std::io::ErrorKind::OutOfMemory.into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(attempts, 7);
+    }
 
     #[test]
     fn tun_health_reports_buffered_bytes_under_both_keys() {

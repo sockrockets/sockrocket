@@ -3497,8 +3497,8 @@ mod tests {
         let real_v4: IpAddr = "192.0.2.10".parse().unwrap();
         let real_v6: IpAddr = "2001:db8::10".parse().unwrap();
         let pool = FakeIpPool::new();
-        let fake_v4 = IpAddr::V4(pool.allocate(host));
-        let fake_v6 = IpAddr::V6(pool.allocate_v6(host));
+        let fake_v4 = IpAddr::V4(pool.allocate(host).unwrap());
+        let fake_v6 = IpAddr::V6(pool.allocate_v6(host).unwrap());
         let names = TunDnsTarget {
             pool: Some(&pool),
             domestic: None,

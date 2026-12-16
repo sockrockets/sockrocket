@@ -18,3 +18,28 @@ impl MutationGuard {
 pub(super) fn atomic_write(text: &str) -> Result<()> {
     sockrocket_core::config::storage::atomic_write_private(&conf_path(), text, true)
 }
+
+pub(super) fn private_dir(dir: &std::path::Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(e) = builder.create(dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
+    let metadata = fs::symlink_metadata(dir)?;
+    anyhow::ensure!(metadata.is_dir(), "Invalid cache directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+            "Invalid cache directory permissions"
+        );
+    }
+    Ok(())
+}

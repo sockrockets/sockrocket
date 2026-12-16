@@ -17,11 +17,11 @@ use sockrocket_core::config::listeners::ListenerExit;
 use sockrocket_core::proxy::listeners::{ListenerProxy, ListenerService};
 use sockrocket_core::{
     AppConfig, ConfigWatchEvent, ConfigWatcher, DnsResolver, HealthCheckSetup, HealthEvent,
-    OutboundFactory, ProxyMode, ProxyProtocol, ProxyService, Router, RoutingOutbound,
-    SharedOutbound, SwappableOutbound, TrafficLedger, TunProxy, apply_subscription_refresh,
-    create_outbound, flush_system_dns_cache, node_fingerprint, node_public_id,
-    normalize_node_names, publish_traffic_catalog, resolve_to_ips, set_catalog_active,
-    set_route_journal_path, setup_tun_routes, tun_requirements, tun_supported,
+    ProxyMode, ProxyProtocol, ProxyService, Router, RoutingOutbound, SharedOutbound,
+    SwappableOutbound, TrafficLedger, TunProxy, apply_subscription_refresh, create_outbound,
+    flush_system_dns_cache, node_fingerprint, node_public_id, normalize_node_names,
+    publish_traffic_catalog, resolve_to_ips, set_catalog_active, set_route_journal_path,
+    setup_tun_routes, tun_requirements, tun_supported,
 };
 
 // LLVM emits C23 min/max libcalls for soft-float ARM. Merlin's musl
@@ -137,7 +137,9 @@ async fn async_main() -> Result<()> {
             .get(index + 1)
             .ok_or_else(|| anyhow::anyhow!("DNS port required"))?
             .parse::<u16>()?;
-        return sockrocket_core::dns::check_dns_listener(([127, 0, 0, 1], port).into()).await;
+        let local = args.get(index + 2).is_some_and(|arg| arg == "local");
+        return sockrocket_core::dns::probe_dns_listener(([127, 0, 0, 1], port).into(), local)
+            .await;
     }
 
     if let Some(index) = args.iter().position(|arg| arg == "--daemon-health") {
@@ -335,19 +337,16 @@ async fn async_main() -> Result<()> {
         set_route_journal_path(dir.join("tun-routes.yaml"));
         sockrocket_core::emergency_restore_routes();
     }
-    let (config, loaded_hash) = load_config(&config_path)
+    let StartupConfig {
+        config,
+        content_hash: loaded_hash,
+        runtime_hash: mut applied_hash,
+        dns_settings,
+        dns_port,
+    } = load_config(&config_path)
         .await
         .with_context(|| format!("failed to load config from {}", config_path))?;
 
-    let (dns_settings, dns_port) = {
-        let value = sockrocket_core::config::storage::parse_yaml_document(&fs::read_to_string(
-            &config_path,
-        )?)?;
-        (
-            sockrocket_core::config::dns::DnsSettings::from_yaml(&value)?,
-            router_dns_port(&value),
-        )
-    };
     sockrocket_core::dns::configure_bootstrap(
         &dns_settings,
         config.nodes.iter().map(|n| n.server.clone()),
@@ -381,7 +380,8 @@ async fn async_main() -> Result<()> {
         config.ipv6_mode,
         &config_path,
     );
-    swappable.publish(outbound.clone(), Arc::new(dns_config));
+    swappable.publish(outbound, Arc::new(dns_config));
+    let mut applied_index = active_index;
     let shared_outbound = SharedOutbound(swappable.clone());
     // IPv6 DNS answers and the IPv6 listener both follow the installed LAN
     // interception, never the saved mode alone.
@@ -434,10 +434,13 @@ async fn async_main() -> Result<()> {
     let fakeip_store = {
         let p = std::path::Path::new(&config_path);
         p.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("fakeip.store")
     };
-    let fakeip_pool = enable_tun.then(|| sockrocket_core::FakeIpPool::load_or_new(&fakeip_store));
+    let fakeip_pool = enable_tun
+        .then(|| sockrocket_core::FakeIpPool::open_daemon(&fakeip_store))
+        .transpose()?;
     service
         .start_with_fakeip(
             &config.listen_addr,
@@ -453,6 +456,10 @@ async fn async_main() -> Result<()> {
     );
     let initial_proxy = listener_proxy(&config, active_index);
     let inbound_start = listeners.apply(&config.listeners, initial_proxy).await;
+    if inbound_start.is_err() {
+        // A later metadata-only edit must retry listeners that failed to bind.
+        applied_hash = None;
+    }
 
     // Proxy-server hostnames, shared with the DNS resolver so node servers
     // always resolve direct/real (never fake-IP). Repopulated on config
@@ -548,17 +555,19 @@ async fn async_main() -> Result<()> {
     // Seed the UI before the first probe. A later hot reload can enable
     // monitoring even if the daemon started with health checks off.
     update_health_state(|s| {
-        s.begin_run(active_index, selected.map(|n| n.name.clone()));
+        s.begin_run(
+            active_index,
+            selected.map(|n| n.name.clone()),
+            applied_hash.map(|_| loaded_hash),
+        );
     });
-    let mut outbound_factory = make_outbound_factory(router.clone(), &config);
     if config.health_check.enabled {
-        service.enable_health_check(HealthCheckSetup {
-            config: config.health_check.clone(),
-            nodes: config.nodes.clone(),
-            active_node: active_index,
-            swappable: swappable.clone(),
-            outbound_factory: outbound_factory.clone(),
-        });
+        service.enable_health_check(HealthCheckSetup::for_live_proxy(
+            config.health_check.clone(),
+            config.nodes.clone(),
+            active_index,
+            swappable.clone(),
+        ));
         tracing::info!(
             "Health check enabled: every {}s, {} consecutive failure(s) trigger failover (auto_switch={})",
             config.health_check.interval_secs,
@@ -568,6 +577,7 @@ async fn async_main() -> Result<()> {
     }
     if let Some(mut rx) = service.health_events() {
         let health_config_path = config_path.clone();
+        let live = swappable.clone();
         let traffic_ledger = traffic_ledger.clone();
         spawn_background(async move {
             while rx.changed().await.is_ok() {
@@ -599,6 +609,9 @@ async fn async_main() -> Result<()> {
                         previous_node_key,
                         latency_ms,
                     }) => {
+                        if live.failover_index() != Some(node_index) {
+                            continue; // Superseded by a manual publication.
+                        }
                         match sockrocket_core::config::storage::persist_active_node(
                             Path::new(&health_config_path),
                             previous_node_key.as_deref(),
@@ -754,6 +767,9 @@ async fn async_main() -> Result<()> {
         None
     };
 
+    // The TUN and active outbound now own their live snapshots. Do not pin
+    // the startup rules or router for the rest of the daemon's lifetime.
+    drop((config, router, dns_settings));
     daemon_health::start(shared_outbound.clone());
 
     // When TUN dies unexpectedly the process must exit: SOCKS/DNS can still
@@ -830,6 +846,21 @@ async fn async_main() -> Result<()> {
                         );
                     }
                     ConfigWatchEvent::Reloaded(reloaded) => {
+                        // An automatic switch publishes before its conditional write.
+                        // Suppress only an exact runtime match; a concurrent rule,
+                        // policy, node or manual selection change must still apply.
+                        if runtime_matches(
+                            applied_hash,
+                            swappable.failover_index().or(applied_index),
+                            reloaded.runtime_hash,
+                            &reloaded.config,
+                        ) {
+                            update_health_state(|s| {
+                                s.observed_config_hash = Some(reloaded.content_hash);
+                                s.config_apply.observe_unchanged();
+                            });
+                            continue;
+                        }
                         let mut attempt = config_apply::ApplyAttempt::begin(&reloaded.requires_restart);
                         // Compare with the mode the firewall was last told about,
                         // not the one at process start: dual_stack and back to
@@ -893,7 +924,10 @@ async fn async_main() -> Result<()> {
                                     continue;
                                 }
                                 let answers = dns_config.dual_stack_fakeip;
+                                service.stop_health_check().await;
                                 swappable.publish(new_outbound, Arc::new(dns_config));
+                                applied_hash = Some(reloaded.runtime_hash);
+                                applied_index = new_index;
                                 applied_ipv6_mode = new_config.ipv6_mode;
                                 dual_stack_mode.store(
                                     new_config.ipv6_mode
@@ -905,13 +939,13 @@ async fn async_main() -> Result<()> {
                                         .store(answers, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 if let Some(tun) = &tun_proxy {
-                                    tun.replace_router(new_router.clone());
+                                    tun.replace_router(new_router);
                                 }
                                 if let Ok(mut set) = server_domains.write() {
                                     *set = collect_server_domains(&new_config.nodes);
                                 }
-                                outbound_factory = make_outbound_factory(new_router, &new_config);
                                 update_health_state(|state| {
+                                    state.observed_config_hash = Some(reloaded.content_hash);
                                     let name = new_index.map(|i| new_config.nodes[i].name.clone());
                                     if state.current_node != new_index || state.current_node_name != name
                                         || !new_config.health_check.enabled
@@ -924,24 +958,20 @@ async fn async_main() -> Result<()> {
                                         state.last_error = None;
                                     }
                                 });
-                                // Disabling health checks must also stop the old monitor.
-                                {
-                                    service
-                                        .restart_health_check(HealthCheckSetup {
-                                            config: new_config.health_check.clone(),
-                                            nodes: new_config.nodes.clone(),
-                                            active_node: new_index,
-                                            swappable: swappable.clone(),
-                                            outbound_factory: outbound_factory.clone(),
-                                        })
-                                        .await;
-                                }
                                 sync_traffic_node(&traffic_ledger, &new_config, new_index);
                                 tracing::info!(
                                     "config reloaded: {} node(s), active index {:?}",
                                     new_config.nodes.len(),
                                     new_index
                                 );
+                                if new_config.health_check.enabled {
+                                    service.enable_health_check(HealthCheckSetup::for_live_proxy(
+                                        new_config.health_check,
+                                        new_config.nodes,
+                                        new_index,
+                                        swappable.clone(),
+                                    ));
+                                }
                                 attempt.runtime_applied(decision == Ipv6Reload::Reapply);
                                 if decision == Ipv6Reload::Reapply {
                                     let path = config_path.clone();
@@ -992,7 +1022,7 @@ async fn async_main() -> Result<()> {
     // Router stop removes network settings but retains this private cache so
     // clients with cached Fake-IP DNS answers still work after the next start.
     if let Some(pool) = &fakeip_pool
-        && let Err(e) = pool.persist()
+        && let Err(e) = pool.close_daemon()
     {
         tracing::warn!("fake-IP store persist on shutdown failed: {e}");
     }
@@ -1049,6 +1079,9 @@ fn collect_server_domains(nodes: &[sockrocket_core::Node]) -> std::collections::
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct HealthState {
     #[serde(default)]
+    pid: u32,
+    observed_config_hash: Option<u64>,
+    #[serde(default)]
     config_apply: config_apply::ApplyStatus,
     current_node: Option<usize>,
     current_node_name: Option<String>,
@@ -1064,8 +1097,10 @@ struct HealthState {
 
 impl HealthState {
     /// Replace a previous process's health file with this run's node.
-    fn begin_run(&mut self, node: Option<usize>, name: Option<String>) {
+    fn begin_run(&mut self, node: Option<usize>, name: Option<String>, content_hash: Option<u64>) {
         *self = Self {
+            pid: std::process::id(),
+            observed_config_hash: content_hash,
             current_node: node,
             current_node_name: name,
             ..Self::default()
@@ -1158,48 +1193,59 @@ fn init_config(path: &str) -> Result<()> {
     Ok(())
 }
 
-async fn load_config(path: &str) -> Result<(AppConfig, u64)> {
-    let content = fs::read_to_string(path)?;
-    let parsed =
-        AppConfig::from_yaml_str(&content).with_context(|| format!("parse config {}", path))?;
-    let file_node_count = parsed.nodes.len();
-    let has_subscriptions = !parsed.subscriptions.is_empty();
-    // Fast path: nodes already persisted in config.yaml. Re-fetching every
-    // start/TUN toggle was ~8s of WAN I/O on Merlin (4 subs, one 404). Explicit
-    // refresh: `SOCKROCKET_REFRESH_SUBS=1` (update-subs / daily cron) or an
-    // empty nodes list (first install).
+struct StartupConfig {
+    config: AppConfig,
+    content_hash: u64,
+    runtime_hash: Option<u64>,
+    dns_settings: sockrocket_core::config::dns::DnsSettings,
+    dns_port: Option<u16>,
+}
+
+impl StartupConfig {
+    // Build startup and reload identities from the same raw YAML revision as
+    // the DNS policy, including router-only fields absent from AppConfig.
+    fn read(path: &str) -> Result<Self> {
+        let content = fs::read_to_string(path)?;
+        let raw = sockrocket_core::config::storage::parse_yaml_document(&content)?;
+        let dns_settings = sockrocket_core::config::dns::DnsSettings::from_yaml(&raw)?;
+        let dns_port = router_dns_port(&raw);
+        let runtime_hash = Some(sockrocket_core::config::watch::runtime_config_hash(&raw));
+        let mut config = AppConfig::from_yaml_value(raw)?;
+        normalize_node_names(&mut config.nodes);
+        Ok(Self {
+            config,
+            content_hash: sockrocket_core::config_content_hash(&content),
+            runtime_hash,
+            dns_settings,
+            dns_port,
+        })
+    }
+}
+
+async fn load_config(path: &str) -> Result<StartupConfig> {
+    let mut startup = StartupConfig::read(path)?;
     let refresh_subs = env::var_os("SOCKROCKET_REFRESH_SUBS").is_some();
-    let config = if file_node_count > 0 && !refresh_subs {
-        tracing::info!("Using {file_node_count} persisted node(s); skipping subscription fetch");
-        let mut config = parsed;
-        normalize_node_names(&mut config.nodes);
-        config
-    } else if has_subscriptions {
-        let (config, changed, refreshed) = resolve_config(parsed).await?;
-        // Always write the URL list and the nodes together, even when the
-        // count is unchanged: a refresh can replace credentials in place.
-        if changed {
-            match sockrocket_core::config::storage::commit_subscription_refresh(
-                Path::new(path),
-                refreshed,
-            ) {
-                Ok(commit) => commit.config,
-                Err(error) => {
-                    tracing::warn!(
-                        "Subscription save failed; preserving disk configuration: {error}"
-                    );
-                    config
-                }
+    if startup.config.subscriptions.is_empty()
+        || (!startup.config.nodes.is_empty() && !refresh_subs)
+    {
+        return Ok(startup);
+    }
+    let (config, changed, refreshed) = resolve_config(startup.config).await?;
+    if changed {
+        match sockrocket_core::config::storage::commit_subscription_refresh(
+            Path::new(path),
+            refreshed,
+        ) {
+            Ok(_) => return StartupConfig::read(path),
+            Err(error) => {
+                tracing::warn!("Subscription save failed; preserving disk configuration: {error}");
+                // A memory-only refresh is not equivalent to the on-disk snapshot.
+                startup.runtime_hash = None;
             }
-        } else {
-            config
         }
-    } else {
-        let mut config = parsed;
-        normalize_node_names(&mut config.nodes);
-        config
-    };
-    Ok((config, sockrocket_core::config_content_hash(&content)))
+    }
+    startup.config = config;
+    Ok(startup)
 }
 
 /// Merge subscription-fetched nodes into the config and normalize names.
@@ -1432,6 +1478,16 @@ fn reapply_merlin_policy(config_path: &str) -> bool {
     }
 }
 
+fn runtime_matches(
+    applied_hash: Option<u64>,
+    live_index: Option<usize>,
+    next_hash: u64,
+    next: &AppConfig,
+) -> bool {
+    applied_hash == Some(next_hash)
+        && resolve_active_index(next).is_ok_and(|index| index == live_index)
+}
+
 fn resolve_active_index(config: &AppConfig) -> Result<Option<usize>> {
     if config.nodes.is_empty() {
         return Ok(None);
@@ -1531,16 +1587,6 @@ fn wrap_with_rules(
         )),
         None => base_outbound,
     }
-}
-
-/// Factory used by the health monitor to rebuild the full (routing-aware)
-/// outbound for a failover target node.
-fn make_outbound_factory(router: Option<Arc<Router>>, config: &AppConfig) -> OutboundFactory {
-    let config = config.clone();
-    Arc::new(move |node| {
-        let base = create_outbound(node).ok()?;
-        Some(wrap_with_rules(base, router.as_ref(), &config))
-    })
 }
 
 /// Addresses iptables should leave on the WAN. The active node and each group's
@@ -1700,6 +1746,8 @@ mod tests {
     #[test]
     fn new_run_drops_previous_health_and_success_clears_error() {
         let mut state = HealthState {
+            pid: 0,
+            observed_config_hash: Some(100),
             config_apply: Default::default(),
             current_node: Some(13),
             current_node_name: Some("previous".into()),
@@ -1716,7 +1764,9 @@ mod tests {
             last_error: Some("Connection reset by peer (os error 104)".into()),
             runtime: None,
         };
-        state.begin_run(Some(32), Some("current".into()));
+        state.begin_run(Some(32), Some("current".into()), Some(123));
+        assert_eq!(state.pid, std::process::id());
+        assert_eq!(state.observed_config_hash, Some(123));
         assert_eq!(state.current_node, Some(32));
         assert_eq!(state.current_node_name.as_deref(), Some("current"));
         assert_eq!(state.switch_count, 0);
@@ -1789,6 +1839,94 @@ mod tests {
             ipv6_reload_decision(true, false, false, false),
             Ipv6Reload::Apply
         );
+    }
+
+    #[test]
+    fn persisted_failover_keeps_the_runtime_but_a_concurrent_policy_edit_does_not() {
+        let dir = std::env::temp_dir().join(format!("sockrocket-failover-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let mut config = AppConfig {
+            proxy_mode: ProxyMode::Rule,
+            nodes: vec![sample_node("a"), sample_node("b")],
+            active_node: Some(0),
+            ..AppConfig::default()
+        };
+        config.nodes[1].port += 1;
+        config.health_check.enabled = true;
+        config.health_check.auto_switch = true;
+        let keys = config
+            .nodes
+            .iter()
+            .map(node_fingerprint)
+            .collect::<Vec<_>>();
+        fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        let load = || StartupConfig::read(path.to_str().unwrap()).unwrap();
+        let before = load();
+        let switch = |from: usize, to: usize| {
+            assert!(
+                sockrocket_core::config::storage::persist_active_node(
+                    &path,
+                    Some(&keys[from]),
+                    &keys[to],
+                )
+                .unwrap()
+            );
+            load()
+        };
+        let after = switch(0, 1);
+        assert_ne!(before.content_hash, after.content_hash);
+        assert_eq!(after.config.active_node, Some(1));
+        assert_eq!(before.runtime_hash, after.runtime_hash);
+        let mut document = fs::read_to_string(&path).unwrap();
+        document.push_str("dns_direct_server: 9.9.9.9\n");
+        fs::write(&path, document).unwrap();
+        assert_ne!(before.runtime_hash, switch(1, 0).runtime_hash);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_factory_uses_live_policy_and_releases_replaced_routers() {
+        let config = AppConfig {
+            proxy_mode: ProxyMode::Rule,
+            nodes: vec![sample_node("a"), sample_node("b")],
+            active_node: Some(0),
+            ..AppConfig::default()
+        };
+        let (index, router, outbound) = prepare_routing(&config, None).unwrap();
+        let live = Arc::new(SwappableOutbound::new(outbound));
+        let setup = HealthCheckSetup::for_live_proxy(
+            config.health_check.clone(),
+            config.nodes.clone(),
+            index,
+            live.clone(),
+        );
+        let old = Arc::downgrade(&router.unwrap());
+        let (_, replacement, outbound) = prepare_routing(&config, None).unwrap();
+        live.set(outbound);
+        assert!(old.upgrade().is_none());
+        let switched = (setup.outbound_factory)(&config.nodes[1]).unwrap();
+        assert!(Arc::ptr_eq(
+            &replacement.unwrap(),
+            &switched.0.routing_policy().unwrap()
+        ));
+    }
+
+    #[test]
+    fn watcher_skips_only_the_already_live_selection_and_policy() {
+        let mut next = AppConfig {
+            nodes: vec![sample_node("a"), sample_node("b")],
+            active_node: Some(1),
+            ..AppConfig::default()
+        };
+        assert!(runtime_matches(Some(12), Some(1), 12, &next));
+        assert!(!runtime_matches(Some(12), Some(1), 13, &next));
+        assert!(!runtime_matches(None, Some(1), 12, &next));
+        next.active_node = None;
+        assert!(!runtime_matches(Some(12), Some(1), 12, &next));
+        assert!(runtime_matches(Some(12), Some(0), 12, &next));
+        next.active_node = Some(2);
+        assert!(!runtime_matches(Some(12), Some(2), 12, &next));
     }
 
     #[test]

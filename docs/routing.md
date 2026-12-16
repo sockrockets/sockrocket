@@ -52,7 +52,7 @@ Pinning one node is enough when a single rule should stay on that line. A manual
 Create a group under **Nodes**. The name may contain letters (including Chinese), numbers, hyphens and underscores. There are three strategies:
 
 - **Manual.** One node. New connections use it. Merlin saves only that node. On the desktop you can keep several members and pick which one is current; the others are not a priority list.
-- **Fallback.** Several nodes, in list order. For five minutes, new TCP starts at the last member that connected, then it starts at the first member again. If a member fails to establish, the rest are tried in order. New UDP associations try UDP-capable members in order until setup succeeds. An open connection is not moved.
+- **Fallback.** Several nodes, in list order. After switching to a backup, new TCP connections try it first for five minutes. Successful connections during that interval keep the original deadline. The first new connection after the deadline tries the primary again. If a member fails to establish, the rest are tried in order. New UDP associations try UDP-capable members in order until setup succeeds. An open connection is not moved.
 - **URL test.** Several nodes. For five minutes, new TCP reuses the fastest recent handshake. After that the members race, and list order does not choose the winner. UDP uses that same pick.
 
 A missing member fails closed. It is not silently replaced by the global node. Up to 64 groups, and 256 members in a fallback or URL-test group.
@@ -73,7 +73,9 @@ The desktop app edits and applies global rules. When it opens a shared configura
 
 The **流量去向** diagram shows device sources, shared rule groups, and exits on one canvas. Each device or subnet connects only to its own active rules, bound groups and configured fallback. Shared rules connect to **全局设备**. If a device simulation matches a subnet or shared rule, the highlighted path starts at the source that owns the match. Select a source and a group to configure their association. For an existing binding, select an exit and choose **保存此设备的绑定**. Simulations highlight the matching path on the same diagram.
 
-Edit group contents under **规则组维护**. Under **设备分流策略**, select a router client, a previously configured device, or a manual IP/network. The picker uses local DHCP leases and bridge neighbors. Names can be edited in the plugin. A discovered device's custom name is keyed by its MAC address, while routing uses its IP or subnet. Reserve a DHCP address if the policy should continue to apply to the same device.
+Edit group contents under **规则组维护**. Move up or down to exchange positions with the adjacent rule in the same group and matching phase. Device-specific and global rules move separately, and final rules stay in the final phase. Other groups keep their positions and priorities.
+
+Under **设备分流策略**, select a router client, a previously configured device, or a manual IP/network. The picker uses local DHCP leases and bridge neighbors. Names can be edited in the plugin. A discovered device's custom name is keyed by its MAC address, while routing uses its IP or subnet. Reserve a DHCP address if the policy should continue to apply to the same device.
 
 Select **全局设备** for a shared binding, or select a specific device for its own binding. Named destination groups are inactive until bound. Existing configurations inherit a shared binding for each previously global group, preserving member priorities and exits. Ungrouped rules and final policies retain their original scope.
 
@@ -108,7 +110,9 @@ Sockrocket uses `DOMAIN-PATTERN` in the editor and exports to preserve label mat
 - IP rules include IPv4, IPv6, `IP-CIDR6` and `GEOIP,PRIVATE`. The parser accepts `no-resolve` on IP rules. DNS resolution follows Sockrocket's existing policy. A port list such as `DST-PORT,80/443/8000-8010,DIRECT` becomes three rules.
 - Previews of links, pasted YAML and uppercase Clash CSV lists count skipped selectors such as `GEOSITE`, `RULE-SET`, `PROCESS-NAME`, logical expressions, source modifiers and `MATCH`. Configure device bindings and fallback exits separately. A malformed rule or a list with no usable rules stops the import. Replacing a whole group also stops if the preview would skip any entry. Group edits and native CSV with SOURCE or rule names use strict validation.
 
-Link imports append to the selected group, ignoring remote group directives and skipping duplicates with the same type, match and source in that group. They are one-time copies. Bind the group to the intended devices to activate it. Text and expanded previews are limited to 2 MiB and 32,768 rules. Large MRS files can pack multiple domains into one rule. The download timeout is 30 seconds. Update the Merlin plugin's backend and WebUI together.
+Each rule group keeps its own copy of a rule. Within a group, a duplicate has the same client source, match type and pattern. An exact domain and a domain suffix are distinct, even inside an MRS set. Bulk paste skips existing matches by default. Choosing **替换** updates only matching members in that group. Reimporting an unchanged batch skips the save and reload.
+
+Link imports append to the selected group, ignoring remote group directives and skipping duplicates. They are one-time copies. Bind the group to the intended devices to activate it. Text and expanded previews are limited to 2 MiB and 32,768 rules. Large MRS files can pack multiple domains into one rule. The download timeout is 30 seconds. Update the Merlin plugin's backend and WebUI together.
 
 ## Example
 
