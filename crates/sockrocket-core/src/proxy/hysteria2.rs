@@ -687,7 +687,7 @@ async fn skip_exact<R: AsyncRead + Unpin>(recv: &mut R, len: usize) -> Result<()
 }
 
 #[cfg(test)]
-mod session_tests;
+pub(super) mod session_tests;
 
 #[cfg(test)]
 mod tests {

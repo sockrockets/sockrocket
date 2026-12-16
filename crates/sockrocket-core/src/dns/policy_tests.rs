@@ -145,7 +145,7 @@ async fn dual_stack_fakeip_maps_ipv6_and_preserves_domestic_ipv6() {
     assert!(address.is_ipv6());
     let v4 = fakeip::fake_ipv4(address).unwrap();
     assert_eq!(pool.lookup(v4).as_deref(), Some("ipv6.example.test"));
-    assert_eq!(v4, pool.allocate("ipv6.example.test"));
+    assert_eq!(v4, pool.allocate("ipv6.example.test").unwrap());
     resolver.set_client_ipv4_only(true);
     assert!(
         parse_dns_response(&answer_raw_dns_query(&resolver, &query).await)

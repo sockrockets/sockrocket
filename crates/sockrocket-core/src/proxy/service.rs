@@ -3,7 +3,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::connector::SharedOutbound;
-use super::health::{HealthCheckSetup, HealthEvent, HealthMonitor};
+use super::health::{Avoided, HealthCheckSetup, HealthEvent, HealthMonitor};
 use super::http::HttpProxyServer;
 use super::socks5::Socks5Server;
 use super::{ProxyState, ProxyStats};
@@ -18,6 +18,7 @@ pub struct ProxyService {
     stats: ProxyStats,
     outbound: SharedOutbound,
     health_monitor: Option<HealthMonitor>,
+    avoided: Avoided,
     /// Health-event channel, created once per service (NOT per monitor):
     /// `restart_health_check` swaps the monitor task but keeps this channel,
     /// so subscribers (e.g. the CLI's sockrocket_health.json writer) survive restarts.
@@ -28,20 +29,7 @@ pub struct ProxyService {
 impl ProxyService {
     /// Create a new proxy service with a direct outbound connector.
     pub fn new() -> Self {
-        let (state_tx, state_rx) = watch::channel(ProxyState::Disconnected);
-        let (health_events_tx, health_events_rx) = watch::channel(None);
-        Self {
-            state_tx,
-            state_rx,
-            shutdown_tx: None,
-            socks5_handle: None,
-            http_handle: None,
-            stats: ProxyStats::default(),
-            outbound: SharedOutbound::direct(),
-            health_monitor: None,
-            health_events_tx,
-            health_events_rx,
-        }
+        Self::with_outbound(SharedOutbound::direct())
     }
 }
 
@@ -65,6 +53,7 @@ impl ProxyService {
             stats: ProxyStats::default(),
             outbound,
             health_monitor: None,
+            avoided: Default::default(),
             health_events_tx,
             health_events_rx,
         }
@@ -170,9 +159,7 @@ impl ProxyService {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
-        if let Some(mut monitor) = self.health_monitor.take() {
-            monitor.stop().await;
-        }
+        self.stop_health_check().await;
         let deadline = std::time::Duration::from_millis(500);
         if let Some(mut h) = self.socks5_handle.take()
             && tokio::time::timeout(deadline, &mut h).await.is_err()
@@ -216,16 +203,25 @@ impl ProxyService {
         if !setup.config.enabled || !self.is_running() {
             return;
         }
-        self.health_monitor = Some(HealthMonitor::spawn(setup, self.health_events_tx.clone()));
+        self.health_monitor = Some(HealthMonitor::spawn_with_avoidance(
+            setup,
+            self.health_events_tx.clone(),
+            self.avoided.clone(),
+        ));
     }
 
     /// Restart the health monitor with a fresh setup (e.g. after a config
     /// reload changed the node list or routing rules).
     pub async fn restart_health_check(&mut self, setup: HealthCheckSetup) {
+        self.stop_health_check().await;
+        self.enable_health_check(setup);
+    }
+
+    /// Stop probing without constructing a disabled node catalog and factory.
+    pub async fn stop_health_check(&mut self) {
         if let Some(mut monitor) = self.health_monitor.take() {
             monitor.stop().await;
         }
-        self.enable_health_check(setup);
     }
 
     /// Subscribe to health events. The receiver stays valid across

@@ -7,6 +7,16 @@ merlin_arm64_cargo_flags=(
   --config 'profile.release.package.unsafe-libyaml.opt-level="z"'
   --config 'profile.release.package.regex-syntax.opt-level="z"'
   --config 'profile.release.package.regex-automata.opt-level="z"'
+  # Configuration, subscription downloads, and diagnostics are off the relay path.
+  --config 'profile.release.package.brotli-decompressor.opt-level="z"'
+  --config 'profile.release.package.brotli.opt-level="z"'
+  --config 'profile.release.package.url.opt-level="z"'
+  --config 'profile.release.package.idna.opt-level="z"'
+  --config 'profile.release.package.serde_json.opt-level="z"'
+  --config 'profile.release.package.icu_normalizer.opt-level="z"'
+  --config 'profile.release.package.tracing-subscriber.opt-level="z"'
+  --config 'profile.release.package.chrono.opt-level="z"'
+  --config 'profile.release.package.miniz_oxide.opt-level="z"'
   # Use the same virtual source root for cross builds and key the dependency
   # cache separately from a build with unmodified source paths.
   --config 'target.aarch64-unknown-linux-musl.rustflags=["--remap-path-prefix=/project=/src"]'

@@ -26,6 +26,8 @@ mod rule_presets;
 mod rule_preview_cache;
 mod runtime;
 mod speedtest_jobs;
+mod status;
+use status::act_status;
 mod storage;
 mod subscription_jobs;
 use runtime::CgiRuntime;
@@ -47,6 +49,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value as J, json};
 use serde_yaml::{Mapping, Value as Y};
+use sockrocket_core::config::rules_batch::rule_conflict_checker;
 use sockrocket_core::config::storage::{parse_yaml_document, render_yaml_mapping};
 use sockrocket_core::same_rule_group;
 
@@ -412,7 +415,11 @@ fn ykey(k: &str) -> Y {
 
 fn load_conf() -> Result<Mapping> {
     let content = fs::read_to_string(conf_path()).context("Config file not found")?;
-    let mut value = parse_yaml_document(&content).context("Failed to parse config")?;
+    parse_conf(&content)
+}
+
+fn parse_conf(content: &str) -> Result<Mapping> {
+    let mut value = parse_yaml_document(content).context("Failed to parse config")?;
     sockrocket_core::config::node_identity::migrate_references(&mut value)?;
     match value {
         Y::Mapping(mut m) => {
@@ -671,51 +678,6 @@ fn dispatch_inner(action: &str, post: &J) -> J {
     }
 }
 
-fn act_status(revision_scope: Option<&str>) -> J {
-    let map = load_conf().unwrap_or_default();
-    let daemon = running_pid();
-    let running = daemon.is_some();
-    let pid = daemon.as_ref().map_or("", |(_, text)| text.trim());
-    let (transparent_proxy, dns_hijack) = effective_toggles(&map);
-    let checks = health_check_config(&map).unwrap_or_default();
-    // Health-check runtime state, written by the daemon process on every
-    // probe/switch event (tmpfs file). Null when the daemon has never run
-    // with health_check.enabled.
-    let health = fs::read_to_string(std::env::temp_dir().join("sockrocket_health.json"))
-        .ok()
-        .and_then(|s| serde_json::from_slice::<J>(s.as_bytes()).ok())
-        .unwrap_or(J::Null);
-    json!({
-        "running": running,
-        "lan_degraded": sockrocket_dir().join(".lan_degraded").exists(),
-        "pid": pid,
-        "socks_port": conf_u16(&map, "socks_port", 1080).to_string(),
-        "http_port": conf_u16(&map, "http_port", 1087).to_string(),
-        "active_node": conf_usize(&map, "active_node").unwrap_or(0),
-        "node_count": node_count(&map),
-        "sub_count": conf_seq(&map, "subscriptions").len(),
-        "mode": conf_str(&map, "mode").unwrap_or_else(|| "tun".into()),
-        "proxy_mode": conf_str(&map, "proxy_mode")
-            .unwrap_or_else(|| "rule".into())
-            .to_ascii_lowercase(),
-        "device_identity_revision": crate::device_identity::revision(),
-        "rules_revision": (!matches!(revision_scope, Some("none" | "network")))
-            .then(|| route_trace::rules_revision(&map)),
-        "network_revision": (!matches!(revision_scope, Some("none" | "rules")))
-            .then(|| network_settings::revision(&map)),
-        "ipv6_mode":conf_str(&map,"ipv6_mode").unwrap_or_else(||"compatibility".into()),
-        "ipv6_active":network_settings::ipv6_active(running, transparent_proxy, conf_str(&map,"ipv6_mode").as_deref()==Some("dual_stack")),
-        "transparent_proxy": transparent_proxy,
-        "dns_hijack": dns_hijack,
-        "cn_ipset_direct": conf_bool(&map, "cn_ipset_direct", false),
-        "version": version_string(),
-        "health_check_enabled": checks.enabled,
-        "auto_switch": checks.enabled && checks.auto_switch,
-        "health": health,
-        "watchdog": daemon.as_ref().map(|(pid, _)| crate::daemon_health::summary(*pid)).unwrap_or(J::Null),
-    })
-}
-
 fn prepare_manual_start() -> Result<()> {
     // Explicit Start restores the complete LAN path. Internal restarts and
     // watchdog recovery keep the user's independent toggle selections.
@@ -828,7 +790,11 @@ fn act_nodes(with_details: bool) -> J {
     json!({"nodes": nodes, "active": conf_usize(&map, "active_node").unwrap_or(0)})
 }
 
-fn verify_node_selection(map: &Mapping, index: usize, post: &J) -> Result<(), J> {
+fn verify_node_selection<'a>(
+    map: &'a Mapping,
+    index: usize,
+    post: &J,
+) -> Result<(&'a Y, String), J> {
     let node = map
         .get("nodes")
         .and_then(Y::as_sequence)
@@ -836,12 +802,13 @@ fn verify_node_selection(map: &Mapping, index: usize, post: &J) -> Result<(), J>
     let Some(node) = node else {
         return Err(err_msg("节点已不存在，请刷新列表。"));
     };
+    let id = speedtest_jobs::key(index, node);
     if let Some(expected) = post.get("expected_id")
-        && expected.as_str() != Some(&speedtest_jobs::key(index, node))
+        && expected.as_str() != Some(id.as_str())
     {
         return Err(err_msg("节点列表已变化，请刷新后重新选择。"));
     }
-    Ok(())
+    Ok((node, id))
 }
 
 fn act_set_node(post: &J) -> J {
@@ -1222,7 +1189,7 @@ fn act_add_sub(post: &J) -> J {
             subscription_jobs::progress(1, 1, "saving");
             let nodes = report.nodes;
             let fetched = nodes.len();
-            let saved = sockrocket_core::config::storage::commit_subscription_refresh(
+            let saved = sockrocket_core::config::storage::commit_subscription_for_apply(
                 &conf_path(),
                 vec![(
                     sockrocket_core::config::storage::SubscriptionRefreshSnapshot {
@@ -1235,17 +1202,20 @@ fn act_add_sub(post: &J) -> J {
             )
             .map_err(|error| error.to_string());
             match saved {
-                Ok(commit) if commit.applied_urls.iter().any(|source| source == url) => {
+                Ok((commit, _guard)) if commit.applied_urls.iter().any(|source| source == url) => {
                     let total = commit.config.nodes.len();
                     subscription_jobs::progress(1, 1, "applying");
-                    apply_saved_subscription(json!({
-                        "ok": true,
-                        "msg": format!("已导入 {fetched} 个节点，共 {total} 个{warning}"),
-                        "node_count": total,
-                        "skipped_entries": commit.skipped_entries,
-                        "retained_entries": commit.retained_entries,
-                        "compatibility_notes": compatibility_notes
-                    }))
+                    apply_saved_subscription(
+                        commit.runtime_changed,
+                        json!({
+                            "ok": true,
+                            "msg": format!("已导入 {fetched} 个节点，共 {total} 个{warning}"),
+                            "node_count": total,
+                            "skipped_entries": commit.skipped_entries,
+                            "retained_entries": commit.retained_entries,
+                            "compatibility_notes": compatibility_notes
+                        }),
+                    )
                 }
                 Ok(_) => json!({"ok":false,"error_code":"subscription_removed",
                     "msg":"订阅在下载期间被删除或已由另一任务更新；过期下载已丢弃，现有节点保持不变"}),
@@ -1423,7 +1393,7 @@ fn act_update_subs() -> J {
         .iter()
         .map(|(source, nodes)| (source.url.clone(), nodes.len()))
         .collect();
-    let commit = match sockrocket_core::config::storage::commit_subscription_refresh(
+    let (commit, _guard) = match sockrocket_core::config::storage::commit_subscription_for_apply(
         &conf_path(),
         refreshed,
     ) {
@@ -1460,32 +1430,55 @@ fn act_update_subs() -> J {
     };
     compatibility_notes.sort_unstable();
     compatibility_notes.dedup();
-    apply_saved_subscription(json!({
-        "ok": true,
-        "msg": format!("已更新 {fetched} 个节点，共 {total} 个{warn}"),
-        "node_count": total,
-        "compatibility_notes": compatibility_notes,
-        "skipped_subscriptions": skipped_subscriptions,
-        "skipped_entries": commit.skipped_entries,
-        "retained_entries": commit.retained_entries,
-        "warnings": errors
-    }))
+    apply_saved_subscription(
+        commit.runtime_changed,
+        json!({
+            "ok": true,
+            "msg": format!("已更新 {fetched} 个节点，共 {total} 个{warn}"),
+            "node_count": total,
+            "compatibility_notes": compatibility_notes,
+            "skipped_subscriptions": skipped_subscriptions,
+            "skipped_entries": commit.skipped_entries,
+            "retained_entries": commit.retained_entries,
+            "warnings": errors
+        }),
+    )
 }
 
-fn apply_saved_subscription(mut result: J) -> J {
+fn apply_saved_subscription(runtime_changed: bool, mut result: J) -> J {
     result["saved"] = json!(true);
-    let outcome = if sockrocket_dir().join("stopped").exists() {
+    let running = is_running();
+    let stopped = || sockrocket_dir().join("stopped").exists();
+    // A prior attempt may have saved the first nodes but failed to enable
+    // TUN. An identical retry must verify that policy before claiming success.
+    let action = match (running, runtime_changed) {
+        (true, true) => "refresh-nodes",
+        (true, false) => "ensure-nodes",
+        (false, _) => "restart",
+    };
+    let outcome = if stopped() || (!running && !runtime_changed) {
         result["applied"] = json!(false);
         "服务已停止，下次启动后生效".to_owned()
-    } else if let Err(error) = run_sh("restart") {
+    } else if let Err(error) = run_sh(action) {
         result["ok"] = json!(false);
         result["applied"] = json!(false);
         result["error_code"] = json!("subscription_apply_failed");
         result["stage"] = json!("applying");
         format!("节点已保存，但应用失败：{error}")
+    } else if stopped() || !is_running() {
+        result["applied"] = json!(false);
+        "服务已停止，下次启动后生效".to_owned()
+    } else if running && runtime_changed {
+        result["reload_pending"] = json!(true);
+        "节点已保存，代理将在后台加载".to_owned()
     } else {
         result["applied"] = json!(true);
-        "设置已应用".to_owned()
+        if runtime_changed {
+            "设置已应用"
+        } else {
+            "节点未变化，已检查运行状态"
+        }
+        .to_owned()
     };
     result["msg"] = json!(format!(
         "{}；{outcome}",
@@ -1511,8 +1504,7 @@ fn speedtest_semaphore() -> &'static tokio::sync::Semaphore {
 /// Latency via the *running* daemon's SOCKS (warm active outbound + pool).
 ///
 /// Used by the dashboard "Speed test" button for the *current* exit only.
-/// Per-node list probes use [`act_speedtest_node`] so every node is measured
-/// the same way (warm through-proxy), not a mix of SOCKS vs cold outbound.
+/// Per-node list probes use [`act_speedtest_node`] independently of the active exit.
 ///
 /// Resolve through the running daemon, independent of firmware curl features.
 fn latency_via_active_socks() -> Result<u32, String> {
@@ -1579,31 +1571,25 @@ async fn probe_node_latency(node: &sockrocket_core::Node, quick: bool) -> Result
 }
 
 fn act_speedtest_node(post: &J) -> J {
-    let Some(index) = post
-        .get("index")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
-    else {
-        return json!({"ok": false, "latency": -1, "msg": "Invalid parameters"});
+    let Some(index) = post["index"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+        return err_msg("Invalid parameters");
     };
     let Ok(map) = load_conf() else {
-        return json!({"ok": false, "latency": -1, "msg": "Invalid parameters"});
+        return err_msg("Config file not found");
     };
-    let nodes = conf_seq(&map, "nodes");
-    let Some(node) = nodes.get(index) else {
-        return json!({"ok": false, "latency": -1, "msg": format!("Node {index} not found")});
+    let (raw, test_id) = match verify_node_selection(&map, index, post) {
+        Ok(selection) => selection,
+        Err(error) => return error,
     };
-    // Every node uses the same warm through-proxy probe (GUI-aligned):
-    // create_outbound_unwarmed + http_latency_test (warmup then measure).
-    // Do NOT shortcut the active node via live SOCKS — that made the
-    // selected node look an order of magnitude faster than peers and broke
-    // ranking. Dashboard "Speed test" still uses SOCKS via act_speedtest.
-    let node = match sockrocket_core::Node::from_yaml_value(node.clone()) {
-        Ok(n) => n,
-        Err(e) => {
-            return json!({"ok": false, "latency": -1, "failure": "invalid node", "msg": format!("Failed to parse config for node {index}: {e}")});
-        }
+    let Ok(node) = sockrocket_core::Node::from_yaml_value(raw.clone()) else {
+        return json!({"ok":false,"test_id":test_id,"latency":-1,"failure":"invalid node"});
     };
+    if speedtest_jobs::configure_dns(speedtest_jobs::probe_dns(&map), conf_seq(&map, "nodes"))
+        .is_err()
+    {
+        return err_msg("请检查引导 DNS 配置。");
+    }
+    drop(map);
     let quick = use_tcp_probe(&node, post.get("mode").and_then(J::as_str) == Some("http"));
     let server = node.server.clone();
     let port = node.port;
@@ -1628,7 +1614,7 @@ fn act_speedtest_node(post: &J) -> J {
         })
     })
     .join();
-    match result {
+    let mut response = match result {
         Ok(Ok(ms)) => {
             json!({"ok": true, "latency": ms, "server": server, "port": port, "path": if quick { "tcp" } else { "http" }})
         }
@@ -1636,7 +1622,9 @@ fn act_speedtest_node(post: &J) -> J {
             json!({"ok": false, "latency": -1, "failure": sockrocket_core::classify_probe_error(&e).label(), "msg": format!("Probe via {server}:{port} failed: {e:#}")})
         }
         Err(_) => json!({"ok": false, "latency": -1, "msg": "Speed test thread panicked"}),
-    }
+    };
+    response["test_id"] = J::String(test_id);
+    response
 }
 
 fn act_import_nodes(post: &J) -> J {
@@ -1728,8 +1716,8 @@ fn act_import_nodes(post: &J) -> J {
     if added + updated > 0 {
         sockrocket_core::config::node_identity::remap_references(&mut map, &migrations);
         map.insert(ykey("nodes"), Y::Sequence(saved));
-        if let Err(error) = save_conf(&map) {
-            return save_failed(&error);
+        if let Err(error) = save_node_catalog(&map) {
+            return error;
         }
     }
     json!({"ok":true, "added":added, "updated":updated, "duplicates":duplicates, "skipped":skipped,
@@ -1974,6 +1962,18 @@ fn validate_manual_node(node: &sockrocket_core::Node) -> Result<(), &'static str
         })
 }
 
+fn save_node_catalog(map: &Mapping) -> Result<(), J> {
+    save_conf(map).map_err(|error| save_failed(&error))?;
+    if is_running()
+        && !sockrocket_dir().join("stopped").exists()
+        && let Err(error) = run_sh("refresh-nodes")
+    {
+        return Err(json!({"ok": false, "saved": true, "applied": false,
+            "msg": format!("节点已保存，但应用失败：{error}")}));
+    }
+    Ok(())
+}
+
 fn append_manual_node(name: &str, node: Y) -> J {
     let Ok(mut map) = load_conf() else {
         return err_msg("无法读取配置，请刷新后重试。");
@@ -1985,9 +1985,9 @@ fn append_manual_node(name: &str, node: Y) -> J {
     };
     seq.push(node);
     map.insert(ykey("nodes"), Y::Sequence(seq));
-    match save_conf(&map) {
+    match save_node_catalog(&map) {
         Ok(()) => ok_msg(format!("已添加节点「{name}」")),
-        Err(e) => save_failed(&e),
+        Err(error) => error,
     }
 }
 
@@ -3047,6 +3047,7 @@ fn act_add_rule(post: &J) -> J {
     let Ok(mut map) = load_conf() else {
         return err_msg("Config file not found");
     };
+    let previous_sources = accelerated_rule_sources(&map);
     let mut seq = match map.remove("rules") {
         Some(Y::Sequence(s)) => s,
         _ => Vec::new(),
@@ -3056,45 +3057,28 @@ fn act_add_rule(post: &J) -> J {
         Err(error) => return err_msg(&error),
     };
     let group = post["group"].as_str().unwrap_or("").trim();
-    let dup = seq.iter().any(|r| {
-        r.get("group").and_then(Y::as_str).unwrap_or("").trim() == group
-            && r.get("rule_type").and_then(|v| v.as_str()) == Some(rule_type)
-            && r.get("pattern").and_then(|v| v.as_str()) == Some(pattern.as_str())
-            && r.get("source").and_then(Y::as_str).unwrap_or("") == source
-    });
-    if dup {
-        return err_msg(format!("Rule already exists: {rule_type} {pattern}"));
-    }
-
-    let mut entry = Mapping::new();
-    if !source.is_empty() {
-        entry.insert(ykey("source"), Y::String(source));
-    }
-    let name = post
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if !name.is_empty() {
-        entry.insert(ykey("name"), Y::String(name.to_string()));
-    }
-    let group = post
-        .get("group")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if !group.is_empty() {
-        entry.insert(ykey("group"), Y::String(group.to_string()));
-    }
-    entry.insert(ykey("rule_type"), Y::String(rule_type.to_string()));
-    entry.insert(ykey("pattern"), Y::String(pattern.clone()));
-    entry.insert(ykey("target"), Y::String(target.to_string()));
     let priority = match requested_rule_priority(post, 0) {
         Ok(n) => n,
         Err(e) => return err_msg(e),
     };
-    if priority != 0 {
-        entry.insert(ykey("priority"), Y::Number(priority.into()));
+    let entry = sockrocket_core::RoutingRule {
+        source,
+        group: group.to_owned(),
+        name: post["name"].as_str().unwrap_or("").trim().to_owned(),
+        rule_type: rule_type.to_owned(),
+        pattern,
+        target: target.to_owned(),
+        priority,
+        enabled: true,
+    };
+    {
+        let conflicts = rule_conflict_checker(&entry);
+        if seq.iter().any(|row| {
+            row.get("group").and_then(Y::as_str).unwrap_or("").trim() == group
+                && yaml_to_routing_rule(row).is_some_and(|old| conflicts(&old))
+        }) {
+            return err_msg("本组已存在相同来源、类型和匹配内容的规则");
+        }
     }
     // Higher priority first: insert at front of equal-priority group so UI
     // "new rule" stays ahead of older same-priority rules (list order tie-break).
@@ -3102,24 +3086,9 @@ fn act_add_rule(post: &J) -> J {
         .iter()
         .position(|r| r.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32 <= priority)
         .unwrap_or(seq.len());
-    seq.insert(insert_at, Y::Mapping(entry));
+    seq.insert(insert_at, routing_rule_to_yaml(entry));
     map.insert(ykey("rules"), Y::Sequence(seq));
-
-    match save_conf(&map) {
-        Ok(()) => {
-            // The TUN-side rule override reads the router built at daemon
-            // start, so rules need a full restart to take effect there.
-            if is_running()
-                && let Err(error) = run_sh("restart")
-            {
-                return err_msg(error.to_string());
-            }
-            ok_msg(format!(
-                "Added {rule_type} {pattern} -> {target} (takes effect after service restart)"
-            ))
-        }
-        Err(e) => save_failed(&e),
-    }
+    save_hot_rules(&map, previous_sources)
 }
 
 /// Edit in place; an expected snapshot prevents a stale browser editing another rule.
@@ -3135,6 +3104,9 @@ fn act_update_rule(post: &J) -> J {
         return err_msg("Config file not found");
     };
     let mut rules = load_routing_rules(&map);
+    if rules.len() != conf_seq(&map, "rules").len() {
+        return err_msg("规则配置损坏，请先修复后再编辑");
+    }
     let Some(old) = rules.get(index) else {
         return err_msg("Rule index out of range");
     };
@@ -3156,15 +3128,6 @@ fn act_update_rule(post: &J) -> J {
         Ok(value) => value,
         Err(error) => return err_msg(&error),
     };
-    if rules.iter().enumerate().any(|(i, r)| {
-        i != index
-            && r.group.trim() == post["group"].as_str().unwrap_or(&old.group).trim()
-            && rule_kind(&r.rule_type) == rule_kind(typ)
-            && r.pattern == pattern
-            && r.source == source
-    }) {
-        return err_msg("相同来源、类型和匹配内容的规则已存在");
-    }
     let priority = match requested_rule_priority(post, old.priority) {
         Ok(n) => n,
         Err(e) => return err_msg(e),
@@ -3185,19 +3148,23 @@ fn act_update_rule(post: &J) -> J {
         .get("enabled")
         .and_then(J::as_bool)
         .unwrap_or(old.enabled);
-    rules[index] = updated;
-    save_routing_rules(&mut map, rules);
-    match save_conf(&map) {
-        Ok(()) => {
-            if is_running()
-                && let Err(error) = run_sh("restart")
-            {
-                return err_msg(error.to_string());
-            }
-            ok_msg("规则已保存")
+    {
+        let conflicts = rule_conflict_checker(&updated);
+        if rules
+            .iter()
+            .enumerate()
+            .any(|(i, rule)| i != index && conflicts(rule))
+        {
+            return err_msg("本组已存在相同来源、类型和匹配内容的规则");
         }
-        Err(e) => save_failed(&e),
     }
+    if rule_edit_snapshot(&updated) == snapshot {
+        return ok_msg("规则未变化");
+    }
+    rules[index] = updated;
+    let previous_sources = accelerated_rule_sources(&map);
+    save_routing_rules(&mut map, rules);
+    save_hot_rules(&map, previous_sources)
 }
 
 fn act_del_rule(post: &J) -> J {
@@ -3233,7 +3200,7 @@ fn act_move_rule(post: &J) -> J {
     let Some(index) = post
         .get("index")
         .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
+        .and_then(|n| usize::try_from(n).ok())
     else {
         return err_msg("Invalid parameters");
     };
@@ -3244,72 +3211,64 @@ fn act_move_rule(post: &J) -> J {
     let Ok(mut map) = load_conf() else {
         return err_msg("Config file not found");
     };
-    let mut seq = match map.remove("rules") {
-        Some(Y::Sequence(s)) => s,
-        _ => Vec::new(),
-    };
-    if index >= seq.len() {
-        return err_msg("Rule index out of range");
-    }
-    if stale_rule_request(post, &seq[index]) {
+    if post.get("revision").is_some() && !proxy_groups::check_revision(&map, post) {
         return err_msg("规则已变化，请刷新后重试");
     }
-    // Move against the same effective order shown by the WebUI, rather than
-    // swapping unrelated YAML neighbours when priorities differ.
-    let final_rule = |r: &Y| {
-        matches!(
-            r.get("rule_type").and_then(Y::as_str),
-            Some("final" | "match")
+    let previous_sources = accelerated_rule_sources(&map);
+    let Some(seq) = map.get_mut("rules").and_then(Y::as_sequence_mut) else {
+        return err_msg("Rule index out of range");
+    };
+    let Some(current) = seq.get(index) else {
+        return err_msg("Rule index out of range");
+    };
+    if stale_rule_request(post, current) {
+        return err_msg("规则已变化，请刷新后重试");
+    }
+    // The two slots keep their priorities. This also preserves ties with
+    // interleaved rows from other groups without renumbering the rule list.
+    fn scope(row: &Y) -> (&str, bool, bool) {
+        (
+            row.get("group").and_then(Y::as_str).unwrap_or("").trim(),
+            row.get("source")
+                .and_then(Y::as_str)
+                .unwrap_or("")
+                .is_empty(),
+            rule_kind(row.get("rule_type").and_then(Y::as_str).unwrap_or("")) == "final",
         )
-    };
-    let phase = |r: &Y| {
-        u8::from(r.get("source").and_then(Y::as_str).unwrap_or("").is_empty()) * 2
-            + u8::from(final_rule(r))
-    };
-    let mut order: Vec<_> = seq
-        .iter()
-        .enumerate()
-        .map(|(index, rule)| {
-            let priority = rule.get("priority").and_then(Y::as_i64).unwrap_or(0);
-            (phase(rule), std::cmp::Reverse(priority), index)
-        })
-        .collect();
-    order.sort_unstable();
-    let index = order
-        .iter()
-        .position(|&(_, _, original)| original == index)
-        .expect("validated index");
-    seq = order
-        .into_iter()
-        .map(|(_, _, original)| std::mem::take(&mut seq[original]))
-        .collect();
-    let other = index as isize + dir as isize;
-    if other < 0 || other as usize >= seq.len() {
-        return err_msg("Already at edge");
     }
-    if phase(&seq[index]) != phase(&seq[other as usize]) {
-        return err_msg("设备规则、全局规则和最终兜底不能跨阶段移动");
-    }
-    seq.swap(index, other as usize);
-    // Keep YAML priority aligned with list order (same as desktop GUI).
-    let n = seq.len() as i64;
-    for (i, item) in seq.iter_mut().enumerate() {
-        if let Y::Mapping(m) = item {
-            m.insert(ykey("priority"), Y::Number((n - i as i64).into()));
+    let priority = |row: &Y| row.get("priority").and_then(Y::as_i64).unwrap_or(0);
+    let group = scope(current);
+    let slot = (std::cmp::Reverse(priority(current)), index);
+    let mut neighbor = None;
+    for (i, row) in seq.iter().enumerate() {
+        if scope(row) != group {
+            continue;
+        }
+        let candidate = (std::cmp::Reverse(priority(row)), i);
+        if (dir < 0 && candidate < slot && neighbor.is_none_or(|n| candidate > n))
+            || (dir > 0 && candidate > slot && neighbor.is_none_or(|n| candidate < n))
+        {
+            neighbor = Some(candidate);
         }
     }
-    map.insert(ykey("rules"), Y::Sequence(seq));
-    match save_conf(&map) {
-        Ok(()) => {
-            if is_running()
-                && let Err(error) = run_sh("restart")
-            {
-                return err_msg(error.to_string());
-            }
-            ok_msg("Order updated (takes effect after service restart)")
-        }
-        Err(e) => save_failed(&e),
+    let Some((_, other)) = neighbor else {
+        return err_msg("已到本组当前阶段的边界");
+    };
+    if !seq[index].is_mapping() || !seq[other].is_mapping() {
+        return err_msg("规则配置损坏，请先修复后再移动");
     }
+    let a = seq[index].as_mapping_mut().unwrap().remove("priority");
+    let b = seq[other].as_mapping_mut().unwrap().remove("priority");
+    seq.swap(index, other);
+    for (pos, value) in [(index, a), (other, b)] {
+        if let Some(value) = value {
+            seq[pos]
+                .as_mapping_mut()
+                .unwrap()
+                .insert(ykey("priority"), value);
+        }
+    }
+    save_hot_rules(&map, previous_sources)
 }
 
 /// Normalize a remote or pasted list for review without touching saved rules.
@@ -3425,10 +3384,12 @@ fn act_batch_add_rules(post: &J) -> J {
         return err_msg("Config file not found");
     };
     let mut existing = load_routing_rules(&map);
-    let conflict = if replace {
-        sockrocket_core::BatchConflict::Replace
-    } else {
+    let conflict = if !replace {
         sockrocket_core::BatchConflict::Skip
+    } else if post.get("priority").is_none() {
+        sockrocket_core::BatchConflict::ReplaceKeepPriority
+    } else {
+        sockrocket_core::BatchConflict::Replace
     };
     let priority = match requested_rule_priority(post, 0) {
         Ok(n) => n,
@@ -3438,22 +3399,6 @@ fn act_batch_add_rules(post: &J) -> J {
         Ok(value) => value,
         Err(error) => return err_msg(&error),
     };
-    fn priority_key(rule: &sockrocket_core::RoutingRule) -> (&str, &str, &str, &str) {
-        (
-            rule.group.trim(),
-            rule_kind(&rule.rule_type),
-            &rule.pattern,
-            &rule.source,
-        )
-    }
-    let mut existing_priorities = std::collections::HashMap::new();
-    if post.get("priority").is_none() {
-        for rule in &existing {
-            existing_priorities
-                .entry(priority_key(rule))
-                .or_insert(rule.priority);
-        }
-    }
     for rule in &mut incoming {
         if !includes_group_rule(post, rule) {
             return err_msg("默认出口请在设备分流策略中设置");
@@ -3470,18 +3415,10 @@ fn act_batch_add_rules(post: &J) -> J {
             }
             rule.source.clone_from(&source);
         }
-        rule.priority = if post.get("priority").is_some() {
-            priority
-        } else {
-            existing_priorities
-                .get(&priority_key(rule))
-                .copied()
-                .unwrap_or(0)
-        };
+        rule.priority = priority;
     }
     let n_in = incoming.len();
-    let stats =
-        sockrocket_core::config::rules_batch::merge_rules(&mut existing, incoming, conflict, true);
+    let stats = sockrocket_core::merge_batch_rules(&mut existing, incoming, conflict);
     let summary = format!(
         "共解析 {n_in} 条，新增 {} 条，替换 {} 条，跳过重复 {} 条。",
         stats.added, stats.replaced, stats.skipped
@@ -3539,24 +3476,23 @@ fn act_apply_rule_scene(post: &J) -> J {
         incoming,
         sockrocket_core::BatchConflict::Skip,
     );
-    save_routing_rules(&mut map, existing);
-    match save_conf(&map) {
-        Ok(()) => {
-            if is_running()
-                && let Err(error) = run_sh("restart")
-            {
-                return err_msg(error.to_string());
-            }
-            json!({
-                "ok": true,
-                "msg": format!(
-                    "Scene「{group_label}」: +{} of {} rules ({} already present)",
-                    stats.added, n, stats.skipped
-                )
-            })
-        }
-        Err(e) => save_failed(&e),
+    let summary = format!(
+        "Scene「{group_label}」: +{} of {} rules ({} already present)",
+        stats.added, n, stats.skipped
+    );
+    if stats.added == 0 {
+        return ok_msg(summary);
     }
+    let previous_sources = accelerated_rule_sources(&map);
+    save_routing_rules(&mut map, existing);
+    let mut result = save_hot_rules(&map, previous_sources);
+    if result["ok"] == true {
+        result["msg"] = json!(format!(
+            "{summary} {}",
+            result["msg"].as_str().unwrap_or_default()
+        ));
+    }
+    result
 }
 
 fn act_export_rules() -> J {
@@ -3604,18 +3540,9 @@ fn act_set_rule_group_target(post: &J) -> J {
     if changed == 0 {
         return ok_msg("分组出口未变化");
     }
+    let previous_sources = accelerated_rule_sources(&map);
     save_routing_rules(&mut map, rules);
-    match save_conf(&map) {
-        Ok(()) => {
-            if is_running()
-                && let Err(error) = run_sh("restart")
-            {
-                return json!({"ok":false,"saved":true,"applied":false,"error_code":"rule_apply_failed","msg":"分组出口已保存，但代理重新加载失败；请查看诊断后重试应用。","detail":error.to_string()});
-            }
-            json!({"ok": true, "saved": true, "applied": is_running(), "msg": format!("已更新 {changed} 条规则的出口")})
-        }
-        Err(e) => save_failed(&e),
-    }
+    save_hot_rules(&map, previous_sources)
 }
 
 fn accelerated_rule_sources(map: &Mapping) -> std::collections::BTreeSet<String> {
@@ -5277,6 +5204,45 @@ dns_direct_domains:
     }
 
     #[test]
+    fn status_cache_tracks_same_size_edits_and_keeps_live_state_private() {
+        let config = format!("{SAMPLE}\n#{}\n", "x".repeat(66000));
+        let env = TestEnv::new(&config);
+        let root = status::cache_root();
+        let first = act_status(Some("none"));
+        assert_eq!(first["active_node"], 0);
+        let cache = root.join("v1-false-false.json");
+        let bytes = fs::read_to_string(&cache).unwrap();
+        for field in [
+            "a.example.com",
+            "example.com/sub",
+            "password",
+            "health\"",
+            "lan_degraded",
+        ] {
+            assert!(!bytes.contains(field), "{field}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&root, &cache] {
+                assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+        fs::write(env.dir.join(".lan_degraded"), "").unwrap();
+        assert_eq!(act_status(Some("none"))["lan_degraded"], true);
+        fs::write(
+            env.dir.join("config.yaml"),
+            config.replace("active_node: 0", "active_node: 1"),
+        )
+        .unwrap();
+        assert_eq!(act_status(Some("none"))["active_node"], 1);
+        fs::write(&cache, "truncated").unwrap();
+        assert_eq!(act_status(Some("none"))["active_node"], 1);
+        assert!(act_status(Some("rules"))["rules_revision"].is_string());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn status_revision_scope_preserves_legacy_snapshots() {
         let _env = TestEnv::new(SAMPLE);
         let full = dispatch("status", &J::Null);
@@ -5389,18 +5355,73 @@ dns_direct_domains:
         let env = TestEnv::new(SAMPLE);
         let result = json!({"ok":true,"msg":"已保存 2 个节点","node_count":2,"skipped_entries":1});
         fs::write(env.dir.join("stopped"), "manual").unwrap();
-        let stopped = apply_saved_subscription(result.clone());
+        let stopped = apply_saved_subscription(true, result.clone());
         assert_eq!(stopped["ok"], true);
         assert_eq!(stopped["applied"], false);
         assert!(stopped["msg"].as_str().unwrap().contains("下次启动"));
         fs::remove_file(env.dir.join("stopped")).unwrap();
         fs::write(env.dir.join("scripts/sockrocket.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-        let failed = apply_saved_subscription(result);
+        let unchanged = apply_saved_subscription(false, result.clone());
+        assert_eq!(unchanged["ok"], true);
+        assert_eq!(unchanged["applied"], false);
+        let failed = apply_saved_subscription(true, result);
         assert_eq!(failed["error_code"], "subscription_apply_failed");
         assert_eq!(failed["saved"], true);
         assert_eq!(failed["applied"], false);
         assert_eq!(failed["node_count"], 2);
         assert_eq!(failed["skipped_entries"], 1);
+    }
+
+    #[test]
+    fn running_subscription_checks_policy_after_failed_first_activation() {
+        let env = TestEnv::new(SAMPLE);
+        fs::write(pid_path(), "42").unwrap();
+        let proc = env.dir.join("proc");
+        fs::create_dir_all(proc.join("42")).unwrap();
+        fs::write(proc.join("42/comm"), "sockrocket-cli\n").unwrap();
+        fs::write(
+            sockrocket_sh(),
+            r#"echo "$1" >> "$SOCKROCKET_DIR/calls"
+[ ! -f "$SOCKROCKET_DIR/busy" ]
+"#,
+        )
+        .unwrap();
+        let previous = std::env::var_os("SOCKROCKET_PROC_BASE");
+        let apply = |changed| apply_saved_subscription(changed, json!({"ok":true, "msg":"已保存"}));
+        fs::write(env.dir.join("busy"), "1").unwrap();
+        unsafe { std::env::set_var("SOCKROCKET_PROC_BASE", &proc) };
+        let first = apply(true);
+        let retry = apply(false);
+        fs::remove_file(env.dir.join("busy")).unwrap();
+        let recovered = apply(false);
+        let changed = apply(true);
+        fs::write(env.dir.join("stopped"), "1").unwrap();
+        let stopped = apply(false);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("SOCKROCKET_PROC_BASE", value),
+                None => std::env::remove_var("SOCKROCKET_PROC_BASE"),
+            }
+        }
+        for response in [first, retry] {
+            assert_eq!(response["error_code"], "subscription_apply_failed");
+            assert_eq!(response["applied"], false);
+        }
+        assert_eq!(recovered["applied"], true);
+        assert_eq!(changed["reload_pending"], true);
+        assert_eq!(stopped["applied"], false);
+        assert_eq!(
+            fs::read_to_string(env.dir.join("calls"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "refresh-nodes",
+                "ensure-nodes",
+                "ensure-nodes",
+                "refresh-nodes"
+            ]
+        );
     }
 
     #[test]
@@ -5873,6 +5894,15 @@ groups: [{name: Main, members: []}]
     }
 
     #[test]
+    fn speedtest_failure_identifies_the_probed_node() {
+        let _env = TestEnv::new("nodes: [{name: broken, protocol: {type: invalid}}]");
+        let id = act_nodes(true)["nodes"][0]["test_id"].clone();
+        let probe = dispatch("speedtest_node", &json!({"index":0,"expected_id":id}));
+        assert_eq!(probe["test_id"], id);
+        assert_eq!(probe["failure"], "invalid node");
+    }
+
+    #[test]
     fn stale_node_actions_cannot_retarget_or_move_the_active_exit() {
         let _env = TestEnv::new(SAMPLE);
         let mut map = load_conf().unwrap();
@@ -5894,6 +5924,10 @@ groups: [{name: Main, members: []}]
         assert_eq!(updated["active"], 0);
         assert_eq!(updated["nodes"][0]["name"], "Node B");
         let before = fs::read(conf_path()).unwrap();
+        let stale = dispatch("speedtest_node", &row);
+        assert_eq!(stale["ok"], false);
+        assert!(stale["msg"].as_str().unwrap().contains("节点列表已变化"));
+        assert!(stale.get("test_id").is_none());
         for action in ["del_node", "set_node"] {
             assert_eq!(dispatch(action, &row)["ok"], false);
             assert_eq!(dispatch(action, &json!({"index": 8}))["ok"], false);
@@ -7372,6 +7406,87 @@ device_rule_groups:
     }
 
     #[test]
+    fn batch_replace_is_scoped_and_identical_reimport_does_not_save() {
+        let _env = TestEnv::new(SAMPLE);
+        for (group, target) in [("A", "direct"), ("B", "reject")] {
+            let added = act_batch_add_rules(&json!({
+                "group":group, "target":target, "group_only":true, "priority":7,
+                "text":"# @group Remote\nDOMAIN,EXAMPLE.test.\nDOMAIN,example.test",
+            }));
+            assert_eq!(added["ok"], true, "{added}");
+            assert!(added["msg"].as_str().unwrap().contains("新增 1 条"));
+        }
+        let replace = json!({"group":"A","replace":true,"text":"DOMAIN,example.test,PROXY"});
+        let changed = act_batch_add_rules(&replace);
+        assert_eq!(changed["saved"], true, "{changed}");
+        let rules = load_routing_rules(&load_conf().unwrap());
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().all(|r| r.priority == 7));
+        assert!(rules.iter().any(|r| r.group == "A" && r.target == "proxy"));
+        assert!(rules.iter().any(|r| r.group == "B" && r.target == "reject"));
+        let before = fs::read(conf_path()).unwrap();
+        let repeat = act_batch_add_rules(&replace);
+        assert_eq!(repeat["ok"], true);
+        assert!(repeat.get("saved").is_none(), "{repeat}");
+        assert!(repeat["msg"].as_str().unwrap().contains("跳过重复 1 条"));
+        assert_eq!(fs::read(conf_path()).unwrap(), before);
+    }
+
+    #[test]
+    fn single_rule_and_group_edits_recognize_packed_members_only_in_their_group() {
+        let _env = TestEnv::new(SAMPLE);
+        let set = json!({"group":"A","rule_type":"domain-set","pattern":"One.test|one.test|+.two.test","target":"direct"});
+        assert_eq!(act_add_rule(&set)["ok"], true);
+        assert_eq!(
+            act_get_rules()["rules"][0]["pattern"],
+            "one.test|+.two.test"
+        );
+        let mut single =
+            json!({"group":"A","rule_type":"domain","pattern":"one.test","target":"proxy"});
+        assert_eq!(act_add_rule(&single)["ok"], false);
+        single["group"] = json!("B");
+        assert_eq!(act_add_rule(&single)["ok"], true);
+        let rules = load_routing_rules(&load_conf().unwrap());
+        single["index"] = json!(0);
+        single["expected"] = rule_edit_snapshot(&rules[0]);
+        single["group"] = json!("A");
+        assert_eq!(act_update_rule(&single)["ok"], false);
+        let edit = json!({"group":"B","text":"DOMAIN,one.test,REJECT\n# @group A\nDOMAIN,one.test,DIRECT"});
+        assert_eq!(act_replace_rule_group(&edit)["ok"], true);
+        let rules = load_routing_rules(&load_conf().unwrap());
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].target, "reject");
+        assert_eq!(rules[1].group, "A");
+        assert_eq!(rules[1].pattern, "one.test|+.two.test");
+    }
+
+    #[test]
+    fn rule_scene_does_not_consume_matching_rules_in_a_custom_group() {
+        let _env = TestEnv::new(SAMPLE);
+        let scene = sockrocket_core::rule_scene_by_id("cross_border").unwrap();
+        let mut other = scene.rules_in_group("Personal");
+        other[0].target = "reject".into();
+        let mut map = load_conf().unwrap();
+        save_routing_rules(&mut map, other);
+        save_conf(&map).unwrap();
+        let request = json!({"scene":"cross_border"});
+        assert_eq!(act_apply_rule_scene(&request)["ok"], true);
+        let saved = fs::read(conf_path()).unwrap();
+        let rules = load_routing_rules(&load_conf().unwrap());
+        assert_eq!(
+            rules.iter().filter(|r| r.group == "Cross-border").count(),
+            scene.rules().len()
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.group == "Personal" && r.target == "reject")
+        );
+        assert_eq!(act_apply_rule_scene(&request)["ok"], true);
+        assert_eq!(fs::read(conf_path()).unwrap(), saved);
+    }
+
+    #[test]
     fn batch_rule_changes_are_atomic_and_keep_disabled_metadata() {
         let _env = TestEnv::new(SAMPLE);
         assert_eq!(
@@ -7428,6 +7543,35 @@ device_rule_groups:
     }
 
     #[test]
+    fn moving_an_interleaved_group_preserves_other_slots_and_checks_revision() {
+        let _env = TestEnv::new(&SAMPLE.replace(
+            "rules: []",
+            "rules:
+  - {group: A, rule_type: domain, pattern: a1.test, target: proxy, priority: 10}
+  - {group: B, rule_type: domain, pattern: b.test, target: direct, priority: 5, custom: keep}
+  - {group: A, rule_type: domain, pattern: a2.test, target: reject}
+  - {group: A, source: 192.0.2.1, rule_type: domain, pattern: scoped.test, target: direct}",
+        ));
+        let before = load_conf().unwrap();
+        let revision = route_trace::rules_revision(&before);
+        let request = json!({"index":2,"dir":-1,"revision":revision});
+        assert_eq!(act_move_rule(&request)["saved"], true);
+        let after = load_conf().unwrap();
+        let rows = conf_seq(&after, "rules");
+        assert_eq!(rows[0]["pattern"].as_str(), Some("a2.test"));
+        assert_eq!(rows[0]["priority"].as_i64(), Some(10));
+        assert_eq!(rows[2]["pattern"].as_str(), Some("a1.test"));
+        assert!(rows[2].get("priority").is_none());
+        for i in [1, 3] {
+            assert_eq!(rows[i], conf_seq(&before, "rules")[i]);
+        }
+        assert_eq!(act_move_rule(&request)["ok"], false);
+        assert_eq!(act_move_rule(&json!({"index":0,"dir":-1}))["ok"], false);
+        assert_eq!(act_move_rule(&json!({"index":1,"dir":1}))["ok"], false);
+        assert_eq!(load_conf().unwrap(), after);
+    }
+
+    #[test]
     fn rule_move_follows_effective_priority_and_keeps_final_phase() {
         let _env = TestEnv::new(SAMPLE);
         let mut map = load_conf().unwrap();
@@ -7436,11 +7580,15 @@ device_rule_groups:
         assert_eq!(act_move_rule(&json!({"index":0,"dir":-1}))["ok"], true);
         let result = act_get_rules();
         let rows = result["rules"].as_array().unwrap();
-        assert_eq!(rows[0]["pattern"], "low.invalid");
-        assert_eq!(rows[1]["pattern"], "high.invalid");
-        assert_eq!(rows[2]["rule_type"], "final");
+        // The final stays in its saved slot and the low rule now wins by priority.
+        assert_eq!(rows[2]["pattern"], "low.invalid");
+        assert_eq!(rows[2]["priority"], 10);
+        assert_eq!(rows[0]["pattern"], "high.invalid");
+        assert_eq!(rows[0]["priority"], 1);
+        assert_eq!(rows[1]["rule_type"], "final");
+        assert_eq!(rows[1]["priority"], 99);
         let saved = fs::read_to_string(conf_path()).unwrap();
-        assert_eq!(act_move_rule(&json!({"index":1,"dir":1}))["ok"], false);
+        assert_eq!(act_move_rule(&json!({"index":0,"dir":1}))["ok"], false);
         assert_eq!(fs::read_to_string(conf_path()).unwrap(), saved);
     }
 

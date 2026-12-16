@@ -292,6 +292,11 @@ impl AppState {
                                         }
                                         let mut indices: Vec<usize> =
                                             this.selected_node_indices.drain().collect();
+                                        if let Some(active) = this.active_proxy_node {
+                                            let shift =
+                                                indices.iter().filter(|&&i| i < active).count();
+                                            this.active_proxy_node = Some(active - shift);
+                                        }
                                         indices.sort_unstable_by(|a, b| b.cmp(a));
                                         for idx in indices {
                                             if idx < this.nodes.len() {
@@ -299,7 +304,9 @@ impl AppState {
                                             }
                                         }
                                         this.selected_node = None;
-                                        this.active_proxy_node = None;
+                                        if this.active_proxy_node.is_some() {
+                                            this.refresh_live_catalog(cx);
+                                        }
                                         // Index-keyed latency state is invalid after
                                         // the reshuffle.
                                         this.latency_testing.clear();

@@ -7,6 +7,8 @@ pub(super) struct ApplyStatus {
     pub observed_revision: u64,
     pub runtime_revision: u64,
     pub state: Phase,
+    #[serde(default)]
+    runtime_state: Phase,
     pub requires_restart: Vec<String>,
 }
 
@@ -23,6 +25,14 @@ pub(super) enum Phase {
 }
 
 impl ApplyStatus {
+    /// Reverting an invalid edit restores the existing runtime without
+    /// superseding any in-flight or failed policy application.
+    pub fn observe_unchanged(&mut self) {
+        if self.state == Phase::Rejected {
+            self.state = self.runtime_state;
+        }
+    }
+
     fn begin(&mut self) -> u64 {
         self.observed_revision += 1;
         self.state = Phase::Validating;
@@ -41,22 +51,28 @@ impl ApplyStatus {
         } else {
             Phase::RestartRequired
         };
+        self.runtime_state = self.state;
     }
     fn finish(&mut self, revision: u64, success: bool, published: bool) {
-        if revision != self.observed_revision {
+        if !published {
+            if revision == self.observed_revision {
+                self.state = Phase::Rejected;
+            }
             return;
         }
-        self.state = if !success {
-            if published {
-                Phase::PolicyFailed
-            } else {
-                Phase::Rejected
-            }
+        if revision != self.runtime_revision {
+            return;
+        }
+        self.runtime_state = if !success {
+            Phase::PolicyFailed
         } else if self.requires_restart.is_empty() {
             Phase::Applied
         } else {
             Phase::RestartRequired
         };
+        if !matches!(self.state, Phase::Validating | Phase::Rejected) {
+            self.state = self.runtime_state;
+        }
     }
 }
 
@@ -118,7 +134,23 @@ mod tests {
         assert_eq!(s.state, Phase::Rejected);
         assert_eq!(s.runtime_revision, first);
         assert_eq!(s.requires_restart, vec!["socks_port"]);
+        s.observe_unchanged();
+        assert_eq!(s.state, Phase::RestartRequired);
+        assert_eq!(s.runtime_revision, first);
     }
+    #[test]
+    fn rejected_edit_does_not_hide_a_failed_firewall_update_on_revert() {
+        let mut s = ApplyStatus::default();
+        let applied = s.begin();
+        s.publish(applied, vec![], true);
+        let bad = s.begin();
+        s.finish(bad, false, false);
+        s.finish(applied, false, true);
+        assert_eq!(s.state, Phase::Rejected);
+        s.observe_unchanged();
+        assert_eq!(s.state, Phase::PolicyFailed);
+    }
+
     #[test]
     fn late_policy_completion_cannot_acknowledge_a_newer_configuration() {
         let mut s = ApplyStatus::default();
@@ -128,6 +160,7 @@ mod tests {
         let new = s.begin();
         s.publish(new, vec![], true);
         s.finish(old, true, true);
+        s.observe_unchanged();
         assert_eq!(s.state, Phase::PolicyPending);
         s.finish(new, false, true);
         assert_eq!(s.state, Phase::PolicyFailed);

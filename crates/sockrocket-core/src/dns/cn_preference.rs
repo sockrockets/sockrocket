@@ -74,11 +74,11 @@ impl DnsResolver {
             }
         }
         let address = if qtype == QTYPE_AAAA {
-            IpAddr::V6(pool.allocate_v6(domain))
+            IpAddr::V6(pool.allocate_v6(domain)?)
         } else {
-            IpAddr::V4(pool.allocate(domain))
+            IpAddr::V4(pool.allocate(domain)?)
         };
-        build_dns_response_with_ttl(query, &[address], 5)
+        build_dns_response_with_ttl(query, &[address], ANSWER_TTL)
     }
 
     pub(super) fn can_prefer_cn(&self, domain: &str, qtype: u16) -> bool {
@@ -188,13 +188,16 @@ impl DnsResolver {
             ));
         };
         let fake = if qtype == QTYPE_A {
-            vec![IpAddr::V4(pool.allocate(domain))]
+            vec![IpAddr::V4(pool.allocate(domain)?)]
         } else if self.config.dual_stack_fakeip {
-            vec![IpAddr::V6(pool.allocate_v6(domain))]
+            vec![IpAddr::V6(pool.allocate_v6(domain)?)]
         } else {
             Vec::new()
         };
-        Ok((build_dns_response_with_ttl(query, &fake, 5)?, 5))
+        Ok((
+            build_dns_response_with_ttl(query, &fake, ANSWER_TTL)?,
+            ANSWER_TTL,
+        ))
     }
 
     async fn direct_cn_candidates(

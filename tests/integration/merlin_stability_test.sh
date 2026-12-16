@@ -13,6 +13,10 @@ fixture() {
     sed '/^case "\$1" in/,$d' "$SOURCE" > "$SANDBOX/functions.sh"
     . "$SANDBOX/functions.sh"
     SOCKROCKET_DIR="$SANDBOX/plugin"
+    SOCKROCKET_SCRIPTS="$SOCKROCKET_DIR/scripts"
+    SOCKROCKET_RUNTIME_DIR="$SANDBOX/run"
+    SUPERVISOR_PID="$SOCKROCKET_RUNTIME_DIR/sockrocket-supervisor.pid"
+    GUARD_PID_FILE="$SOCKROCKET_RUNTIME_DIR/sockrocket-guard.pid"
     SOCKROCKET_CONF="$SOCKROCKET_DIR/config.yaml"
     SOCKROCKET_BIN="$SOCKROCKET_DIR/sockrocket-cli"
     SOCKROCKET_LOG="$SOCKROCKET_DIR/sockrocket.log"
@@ -62,6 +66,33 @@ run_test() {
     else
         echo "FAIL: $name" >&2; exit 1
     fi
+}
+
+test_node_refresh() {
+    PROC_BASE="$SANDBOX/proc"
+    mkdir -p "$PROC_BASE/42"
+    echo 42 > "$SOCKROCKET_PID"
+    touch "$SOCKROCKET_DNSMASQ_DIR/sockrocket.conf"
+    printf 'sockrocket-cli\000config.yaml\000' > "$PROC_BASE/42/cmdline"
+    do_restart() { echo restart; }
+    do_firewall_restore() { echo firewall; }
+    tun_interface_ready() { [ "$ready" = 1 ]; }
+    ready=1
+    check restart "$(do_refresh_nodes)" 'a stray TUN does not make a SOCKS-only daemon transparent'
+    check restart "$(do_refresh_nodes ensure-nodes)" 'identical retry fixes failed first-node activation'
+    printf 'sockrocket-cli\000config.yaml\000--tun\000' > "$PROC_BASE/42/cmdline"
+    ready=0
+    check restart "$(do_refresh_nodes)" 'missing TUN requires startup'
+    ready=1
+    check firewall "$(do_refresh_nodes)" 'live TUN only refreshes bypasses and UDP rules'
+    check '' "$(do_refresh_nodes ensure-nodes)" 'unchanged nodes leave live forwarding alone'
+    rm "$SOCKROCKET_DNSMASQ_DIR/sockrocket.conf"
+    check restart "$(do_refresh_nodes)" 'missing DNS policy after zero-node startup'
+    touch "$DEGRADED_FILE"
+    check '' "$(do_refresh_nodes)" 'fail-open keeps LAN direct'
+    touch "$SOCKROCKET_DIR/stopped"
+    ready=0
+    check '' "$(do_refresh_nodes)" 'manual stop survives node edits'
 }
 
 test_dns_failure_rolls_back() {
@@ -968,6 +999,123 @@ test_firewall_rebuild_failure_restores_direct_dns() {
     check present "$([ -f "$RECOVER_AFTER_FILE" ] && echo present || echo absent)" 'failed rebuild backs off recovery retries'
 }
 
+test_recycled_controller_pids() {
+    PROC_BASE="$SANDBOX/proc"
+    mkdir -p "$PROC_BASE/123" "$SOCKROCKET_RUNTIME_DIR"
+    kill() { echo "$*" >> "$SANDBOX/signals"; }
+    printf '/bin/sh\000%s\000guard\000' "$SOCKROCKET_SCRIPTS/sockrocket.sh" > "$PROC_BASE/123/cmdline"
+    awk 'BEGIN { printf "123 (worker in shell) S"; for(i=4; i<=21; i++) printf " 0"; print " 9876" }' > "$PROC_BASE/123/stat"
+    for role in guard supervisor; do
+        legacy="$SOCKROCKET_DIR/sockrocket-$role.pid"
+        echo 123 > "$legacy"
+        "stop_$role"
+        [ ! -f "$legacy" ] || exit 1
+    done
+    echo 123 > "$GUARD_PID_FILE"
+    stop_guard
+    echo '123 9875' > "$GUARD_PID_FILE"
+    stop_guard
+    echo '123 9876' > "$SUPERVISOR_PID"
+    stop_supervisor
+    [ ! -f "$SANDBOX/signals" ] || { echo 'stale or unrelated PID signalled' >&2; exit 1; }
+    echo '123 9876' > "$GUARD_PID_FILE"
+    stop_guard
+    check '-9 123' "$(cat "$SANDBOX/signals")" 'verified guard signalled once'
+    [ ! -f "$GUARD_PID_FILE" ] || exit 1
+}
+
+test_verify_ipv4_capture() {
+    sed '/^case "\$1" in/,$d' "$ROOT/merlin/scripts/iptables.sh" > "$SANDBOX/verify.sh"
+    . "$SANDBOX/verify.sh"
+    SOCKROCKET_DIR="$SANDBOX/plugin"
+    SOCKROCKET_CONF="$SOCKROCKET_DIR/config.yaml"
+    detect_tun_dev() { [ "$fault" != tun ] && echo sockrocket-tun; }
+    ipv6_guard_verify() { return 1; }
+    iptables() {
+        case "$*" in
+            '-t mangle -C PREROUTING -j SOCKROCKET_MANGLE') [ "$fault" != jump ] ;;
+            '-t mangle -C SOCKROCKET_MANGLE -i br0 -s 192.168.1.0/24 -p tcp -j MARK --set-mark 0x4765') [ "$fault" != tcp ] ;;
+            '-t mangle -C SOCKROCKET_MANGLE -i br0 -s 192.168.1.0/24 -p udp -j MARK --set-mark 0x4765') [ "$fault" != udp ] ;;
+            '-C FORWARD -i sockrocket-tun -j ACCEPT') [ "$fault" != forward ] ;;
+            *) return 1 ;;
+        esac
+    }
+    ip() {
+        case "$*" in
+            'rule show')
+                table=5370
+                [ "$fault" != rule ] || table=100
+                echo "32765: from all fwmark 0x4765 lookup $table" ;;
+            'route show table 5370') [ "$fault" != default ] && echo 'default dev sockrocket-tun scope link' ;;
+            'route show') [ "$fault" != fakeip ] && echo '198.18.0.0/16 dev sockrocket-tun' ;;
+            *) return 1 ;;
+        esac
+    }
+    fault=none
+    do_verify ipv4 || exit 1
+    if do_verify; then echo 'full verify skipped IPv6' >&2; exit 1; fi
+    for fault in tun tcp udp jump forward rule default fakeip; do
+        if do_verify ipv4; then echo "undetected routing fault: $fault" >&2; exit 1; fi
+    done
+}
+
+watchdog_fixture() {
+    export SANDBOX
+    api_is_running() { return 0; }
+    ensure_tun() { return 0; }
+    tun_interface_ready() { return 0; }
+    wait_for_tun() { return 0; }
+    prune_core_dumps() { :; }
+    iptables() { echo MARK; }
+    kill() { echo "$*" >> "$SANDBOX/signals"; }
+    echo 'server=127.0.0.1#5300' > "$SOCKROCKET_DNSMASQ_DIR/sockrocket.conf"
+}
+
+test_watchdog_verifies_firewall_rebuild() {
+    watchdog_fixture
+    cat > "$SOCKROCKET_SCRIPTS/iptables.sh" <<'SH'
+#!/bin/sh
+echo "$*" >> "$SANDBOX/firewall.calls"
+case "$1" in
+    verify) [ -f "$SANDBOX/jump" ] ;;
+    start) [ -f "$SANDBOX/broken" ] || touch "$SANDBOX/jump" ;;
+esac
+SH
+    do_watchdog || :
+    check 2 "$(grep -c '^verify ipv4$' "$SANDBOX/firewall.calls")" 'verify before and after restore'
+    check 1 "$(grep -c '^start$' "$SANDBOX/firewall.calls")" 'MARK without jump forces repair'
+    [ ! -f "$DEGRADED_FILE" ] || exit 1
+    rm -f "$SANDBOX/jump"
+    touch "$SANDBOX/broken"
+    do_watchdog || :
+    check 'firewall rebuild failed' "$(cat "$DEGRADED_FILE")" 'unverified success rolls back'
+    check 1 "$(grep -c '^stop$' "$SANDBOX/firewall.calls")" 'partial repair removed'
+    [ -f "$RECOVER_AFTER_FILE" ] && [ ! -f "$SOCKROCKET_DNSMASQ_DIR/sockrocket.conf" ] || exit 1
+}
+
+test_dns_outage_keeps_healthy_listener() {
+    watchdog_fixture
+    cat > "$SOCKROCKET_BIN" <<'SH'
+#!/bin/sh
+echo "$*" >> "$SANDBOX/probes"
+[ "$1" = --dns-health ] && [ "$2" = 5300 ] && [ "${3:-}" = local ]
+SH
+    if dns_listener_healthy || wait_for_main_dns; then echo 'upstream failure hidden' >&2; exit 1; fi
+    for iteration in 1 2 3; do do_watchdog || :; done
+    # Simulate ten guard ticks, including two scheduled probes on an open port.
+    ticks=0
+    controller_owns_file() { ticks=$((ticks + 1)); [ "$ticks" -le 10 ]; }
+    run_guard
+    check 5 "$(grep -c '^--dns-health 5300 local$' "$SANDBOX/probes")" 'local-only watchdog and guard probes'
+    check 3 "$(grep -c '^--dns-health 53$' "$SANDBOX/probes")" 'main DNS still checks upstream'
+    [ ! -f "$SANDBOX/signals" ] && [ ! -f "$DEGRADED_FILE" ] || exit 1
+    [ -f "$SOCKROCKET_DNSMASQ_DIR/sockrocket.conf" ] && [ ! -f "$SOCKROCKET_DIR/.wdns_fails" ] || exit 1
+}
+
+run_test test_recycled_controller_pids
+run_test test_verify_ipv4_capture
+run_test test_watchdog_verifies_firewall_rebuild
+run_test test_dns_outage_keeps_healthy_listener
 run_test test_boot_keeps_fresh_install_and_manual_stop_disabled
 run_test test_primary_lan_scope_validation
 run_test test_softcenter_state_tracks_proxy_not_api_or_saved_intent
@@ -986,6 +1134,7 @@ run_test test_main_dns_waits_for_async_firmware_restart
 run_test test_dns_nat_rule_failure_is_reported
 run_test test_startup_failure_never_enables_dns
 run_test test_dns_nat_failure_rolls_back
+run_test test_node_refresh
 run_test test_dns_failure_rolls_back
 run_test test_repeated_cleanup_does_not_restart_dns
 run_test test_merlin_3006_main_dns_isolated_from_sdn

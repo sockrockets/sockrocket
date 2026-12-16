@@ -24,7 +24,7 @@ fn main() {
         fs::write(&path, &fixture).unwrap();
         let pool = FakeIpPool::load_or_new(&path);
         let start = Instant::now();
-        let ip = pool.allocate("new.synthetic.invalid");
+        let ip = pool.allocate("new.synthetic.invalid").unwrap();
         let elapsed = start.elapsed().as_nanos();
         assert_eq!(pool.lookup(ip).as_deref(), Some("new.synthetic.invalid"));
         pool.persist().unwrap();
@@ -34,7 +34,7 @@ fn main() {
             restored.lookup(ip).as_deref(),
             Some("new.synthetic.invalid")
         );
-        assert_eq!(restored.allocate("new.synthetic.invalid"), ip);
+        assert_eq!(restored.allocate("new.synthetic.invalid").unwrap(), ip);
         drop(restored);
         if trial >= 2 {
             times.push(elapsed);

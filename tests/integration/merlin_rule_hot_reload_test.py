@@ -165,6 +165,8 @@ async def run(binary, root, accelerated):
             for action, rejected in [
                 ("enable", True), ("disable", False), ("enable", True),
                 ("delete rule", False), ("delete in batch editor", True),
+                ("single add", False), ("single edit", True), ("single edit back", False),
+                ("move down", True), ("move up", False), ("delete single", True),
                 ("import URL", False), ("delete imported rule", True), (last_action, False),
             ]:
                 snapshot = await api("get_rules")
@@ -173,7 +175,17 @@ async def run(binary, root, accelerated):
                            for row in snapshot["rules"]]
                 if action == "delete group":
                     reply = await api("delete_rule_group", dict(group="demo", expected_revision=snapshot["revision"]))
-                elif action in ("delete rule", "delete imported rule", "delete last rule"):
+                elif action == "single add":
+                    reply = await api("add_rule", dict(group="demo", rule_type="ip-cidr",
+                        pattern=f"{DEST}/32", target="proxy", priority=99))
+                elif action.startswith("single edit"):
+                    reply = await api("update_rule", dict(index=0, expected=members[0],
+                        rule_type="ip-cidr", pattern=f"{DEST}/32", target="reject" if rejected else "proxy"))
+                elif action.startswith("move "):
+                    moving = next(i for i, r in enumerate(members) if r["pattern"] == f"{DEST}/32")
+                    reply = await api("move_rule", dict(index=moving, expected=members[moving],
+                        revision=snapshot["revision"], dir=1 if rejected else -1))
+                elif action in ("delete rule", "delete imported rule", "delete last rule", "delete single"):
                     row = snapshot["rules"][0]
                     reply = await api("del_rule", dict(index=row["index"], expected=members[0]))
                 elif action == "import URL":

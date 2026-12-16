@@ -31,23 +31,27 @@ actions!(
         PaletteDown,
     ]
 );
+use sockrocket_core::config::dedup::refreshed_node_index;
 use sockrocket_core::config::model::{
     AppConfig, GroupType, HealthCheckConfig, Node, ProxyGroupConfig, ProxyProtocol, RoutingRule,
     Subscription, TransportConfig, TransportType,
 };
+use sockrocket_core::config::storage::{SubscriptionRefreshSnapshot, node_catalog_identity};
+use sockrocket_core::config::subscription::fetch_subscription_report_with;
 use sockrocket_core::proxy::ProxyStats;
 use sockrocket_core::{
-    BatchConflict, ConfigWatchEvent, ConfigWatchHandle, ConfigWatcher, DEFAULT_SHARE_PORT,
-    HealthCheckSetup, HealthEvent, Outbound, OutboundFactory, ProbeResult, ProxyMode, ProxyService,
-    Router, RoutingOutbound, ShareServer, SharedOutbound, SharedShareState, SubscriptionFormat,
-    SwappableOutbound, TunProxy, assign_group_outlet, config_content_hash, create_outbound,
-    dedup_nodes, fallback_pick, fetch_subscription_with, format_rule_clash_line,
-    format_rules_export, generate_token, get_system_proxy as get_os_proxy, group_member_indices,
-    local_lan_ip, make_typed_rule, merge_batch_rules, new_shared_state, node_fingerprint,
-    normalize_node_names, parse_batch_rules_in_group, parse_proxy_uri, replace_rule_group,
-    resolve_members, resolve_to_ips, rule_scene_by_id, same_rule_group, setup_tun_routes,
-    start_share_server, system_proxy_supported, uniquify_node_names, url_test_pick,
+    BatchConflict, BatchMergeStats, ConfigWatchEvent, ConfigWatchHandle, ConfigWatcher,
+    DEFAULT_SHARE_PORT, HealthCheckSetup, HealthEvent, Outbound, ProbeResult, ProxyMode,
+    ProxyService, Router, RoutingOutbound, ShareServer, SharedOutbound, SharedShareState,
+    SubscriptionFormat, SwappableOutbound, TunProxy, assign_group_outlet, config_content_hash,
+    create_outbound, dedup_nodes, fallback_pick, fetch_subscription_with, format_rule_clash_line,
+    format_rules_export, generate_token, get_system_proxy as get_os_proxy, local_lan_ip,
+    make_typed_rule, merge_batch_rules, new_shared_state, node_fingerprint, normalize_node_names,
+    parse_batch_rules_in_group, parse_proxy_uri, replace_rule_group, resolve_members,
+    resolve_to_ips, rule_scene_by_id, same_rule_group, setup_tun_routes, start_share_server,
+    system_proxy_supported, uniquify_node_names, url_test_pick,
 };
+use sockrocket_gui::desktop_rules::{conflicting_final_groups, conflicting_rule};
 
 /// Main application state
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +128,7 @@ pub struct AppState {
 
     // Proxy shutdown
     pub(crate) proxy_stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    proxy_health_tx: Option<tokio::sync::mpsc::UnboundedSender<HealthCheckSetup>>,
     /// Cancels in-flight proxy reachability validation immediately on disconnect.
     pub(crate) proxy_validation_cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
     /// Swappable layer in front of the active outbound: health-check failover
@@ -775,6 +780,7 @@ impl AppState {
             download_history: std::collections::VecDeque::new(),
             tokio_handle,
             proxy_stop_tx: None,
+            proxy_health_tx: None,
             proxy_validation_cancel_tx: None,
             proxy_swappable: None,
             tun_swappable: None,
@@ -1589,28 +1595,15 @@ impl AppState {
 
         // Health check setup: probes the active node and fails over to the
         // fastest reachable node when it dies. Entirely opt-in.
-        let health_setup = if self.health_check.enabled {
-            let live = swappable.clone();
-            let factory: OutboundFactory = std::sync::Arc::new(move |node| {
-                let base = create_outbound(node).ok()?;
-                let current = live.current();
-                Some(
-                    current
-                        .0
-                        .with_default_proxy(base.clone())
-                        .unwrap_or_else(|| if current.0.is_direct() { current } else { base }),
-                )
-            });
-            Some(HealthCheckSetup {
-                config: self.health_check.clone(),
-                nodes: self.nodes.clone(),
-                active_node: selected_index,
-                swappable: swappable.clone(),
-                outbound_factory: factory,
-            })
-        } else {
-            None
-        };
+        let health_setup = self.health_check.enabled.then(|| {
+            HealthCheckSetup::for_live_proxy(
+                self.health_check.clone(),
+                self.nodes.clone(),
+                selected_index,
+                swappable.clone(),
+            )
+        });
+        let (health_tx, mut health_rx) = tokio::sync::mpsc::unbounded_channel();
         // Bridge for the monitor's event stream back into the UI task.
         let (health_events_tx, health_events_rx) =
             tokio::sync::oneshot::channel::<tokio::sync::watch::Receiver<Option<HealthEvent>>>();
@@ -1621,6 +1614,7 @@ impl AppState {
         self.proxy_session_id += 1;
         let session_id = self.proxy_session_id;
         self.proxy_stop_tx = Some(stop_tx);
+        self.proxy_health_tx = Some(health_tx);
         self.proxy_validation_cancel_tx = Some(validation_cancel_tx);
         self.proxy_stats = Some(stats);
         self.prev_bandwidth_snapshot = None;
@@ -1630,7 +1624,8 @@ impl AppState {
         self.connected_since = Some(std::time::Instant::now());
         self.proxy_status = "Connecting...".to_string();
         self.proxy_validation_status = "Waiting for local proxy startup".to_string();
-        self.active_proxy_node = None;
+        // Track the actual endpoint even if a refresh arrives during startup.
+        self.active_proxy_node = selected_index;
         self.proxy_swappable = Some(swappable);
         self.health_status = if self.health_check.enabled {
             "Monitoring node health...".to_string()
@@ -1669,6 +1664,15 @@ impl AppState {
                 let mut lifecycle = service.subscribe_state();
                 let failure = tokio::select! {
                     _ = stop_rx => None,
+                    _ = async {
+                        // Only the latest catalog is relevant after a burst of edits.
+                        while let Some(mut setup) = health_rx.recv().await {
+                            while let Ok(newer) = health_rx.try_recv() {
+                                setup = newer;
+                            }
+                            service.restart_health_check(setup).await;
+                        }
+                    } => None,
                     error = async {
                         loop {
                             if let sockrocket_core::ProxyState::Error(message) = lifecycle.borrow().clone() {
@@ -1689,7 +1693,6 @@ impl AppState {
                         if this.proxy_session_id != session_id {
                             return;
                         }
-                        this.active_proxy_node = selected_index;
                         // The local listeners are bound, but the node itself is
                         // not verified yet. Do NOT claim "Connected" and do NOT
                         // enable the system proxy here — both happen only after
@@ -1711,6 +1714,7 @@ impl AppState {
                         }
                         this.proxy_running = false;
                         this.proxy_stop_tx = None;
+                        this.proxy_health_tx = None;
                         this.proxy_validation_cancel_tx = None;
                         this.proxy_stats = None;
                         this.active_proxy_node = None;
@@ -1840,6 +1844,7 @@ impl AppState {
                 // set them here too to handle the self-termination path.
                 this.proxy_running = false;
                 this.proxy_stop_tx = None;
+                this.proxy_health_tx = None;
                 this.proxy_validation_cancel_tx = None;
                 this.proxy_stats = None;
                 this.active_proxy_node = None;
@@ -1887,8 +1892,8 @@ impl AppState {
     }
 
     pub(crate) fn stop_proxy(&mut self, cx: &mut Context<Self>) {
-        // Stop TUN first if active
-        if self.tun_enabled {
+        // A pending startup must release its route guard too.
+        if self.tun_enabled || self.tun_starting {
             self.stop_tun(cx);
         }
         if self.system_proxy_managed_by_app
@@ -1904,6 +1909,7 @@ impl AppState {
                 }
             }
         }
+        self.proxy_health_tx = None;
         if let Some(tx) = self.proxy_stop_tx.take() {
             let _ = tx.send(());
         }
@@ -1946,13 +1952,20 @@ impl AppState {
                 );
             }
             HealthEvent::AutoSwitched {
+                node_index,
                 node_name,
                 node_key,
                 previous_node_key,
                 latency_ms,
-                ..
             } => {
-                if !self.health_check.enabled || !self.health_check.auto_switch {
+                if !self.health_check.enabled
+                    || !self.health_check.auto_switch
+                    || self
+                        .proxy_swappable
+                        .as_ref()
+                        .and_then(|live| live.failover_index())
+                        != Some(node_index)
+                {
                     return;
                 }
                 if let Some(previous) = previous_node_key
@@ -1969,7 +1982,9 @@ impl AppState {
                     .iter()
                     .position(|node| node_fingerprint(node) == node_key)
                 else {
-                    self.health_status = "Active failover node is no longer in the saved list; reconnect to apply the current list.".into();
+                    self.stop_proxy(cx);
+                    self.health_status =
+                        "Failover node was removed. Select a node to reconnect.".into();
                     cx.notify();
                     return;
                 };
@@ -1982,6 +1997,9 @@ impl AppState {
                 self.proxy_status = format!("Connected — {} (auto-switched)", node_name);
                 self.health_status =
                     format!("✓ Auto-switched to {} ({} ms)", node_name, latency_ms);
+                if self.tun_enabled {
+                    self.sync_tun_with_live(cx);
+                }
                 // Persist the new active node so a restart keeps the healthy one.
                 self.schedule_persist(cx);
             }
@@ -2109,14 +2127,10 @@ impl AppState {
 
         let socks = self.subscription_proxy_addr();
         let handle = self.tokio_handle.clone();
-        let sub = Subscription {
-            name: "Imported".to_string(),
-            url: url.clone(),
-            format: "auto".to_string(),
-            last_updated: None,
-            refresh_interval_hours: 24,
-            refresh_revision: sockrocket_core::config::storage::new_subscription_revision(),
+        let Some(sub) = self.subscriptions.iter().find(|s| s.url == url).cloned() else {
+            return;
         };
+        let revision = sub.refresh_revision.clone();
 
         cx.spawn(async move |weak, cx| {
             let result = handle
@@ -2124,6 +2138,13 @@ impl AppState {
                 .await;
 
             weak.update(cx, |this: &mut AppState, cx| {
+                let Some(index) = this
+                    .subscriptions
+                    .iter()
+                    .position(|s| s.url == url && s.refresh_revision == revision)
+                else {
+                    return;
+                };
                 match result {
                     Ok(Ok(mut new_nodes)) => {
                         normalize_node_names(&mut new_nodes);
@@ -2133,11 +2154,15 @@ impl AppState {
                         }
                         let first_new_fp = new_nodes.first().map(node_fingerprint);
                         let count = new_nodes.len();
+                        let previous = node_catalog_identity(&this.nodes);
                         this.nodes.extend(new_nodes);
-                        // Drop fingerprint-identical copies (across subscriptions too)
-                        // and make display names unique.
-                        dedup_nodes(&mut this.nodes);
+                        this.dedup_catalog();
                         uniquify_node_names(&mut this.nodes);
+                        if this.active_proxy_node.is_some()
+                            && previous != node_catalog_identity(&this.nodes)
+                        {
+                            this.refresh_live_catalog(cx);
+                        }
                         if count > 0 && this.selected_node.is_none() {
                             this.selected_node = first_new_fp.and_then(|fp| {
                                 this.nodes.iter().position(|n| node_fingerprint(n) == fp)
@@ -2145,27 +2170,15 @@ impl AppState {
                         }
                         this.import_status =
                             format!("✓ Imported {} nodes (total: {})", count, this.nodes.len());
-                        // Save subscription for auto-refresh (upsert by URL)
-                        let now = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if let Some(existing) = this.subscriptions.iter_mut().find(|s| s.url == url)
-                        {
-                            existing.last_updated = Some(now);
-                            existing.refresh_revision =
-                                sockrocket_core::config::storage::new_subscription_revision();
-                        } else {
-                            this.subscriptions.push(Subscription {
-                                name: format!("Sub {}", this.subscriptions.len() + 1),
-                                url: url.clone(),
-                                format: "auto".to_string(),
-                                last_updated: Some(now),
-                                refresh_interval_hours: 24,
-                                refresh_revision:
-                                    sockrocket_core::config::storage::new_subscription_revision(),
-                            });
-                        }
+                        let existing = &mut this.subscriptions[index];
+                        existing.last_updated = Some(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                        );
+                        existing.refresh_revision =
+                            sockrocket_core::config::storage::new_subscription_revision();
                         this.schedule_persist(cx);
                     }
                     Ok(Err(e)) => {
@@ -2288,30 +2301,27 @@ impl AppState {
         cx.notify();
     }
 
+    fn dedup_catalog(&mut self) -> usize {
+        let key = |i: usize| self.nodes.get(i).map(node_fingerprint);
+        let selected = self.selected_node.and_then(key);
+        let active = self.active_proxy_node.and_then(key);
+        let removed = dedup_nodes(&mut self.nodes);
+        if removed > 0 {
+            let locate = |fp: String| self.nodes.iter().position(|n| node_fingerprint(n) == fp);
+            self.selected_node = selected.and_then(locate);
+            self.active_proxy_node = active.and_then(locate);
+            self.clear_node_indices();
+        }
+        removed
+    }
+
     /// Remove nodes with identical credentials (protocol + address + port +
     /// password/UUID), keeping the first occurrence. Persisted immediately.
     pub(crate) fn dedup_nodes_action(&mut self, cx: &mut Context<Self>) {
-        // Indices shift after removal — preserve selection by name.
-        let selected_name = self
-            .selected_node
-            .and_then(|i| self.nodes.get(i))
-            .map(|n| n.name.clone());
-        let active_name = self
-            .active_proxy_node
-            .and_then(|i| self.nodes.get(i))
-            .map(|n| n.name.clone());
-
-        let removed = dedup_nodes(&mut self.nodes);
-
-        self.selected_node_indices.clear();
-        self.latency_testing.clear();
-        self.latency_failed.clear();
-        self.latency_fail_reason.clear();
-        self.selected_node =
-            selected_name.and_then(|name| self.nodes.iter().position(|n| n.name == name));
-        self.active_proxy_node =
-            active_name.and_then(|name| self.nodes.iter().position(|n| n.name == name));
-
+        let removed = self.dedup_catalog();
+        if removed > 0 && self.active_proxy_node.is_some() {
+            self.refresh_live_catalog(cx);
+        }
         self.nodes_action_status = if removed > 0 {
             format!("✓ Removed {} duplicate(s)", removed)
         } else {
@@ -2843,7 +2853,7 @@ impl AppState {
                 // restore_tun is true, enables TUN once the proxy is listening.
                 self.auto_connect_on_startup(cx, true);
             }
-        } else if self.tun_enabled {
+        } else if self.tun_enabled || self.tun_starting {
             self.stop_tun(cx);
         }
     }
@@ -2927,13 +2937,17 @@ impl AppState {
             return;
         }
 
-        // Get proxy server host for loop avoidance. Resolution is deferred to
-        // the blocking task below — resolve_to_ips does a blocking DNS lookup
-        // and must not run on the UI thread.
-        let proxy_server_host: Option<String> = self
-            .selected_node
-            .and_then(|i| self.nodes.get(i))
-            .map(|n| n.server.clone());
+        // Use the live exit even if a failover event is still queued in the UI.
+        let Some(live) = &self.proxy_swappable else {
+            return;
+        };
+        let final_outbound = live.current();
+        let session_id = self.proxy_session_id;
+        let node = live
+            .failover_index()
+            .or(self.active_proxy_node)
+            .and_then(|i| self.nodes.get(i).cloned());
+        let proxy_server_host = node.as_ref().map(|node| node.server.clone());
 
         let group_proxy_hosts: Vec<String> = self
             .groups
@@ -2941,36 +2955,6 @@ impl AppState {
             .flat_map(|g| resolve_members(g, &self.nodes))
             .map(|i| self.nodes[i].server.clone())
             .collect();
-
-        // Build outbound from current state
-        let node = self.selected_node.and_then(|i| self.nodes.get(i).cloned());
-        let outbound = match &node {
-            Some(n) => match create_outbound(n) {
-                Ok(o) => o,
-                Err(e) => {
-                    self.tun_status = format!("Error: {}", e);
-                    cx.notify();
-                    return;
-                }
-            },
-            None => SharedOutbound::direct(),
-        };
-
-        // Wrap with routing mode
-        let final_outbound = match self.proxy_mode {
-            ProxyMode::Global => outbound,
-            ProxyMode::Rule => {
-                let ruleset = self.desktop_ruleset();
-                let router = std::sync::Arc::new(
-                    Router::new(ruleset)
-                        .with_geoip(std::sync::Arc::new(sockrocket_core::china_geoip_db())),
-                );
-                let routing =
-                    RoutingOutbound::new(router, outbound).with_groups(&self.groups, &self.nodes);
-                SharedOutbound(std::sync::Arc::new(routing))
-            }
-            ProxyMode::Direct => SharedOutbound::direct(),
-        };
 
         // Wrap in a swappable layer so a later node change can redirect TUN's
         // outbound with `set()` — keeping TUN (and the default route) up —
@@ -3121,7 +3105,18 @@ impl AppState {
                 Ok(Ok((tun_proxy, route_guard))) => {
                     weak.update(cx, |this: &mut AppState, cx| {
                         this.tun_starting = false;
+                        if !this.proxy_running
+                            || this.proxy_session_id != session_id
+                            || this.tun_stop_tx.is_none()
+                        {
+                            this.stop_tun(cx);
+                            return;
+                        }
                         this.tun_enabled = true;
+                        // Node edits and failovers can complete while TUN starts.
+                        if !this.sync_tun_with_live(cx) {
+                            return;
+                        }
                         this.tun_status = "✅ TUN active — all traffic proxied".to_string();
                         // Persist tun_was_enabled=true for the next launch.
                         this.schedule_persist(cx);
@@ -3181,6 +3176,38 @@ impl AppState {
 
     // === Node Management ===
 
+    fn clear_node_indices(&mut self) {
+        self.latency_testing.clear();
+        self.latency_failed.clear();
+        self.latency_fail_reason.clear();
+        self.selected_node_indices.clear();
+        self.pending_latency_batch = 0;
+        self.auto_select_best = false;
+        self.auto_select_scope = None;
+        self.group_test_pending = None;
+    }
+
+    /// A catalog edit can change the candidates without changing the
+    /// connected endpoint. Preserve the separate highlighted row.
+    pub(crate) fn refresh_live_catalog(&mut self, cx: &mut Context<Self>) {
+        if !self.proxy_running {
+            return;
+        }
+        let highlighted = self.selected_node;
+        self.selected_node = self.active_proxy_node;
+        let swapped = self.active_proxy_node.is_some() && self.apply_outbound_hot_swap(cx);
+        self.selected_node = highlighted;
+        if !swapped {
+            if highlighted.is_some() && highlighted == self.active_proxy_node {
+                self.restart_proxy_with_current_state(cx);
+            } else {
+                // Never activate an unrelated row or keep probing removed nodes.
+                self.stop_proxy(cx);
+                self.proxy_status = "Nodes changed. Select a node to reconnect.".into();
+            }
+        }
+    }
+
     pub(crate) fn delete_node(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.nodes.len() {
             return;
@@ -3226,6 +3253,9 @@ impl AppState {
             .into_iter()
             .map(|(i, k)| (if i > index { i - 1 } else { i }, k))
             .collect();
+        if self.active_proxy_node.is_some() {
+            self.refresh_live_catalog(cx);
+        }
         self.schedule_persist(cx);
         cx.notify();
     }
@@ -3291,6 +3321,9 @@ impl AppState {
         };
 
         if added > 0 {
+            if self.active_proxy_node.is_some() {
+                self.refresh_live_catalog(cx);
+            }
             self.schedule_persist(cx);
         }
         cx.notify();
@@ -3311,6 +3344,9 @@ impl AppState {
             .collect();
         if let Some(scope) = &mut self.auto_select_scope {
             *scope = scope.iter().copied().filter_map(map).collect();
+        }
+        if self.active_proxy_node.is_some() && remap.iter().enumerate().any(|(i, &j)| i != j) {
+            self.refresh_live_catalog(cx);
         }
         self.schedule_persist(cx);
         cx.notify();
@@ -3344,6 +3380,47 @@ impl AppState {
         })
     }
 
+    /// Keep old bypass routes until teardown so existing streams can drain.
+    fn prepare_tun_bypass(&mut self, index: Option<usize>) -> bool {
+        let mut ips = index
+            .and_then(|i| self.nodes.get(i))
+            .map(|node| resolve_to_ips(&node.server))
+            .unwrap_or_default();
+        if ips.is_empty() {
+            self.tun_status = "Node switch needs a TUN restart: cannot resolve the node".into();
+            return false;
+        }
+        for group in &self.groups {
+            for i in resolve_members(group, &self.nodes) {
+                ips.extend(resolve_to_ips(&self.nodes[i].server));
+            }
+        }
+        if sockrocket_core::update_tun_bypass_ips(&ips).is_err() {
+            self.tun_status = "Node switch needs a TUN restart: bypass routes not ready".into();
+            return false;
+        }
+        true
+    }
+
+    /// Health failover replaces the local proxy first. Only switch TUN after
+    /// preparing a route that keeps the replacement outside the tunnel.
+    fn sync_tun_with_live(&mut self, cx: &mut Context<Self>) -> bool {
+        if let (Some(proxy), Some(tun)) = (&self.proxy_swappable, self.tun_swappable.clone()) {
+            let latest = proxy.current();
+            if std::sync::Arc::ptr_eq(&latest.0, &tun.current().0) {
+                return true;
+            }
+            let index = proxy.failover_index().or(self.active_proxy_node);
+            if self.prepare_tun_bypass(index) {
+                tun.set(latest);
+                return true;
+            }
+        }
+        self.stop_tun(cx);
+        self.health_status = "TUN stopped. The new node's bypass route is unavailable.".into();
+        false
+    }
+
     /// Redirect the running proxy (and TUN, if on) to a new outbound in place.
     ///
     /// Both the local SOCKS/HTTP servers and the TUN proxy hold a swappable
@@ -3357,23 +3434,8 @@ impl AppState {
         let Some(final_outbound) = self.build_current_outbound() else {
             return false;
         };
-        // Prepare loop avoidance before publishing the new node. Keep old
-        // bypasses until teardown so existing QUIC connections can drain.
-        if self.tun_enabled {
-            let mut node_ips = self
-                .selected_node
-                .and_then(|i| self.nodes.get(i))
-                .map(|node| resolve_to_ips(&node.server))
-                .unwrap_or_default();
-            for g in &self.groups {
-                for i in resolve_members(g, &self.nodes) {
-                    node_ips.extend(resolve_to_ips(&self.nodes[i].server));
-                }
-            }
-            if node_ips.is_empty() || sockrocket_core::update_tun_bypass_ips(&node_ips).is_err() {
-                self.tun_status = "Node switch needs a TUN restart: bypass routes not ready".into();
-                return false;
-            }
+        if self.tun_enabled && !self.prepare_tun_bypass(self.selected_node) {
+            return false;
         }
         let settings = self.dns.clone().unwrap_or_default();
         let Ok(dns_config) = self.desktop_dns_config(&settings) else {
@@ -3391,6 +3453,19 @@ impl AppState {
         let mut swapped = false;
         if let Some(swappable) = &self.proxy_swappable {
             swappable.publish(final_outbound.clone(), dns_config.clone());
+            if self.health_check.enabled
+                && let Some(tx) = &self.proxy_health_tx
+                && tx
+                    .send(HealthCheckSetup::for_live_proxy(
+                        self.health_check.clone(),
+                        self.nodes.clone(),
+                        self.selected_node,
+                        swappable.clone(),
+                    ))
+                    .is_err()
+            {
+                return false;
+            }
             swapped = true;
         }
         if self.tun_enabled
@@ -3709,36 +3784,37 @@ impl AppState {
 
         let handle = self.tokio_handle.clone();
         let url = sub.url.clone();
+        let revision = sub.refresh_revision.clone();
         let socks = self.subscription_proxy_addr();
 
         tracing::info!("Auto-refreshing a subscription");
         cx.spawn(async move |weak, cx| {
-            // The core owns retries and the shared deadline; do not multiply
-            // its attempt budget with another UI-level retry loop.
             let last_err = match handle
-                .spawn(async move { fetch_subscription_with(&sub, socks).await })
+                .spawn(async move { fetch_subscription_report_with(&sub, socks).await })
                 .await
             {
-                Ok(Ok(mut new_nodes)) => {
+                Ok(Ok(report)) if report.nodes.is_empty() => "No usable nodes".to_string(),
+                Ok(Ok(report)) => {
                     weak.update(cx, |this: &mut AppState, cx| {
-                        let Some(current_index) =
-                            this.subscriptions.iter().position(|s| s.url == url)
+                        let Some(current_index) = this
+                            .subscriptions
+                            .iter()
+                            .position(|s| s.url == url && s.refresh_revision == revision)
                         else {
                             this.refreshing_subscriptions.remove(&url);
                             cx.notify();
                             return;
                         };
+                        let mut new_nodes = report.nodes;
                         normalize_node_names(&mut new_nodes);
-                        // Tag new nodes with subscription URL
-                        for n in &mut new_nodes {
-                            n.extra.insert("sub_url".to_string(), url.clone());
-                        }
-                        let active_fingerprint = this
-                            .active_proxy_node
-                            .and_then(|i| this.nodes.get(i))
-                            .map(node_fingerprint);
-
                         let count = new_nodes.len();
+                        let snapshot = SubscriptionRefreshSnapshot {
+                            url: url.clone(),
+                            revision,
+                            skipped_entries: report.skipped_entries,
+                        };
+                        snapshot.retain_unparsed_nodes(&this.nodes, &mut new_nodes);
+                        let retained = new_nodes.len() - count;
                         let mut config = this.snapshot_config();
                         let migrations =
                             sockrocket_core::config::dedup::refresh_with_dns_migrations(
@@ -3746,6 +3822,16 @@ impl AppState {
                                 vec![(url.clone(), new_nodes)],
                             )
                             .unwrap_or_default();
+                        let catalog_changed = node_catalog_identity(&this.nodes)
+                            != node_catalog_identity(&config.nodes);
+                        let previous = this.active_proxy_node;
+                        if catalog_changed {
+                            this.active_proxy_node =
+                                previous.and_then(|i| this.nodes.get(i)).and_then(|node| {
+                                    refreshed_node_index(node, &config.nodes, &migrations)
+                                });
+                            this.clear_node_indices();
+                        }
                         // Unlike the router, the desktop supports no selection at all.
                         this.selected_node = this.selected_node.and(config.active_node);
                         this.nodes = config.nodes;
@@ -3756,46 +3842,10 @@ impl AppState {
                         this.device_rule_groups = config.device_rule_groups;
                         (this.rules, this.router_rules) =
                             sockrocket_gui::desktop_rules::split(config.rules);
-                        if let Some(fingerprint) = &active_fingerprint {
-                            let current = migrations.get(fingerprint).unwrap_or(fingerprint);
-                            this.active_proxy_node = this
-                                .nodes
-                                .iter()
-                                .position(|n| node_fingerprint(n) == *current);
-                        }
-                        if this.proxy_running
-                            && !migrations.is_empty()
-                            && this.active_proxy_node.is_some()
-                        {
-                            // The highlighted row can differ from the live connection.
-                            // Publish the new catalog using the actual active endpoint.
-                            let highlighted = this.selected_node;
-                            this.selected_node = this.active_proxy_node;
-                            let needs_restart = this.health_check.enabled || !this.apply_outbound_hot_swap(cx);
-                            this.selected_node = highlighted;
-                            if needs_restart {
-                                if highlighted == this.active_proxy_node {
-                                    this.restart_proxy_with_current_state(cx);
-                                } else {
-                                    // Restarting here would switch to a different highlighted
-                                    // node. Keep the connection live and show its pending state.
-                                    if active_fingerprint.as_ref().is_some_and(|fp| migrations.contains_key(fp)) {
-                                        this.active_proxy_node = None;
-                                    }
-                                    this.proxy_status = "Subscription DNS changed. Reconnect to apply the updated configuration.".into();
-                                }
-                            }
+                        if catalog_changed && previous.is_some() {
+                            this.refresh_live_catalog(cx);
                         }
 
-                        // Update last_updated timestamp
-                        if let Some(s) = this.subscriptions.get_mut(current_index) {
-                            s.last_updated = Some(
-                                SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs(),
-                            );
-                        }
                         this.refreshing_subscriptions.remove(&url);
                         this.import_status = format!(
                             "✓ Refreshed '{}': {} nodes",
@@ -3805,6 +3855,11 @@ impl AppState {
                                 .unwrap_or("subscription"),
                             count
                         );
+                        if retained > 0 {
+                            this.import_status.push_str(&format!(
+                                " (partial import, kept {retained} previous nodes)"
+                            ));
+                        }
                         this.schedule_persist(cx);
                         cx.notify();
                     })
@@ -4038,14 +4093,7 @@ impl AppState {
                     .selected_node
                     .and_then(|i| self.nodes.get(i))
                     .map(|n| n.name.clone());
-                self.latency_testing.clear();
-                self.latency_failed.clear();
-                self.latency_fail_reason.clear();
-                self.selected_node_indices.clear();
-                self.pending_latency_batch = 0;
-                self.auto_select_best = false;
-                self.auto_select_scope = None;
-                self.group_test_pending = None;
+                self.clear_node_indices();
 
                 // Runtime-changeable parts take effect immediately.
                 self.nodes = new_config.nodes.clone();
@@ -4442,16 +4490,6 @@ impl AppState {
             return;
         }
         let url = self.subscriptions[index].url.clone();
-        // Node indices shift after removal — remember selection by name.
-        let selected_name = self
-            .selected_node
-            .and_then(|i| self.nodes.get(i))
-            .map(|n| n.name.clone());
-        let active_name = self
-            .active_proxy_node
-            .and_then(|i| self.nodes.get(i))
-            .map(|n| n.name.clone());
-
         if self.editing_sub_index == Some(index) {
             self.editing_sub_index = None;
         } else if let Some(edit) = self.editing_sub_index
@@ -4462,23 +4500,17 @@ impl AppState {
 
         let mut config = self.snapshot_config();
         sockrocket_core::config::dedup::remove_subscription_nodes(&mut config, &url);
+        let previous = self.active_proxy_node;
+        self.active_proxy_node = previous
+            .and_then(|i| self.nodes.get(i))
+            .and_then(|node| refreshed_node_index(node, &config.nodes, &Default::default()));
+        self.selected_node = config.active_node;
         self.nodes = config.nodes;
         self.subscriptions = config.subscriptions;
-
-        // Index-keyed state is invalid after the reshuffle.
-        self.latency_testing.clear();
-        self.latency_failed.clear();
-        self.latency_fail_reason.clear();
-        self.selected_node_indices.clear();
-        self.pending_latency_batch = 0;
-        self.auto_select_best = false;
-        self.auto_select_scope = None;
-        self.group_test_pending = None;
-        // Restore indices by name
-        self.selected_node =
-            selected_name.and_then(|name| self.nodes.iter().position(|n| n.name == name));
-        self.active_proxy_node =
-            active_name.and_then(|name| self.nodes.iter().position(|n| n.name == name));
+        self.clear_node_indices();
+        if previous.is_some() {
+            self.refresh_live_catalog(cx);
+        }
         self.schedule_persist(cx);
         cx.notify();
     }
@@ -4560,6 +4592,7 @@ fn lines_look_clash_typed(text: &str) -> bool {
                 head.to_ascii_uppercase().as_str(),
                 "SOURCE"
                     | "DOMAIN"
+                    | "DOMAIN-SET"
                     | "DOMAIN-SUFFIX"
                     | "DOMAIN-KEYWORD"
                     | "IP-CIDR"
@@ -4570,19 +4603,6 @@ fn lines_look_clash_typed(text: &str) -> bool {
                     | "FINAL"
             )
         })
-}
-
-fn apply_group_rules(
-    rules: &mut Vec<RoutingRule>,
-    group: &str,
-    incoming: Vec<RoutingRule>,
-) -> Result<(), String> {
-    if group_member_indices(rules, group).is_empty() {
-        rules.extend(incoming);
-        Ok(())
-    } else {
-        replace_rule_group(rules, group, incoming).map(|_| ())
-    }
 }
 
 pub(crate) fn rule_type_placeholder_key(rule_type: &str, bulk: bool) -> &'static str {
@@ -4674,6 +4694,10 @@ impl AppState {
                 .unwrap_or_default();
             new_rule.enabled = enabled;
             new_rule.priority = priority;
+            if self.reject_rule_conflict(&new_rule, Some(edit_idx), cx) {
+                self.editing_rule_index = Some(edit_idx);
+                return;
+            }
             if edit_idx < self.rules.len() {
                 self.rules[edit_idx] = new_rule;
             } else {
@@ -4681,7 +4705,7 @@ impl AppState {
             }
             self.clear_rule_pattern_fields(window, cx);
             self.rules_collapsed_groups.remove(&group);
-            self.finish_rule_mutation(sockrocket_gui::i18n::t("rules.status.saved"), window, cx);
+            self.finish_rule_mutation(sockrocket_gui::i18n::t("rules.status.saved"), cx);
             return;
         }
 
@@ -4708,31 +4732,7 @@ impl AppState {
 
         // FINAL catch-all
         if matches!(rule_type.as_str(), "match" | "final") {
-            if self
-                .rules
-                .iter()
-                .any(|r| r.source.is_empty() && matches!(r.rule_type.as_str(), "match" | "final"))
-            {
-                self.rules_status = "⚠ FINAL 规则已存在".into();
-                cx.notify();
-                return;
-            }
-            self.rules.push(RoutingRule {
-                source: String::new(),
-                name: String::new(),
-                group: group.clone(),
-                rule_type: "match".into(),
-                pattern: "*".into(),
-                target: target.trim().to_string(),
-                enabled: true,
-                priority,
-            });
-            self.rules_collapsed_groups.remove(&group);
-            self.finish_rule_mutation(
-                sockrocket_gui::i18n::t("rules.status.added_match"),
-                window,
-                cx,
-            );
+            self.add_final_rule(&group, &target, priority, cx);
             return;
         }
 
@@ -4761,6 +4761,11 @@ impl AppState {
                     r.group = group.clone();
                 }
             }
+            if conflicting_final_groups(&self.rules, &incoming) {
+                self.rules_status = "⚠ FINAL 规则已存在".into();
+                cx.notify();
+                return;
+            }
             let err_n = parsed.errors.len();
             let conflict = if self.rule_batch_replace {
                 BatchConflict::Replace
@@ -4773,15 +4778,14 @@ impl AppState {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
-            let msg = if err_n > 0 {
-                format!(
-                    "✓ 已添加 {} 条，跳过重复 {}，{} 行无效",
-                    stats.added, stats.skipped, err_n
-                )
-            } else {
-                format!("✓ 已添加 {} 条，跳过重复 {}", stats.added, stats.skipped)
-            };
-            self.finish_rule_mutation(&msg, window, cx);
+            let mut msg = format!(
+                "✓ 已添加 {} 条，替换 {} 条，跳过重复 {} 条",
+                stats.added, stats.replaced, stats.skipped
+            );
+            if err_n > 0 {
+                msg.push_str(&format!("，{err_n} 行无效"));
+            }
+            self.finish_rule_import(stats, msg, cx);
             return;
         }
 
@@ -4807,16 +4811,7 @@ impl AppState {
         };
         new_rule.priority = priority;
 
-        if let Some(existing) = self.rules.iter().find(|r| {
-            r.rule_type == new_rule.rule_type
-                && r.pattern == new_rule.pattern
-                && r.source == new_rule.source
-        }) {
-            self.rules_status = format!(
-                "⚠ 已存在：{} {} → {}",
-                existing.rule_type, existing.pattern, existing.target
-            );
-            cx.notify();
+        if self.reject_rule_conflict(&new_rule, None, cx) {
             return;
         }
 
@@ -4832,7 +4827,54 @@ impl AppState {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
-        self.finish_rule_mutation(&format!("✓ 已添加 {shown}"), window, cx);
+        self.finish_rule_mutation(&format!("✓ 已添加 {shown}"), cx);
+    }
+
+    fn add_final_rule(
+        &mut self,
+        group: &str,
+        target: &str,
+        priority: i32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let rule = RoutingRule {
+            source: String::new(),
+            name: String::new(),
+            group: group.to_string(),
+            rule_type: "match".into(),
+            pattern: "*".into(),
+            target: target.trim().to_string(),
+            enabled: true,
+            priority,
+        };
+        if self.reject_rule_conflict(&rule, None, cx) {
+            return false;
+        }
+        self.rules.push(rule);
+        self.rules_collapsed_groups.remove(group);
+        self.finish_rule_mutation(sockrocket_gui::i18n::t("rules.status.added_match"), cx);
+        true
+    }
+
+    fn reject_rule_conflict(
+        &mut self,
+        rule: &RoutingRule,
+        edited: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(existing) = conflicting_rule(&self.rules, rule, edited) else {
+            return false;
+        };
+        self.rules_status = match existing.rule_type.as_str() {
+            "match" | "final" => "⚠ FINAL 规则已存在".into(),
+            "domain-set" => "⚠ 本组的域名集合已包含相同的匹配规则".into(),
+            _ => format!(
+                "⚠ 本组已存在：{} {} → {}",
+                existing.rule_type, existing.pattern, existing.target
+            ),
+        };
+        cx.notify();
+        true
     }
 
     fn prune_device_rule_groups(&mut self) {
@@ -4844,7 +4886,17 @@ impl AppState {
         });
     }
 
-    fn finish_rule_mutation(&mut self, msg: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_rule_import(&mut self, stats: BatchMergeStats, msg: String, cx: &mut Context<Self>) {
+        if stats.added == 0 && stats.replaced == 0 {
+            self.rules_status = msg;
+            self.schedule_rules_status_clear(cx);
+            cx.notify();
+            return;
+        }
+        self.finish_rule_mutation(&msg, cx);
+    }
+
+    fn finish_rule_mutation(&mut self, msg: &str, cx: &mut Context<Self>) {
         self.prune_device_rule_groups();
         self.rules_status = if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             format!(
@@ -4997,35 +5049,12 @@ impl AppState {
             .unwrap_or(0);
 
         if matches!(rule_type.as_str(), "match" | "final") {
-            if self
-                .rules
-                .iter()
-                .any(|r| r.source.is_empty() && matches!(r.rule_type.as_str(), "match" | "final"))
-            {
-                self.rules_status = "⚠ FINAL 规则已存在".into();
-                cx.notify();
-                return;
+            if self.add_final_rule(group, &target, priority, cx) {
+                self.rule_pattern_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.focus(window, cx);
+                });
             }
-            self.rules.push(RoutingRule {
-                source: String::new(),
-                name: String::new(),
-                group: group.to_string(),
-                rule_type: "match".into(),
-                pattern: "*".into(),
-                target: target.trim().to_string(),
-                enabled: true,
-                priority,
-            });
-            self.rules_collapsed_groups.remove(group);
-            self.rule_pattern_input.update(cx, |state, cx| {
-                state.set_value("", window, cx);
-                state.focus(window, cx);
-            });
-            self.finish_rule_mutation(
-                sockrocket_gui::i18n::t("rules.status.added_match"),
-                window,
-                cx,
-            );
             return;
         }
 
@@ -5046,16 +5075,7 @@ impl AppState {
         };
         new_rule.priority = priority;
 
-        if let Some(existing) = self.rules.iter().find(|r| {
-            r.rule_type == new_rule.rule_type
-                && r.pattern == new_rule.pattern
-                && r.source == new_rule.source
-        }) {
-            self.rules_status = format!(
-                "⚠ 已存在：{} {} → {}",
-                existing.rule_type, existing.pattern, existing.target
-            );
-            cx.notify();
+        if self.reject_rule_conflict(&new_rule, None, cx) {
             return;
         }
 
@@ -5071,7 +5091,7 @@ impl AppState {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
-        self.finish_rule_mutation(&format!("✓ 已添加 {shown}"), window, cx);
+        self.finish_rule_mutation(&format!("✓ 已添加 {shown}"), cx);
     }
 
     pub(crate) fn cancel_edit_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5156,34 +5176,28 @@ impl AppState {
         for r in &mut incoming {
             r.group = group.clone();
         }
-        let has_match = incoming
-            .iter()
-            .any(|r| r.source.is_empty() && matches!(r.rule_type.as_str(), "match" | "final"));
-        if has_match
-            && self.rules.iter().any(|r| {
-                !same_rule_group(&r.group, &group)
-                    && matches!(r.rule_type.as_str(), "match" | "final")
-            })
-        {
+        if conflicting_final_groups(&self.rules, &incoming) {
             self.rules_status = "⚠ FINAL 规则已存在".into();
             cx.notify();
             return;
         }
-        let n = incoming.len();
-        let err_n = parsed.errors.len();
-        if let Err(msg) = apply_group_rules(&mut self.rules, &group, incoming) {
-            self.rules_status = format!("✗ {msg}");
-            cx.notify();
-            return;
-        }
+        let total = incoming.len();
+        let n = match replace_rule_group(&mut self.rules, &group, incoming) {
+            Ok(n) => n,
+            Err(msg) => {
+                self.rules_status = format!("✗ {msg}");
+                cx.notify();
+                return;
+            }
+        };
         self.batch_edit_group = None;
         self.clear_rule_pattern_fields(window, cx);
-        let msg = if err_n > 0 {
-            format!("✓ 已保存 {n} 条，{err_n} 行无效")
+        let msg = if n < total {
+            format!("✓ 已保存 {n} 条，跳过重复 {} 条", total - n)
         } else {
             format!("✓ 已保存 {n} 条")
         };
-        self.finish_rule_mutation(&msg, window, cx);
+        self.finish_rule_mutation(&msg, cx);
     }
 
     pub(crate) fn delete_rule(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -5422,21 +5436,7 @@ impl AppState {
             "✓ 「{group_label}」+{} / {n}（跳过 {}）",
             stats.added, stats.skipped
         );
-        self.rules_status = if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
-            format!(
-                "{base}{}",
-                sockrocket_gui::i18n::t("rules.status.restarted")
-            )
-        } else {
-            base
-        };
-        self.pending_persist = false;
-        self.schedule_persist(cx);
-        if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
-            self.restart_proxy_with_current_state(cx);
-        }
-        self.schedule_rules_status_clear(cx);
-        cx.notify();
+        self.finish_rule_import(stats, base, cx);
     }
 
     pub(crate) fn toggle_rule_group_collapsed(&mut self, group: &str, cx: &mut Context<Self>) {

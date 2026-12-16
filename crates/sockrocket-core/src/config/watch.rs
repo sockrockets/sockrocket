@@ -31,9 +31,42 @@ pub fn config_content_hash(content: &str) -> u64 {
     hasher.finish()
 }
 
+/// Runtime revision of the parsed document, including legacy Merlin keys.
+/// The active selection is compared separately against the live outbound.
+/// Subscription timestamps and refresh tokens never affect a running proxy.
+pub fn runtime_config_hash(raw: &serde_yaml::Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut state = std::collections::hash_map::DefaultHasher::new();
+    if let Some(fields) = raw.as_mapping() {
+        for (key, value) in fields {
+            match key.as_str() {
+                Some("active_node") => continue,
+                Some("subscriptions") => {
+                    // Only these fields are used by the runtime traffic catalog.
+                    if let Some(sources) = value.as_sequence() {
+                        for source in sources {
+                            source.get("name").hash(&mut state);
+                            source.get("url").hash(&mut state);
+                        }
+                    }
+                }
+                _ => {
+                    key.hash(&mut state);
+                    value.hash(&mut state);
+                }
+            }
+        }
+    }
+    state.finish()
+}
+
 /// A successfully reloaded config.
 #[derive(Debug, Clone)]
 pub struct ReloadedConfig {
+    /// Exact on-disk revision read by the poller, including metadata.
+    pub content_hash: u64,
+    /// Runtime fields excluding the separately validated active index.
+    pub runtime_hash: u64,
     /// The newly parsed config.
     pub config: AppConfig,
     /// Effective DNS policy, including legacy Merlin fields, parsed from the
@@ -54,7 +87,7 @@ pub enum ConfigWatchEvent {
 }
 
 struct WatcherState {
-    /// Hash of the last accepted (or externally saved) content.
+    /// Hash of the last observed (or externally saved) content.
     content_hash: u64,
     /// The listen settings of the running service; changes against this
     /// baseline are reported as `requires_restart`.
@@ -152,20 +185,21 @@ impl ConfigWatcher {
                 last_stamp = stamp;
                 let hash = config_content_hash(&content);
                 {
-                    let state = task_state.lock().unwrap();
+                    let mut state = task_state.lock().unwrap();
                     if hash == state.content_hash {
                         // Writer's own save, or a content-free touch.
                         continue;
                     }
+                    // Track rejected edits too. Restoring the previous bytes
+                    // must let the UI clear the failed revision.
+                    state.content_hash = hash;
                 }
 
                 match parse_reload(&content) {
-                    Ok((config, dns_settings)) => {
+                    Ok((config, dns_settings, runtime_hash)) => {
                         let requires_restart = {
-                            let mut state = task_state.lock().unwrap();
-                            state.content_hash = hash;
-                            let baseline = state.restart_baseline.clone();
-                            restart_fields(&baseline, &config)
+                            let state = task_state.lock().unwrap();
+                            restart_fields(&state.restart_baseline, &config)
                         };
                         tracing::info!(
                             "config file changed, reloaded (requires restart: {:?})",
@@ -173,6 +207,8 @@ impl ConfigWatcher {
                         );
                         let _ = events_tx
                             .send(ConfigWatchEvent::Reloaded(Box::new(ReloadedConfig {
+                                content_hash: hash,
+                                runtime_hash,
                                 config,
                                 dns_settings,
                                 requires_restart,
@@ -251,11 +287,12 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     })
 }
 
-fn parse_reload(content: &str) -> anyhow::Result<(AppConfig, super::dns::DnsSettings)> {
+fn parse_reload(content: &str) -> anyhow::Result<(AppConfig, super::dns::DnsSettings, u64)> {
     let raw = super::storage::parse_yaml_document(content)?;
     let dns_settings = super::dns::DnsSettings::from_yaml(&raw)?;
+    let runtime_hash = runtime_config_hash(&raw);
     let config = AppConfig::from_yaml_value(raw)?;
-    Ok((config, dns_settings))
+    Ok((config, dns_settings, runtime_hash))
 }
 
 /// Compare the restart-relevant listen fields against the running baseline.
@@ -341,6 +378,27 @@ mod tests {
     }
 
     #[test]
+    fn runtime_revision_excludes_failover_and_refresh_bookkeeping_only() {
+        let mut raw: serde_yaml::Value = serde_yaml::from_str(
+            "active_node: 0\nsubscriptions: [{name: A, url: https://a.invalid}]\nrules: []\n",
+        )
+        .unwrap();
+        let baseline = runtime_config_hash(&raw);
+        raw["active_node"] = 1u64.into();
+        raw["subscriptions"][0]["last_updated"] = 123u64.into();
+        raw["subscriptions"][0]["refresh_revision"] = "new".into();
+        assert_eq!(runtime_config_hash(&raw), baseline);
+        raw["subscriptions"][0]["name"] = "B".into();
+        assert_ne!(runtime_config_hash(&raw), baseline);
+        raw["subscriptions"][0]["name"] = "A".into();
+        raw["dns_direct_server"] = "1.1.1.1".into();
+        assert_ne!(runtime_config_hash(&raw), baseline);
+        raw.as_mapping_mut().unwrap().remove("dns_direct_server");
+        raw["rules"] = serde_yaml::from_str("[{pattern: example.test}]").unwrap();
+        assert_ne!(runtime_config_hash(&raw), baseline);
+    }
+
+    #[test]
     fn reload_captures_legacy_dns_and_nodes_from_one_revision() {
         let mut config = AppConfig::default();
         config.nodes.push(node("revision-a"));
@@ -348,13 +406,13 @@ mod tests {
             "{}\ndns_direct_server: 9.9.9.9\n",
             serde_yaml::to_string(&config).unwrap()
         );
-        let (snapshot, dns) = parse_reload(&content).unwrap();
+        let (snapshot, dns, _) = parse_reload(&content).unwrap();
         config.nodes[0].name = "revision-b".into();
         let next = format!(
             "{}\ndns_direct_server: 1.1.1.1\n",
             serde_yaml::to_string(&config).unwrap()
         );
-        let (_, next_dns) = parse_reload(&next).unwrap();
+        let (_, next_dns, _) = parse_reload(&next).unwrap();
         assert_eq!(snapshot.nodes[0].name, "revision-a");
         assert_eq!(dns.direct_servers, vec!["udp://9.9.9.9:53"]);
         assert_eq!(next_dns.direct_servers, vec!["udp://1.1.1.1:53"]);
@@ -366,7 +424,8 @@ mod tests {
         let legacy = "\ndns_direct_server: invalid\n";
         assert!(parse_reload(&(serde_yaml::to_string(&config).unwrap() + legacy)).is_err());
         config.dns = Some(super::super::dns::DnsSettings::default());
-        let (_, dns) = parse_reload(&(serde_yaml::to_string(&config).unwrap() + legacy)).unwrap();
+        let (_, dns, _) =
+            parse_reload(&(serde_yaml::to_string(&config).unwrap() + legacy)).unwrap();
         assert_eq!(dns, config.dns.unwrap());
     }
 
@@ -394,6 +453,10 @@ mod tests {
         match event {
             ConfigWatchEvent::Reloaded(reloaded) => {
                 assert_eq!(reloaded.config.nodes.len(), 1);
+                assert_eq!(
+                    reloaded.content_hash,
+                    config_content_hash(&std::fs::read_to_string(&path).unwrap())
+                );
                 assert!(reloaded.requires_restart.is_empty());
             }
             other => panic!("expected Reloaded, got {:?}", other),
@@ -422,6 +485,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(event, ConfigWatchEvent::ParseError(_)));
+
+        // 4. Reverting the broken edit restores the exact last good revision.
+        let restored_hash = write_config(&path, &config);
+        let event = tokio::time::timeout(Duration::from_secs(10), watcher.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, ConfigWatchEvent::Reloaded(r) if r.content_hash == restored_hash));
 
         watcher.shutdown();
         let _ = std::fs::remove_file(&path);

@@ -15,8 +15,8 @@ mod listener;
 mod policy_tests;
 #[cfg(test)]
 mod wire_dedup_tests;
-pub use listener::check_listener as check_dns_listener;
 pub(crate) use listener::serve_tcp_dns_client;
+pub use listener::{check_listener as check_dns_listener, probe_listener as probe_dns_listener};
 mod ech;
 mod runtime;
 pub(crate) use ech::resolve_ech;
@@ -49,7 +49,7 @@ use crate::proxy::connector::{BoxProxyStream, SharedOutbound, connect_upstream};
 use crate::proxy::routing::TunFamily;
 use crate::router::GeoIpDb;
 
-use self::fakeip::FakeIpPool;
+use self::fakeip::{ANSWER_TTL, FakeIpPool};
 
 /// A configured route that DNS can recognize before a LAN client connects.
 #[derive(Debug, Clone)]
@@ -877,14 +877,14 @@ impl DnsResolver {
                     self.record_real_answers(domain, pool, &addresses, answer.ttl, false);
                     addresses
                 } else {
-                    vec![IpAddr::V6(pool.allocate_v6(domain))]
+                    vec![IpAddr::V6(pool.allocate_v6(domain)?)]
                 });
             }
             if self.geoip.is_some() {
                 return self.resolve_primary_fakeip_or_cn(domain, qtype, pool).await;
             }
             if qtype == QTYPE_A {
-                return Ok(vec![IpAddr::V4(pool.allocate(domain))]);
+                return Ok(vec![IpAddr::V4(pool.allocate(domain)?)]);
             }
             // AAAA (and every other type): NODATA under pure fake-IP mode.
             return Ok(Vec::new());
@@ -969,16 +969,12 @@ impl DnsResolver {
             self.record_real_answers(domain, pool, &answer.addresses, answer.ttl, false);
             return Ok(answer.addresses);
         }
-        Ok(Self::answer_fakeip(pool, domain, qtype))
-    }
-
-    fn answer_fakeip(pool: &FakeIpPool, domain: &str, qtype: u16) -> Vec<IpAddr> {
-        if qtype == QTYPE_A {
-            vec![IpAddr::V4(pool.allocate(domain))]
+        // NODATA for AAAA so dual-stack clients use the fake A answer.
+        Ok(if qtype == QTYPE_A {
+            vec![IpAddr::V4(pool.allocate(domain)?)]
         } else {
-            // NODATA for AAAA so dual-stack clients use the fake A answer.
             Vec::new()
-        }
+        })
     }
 
     fn ips_are_cn(&self, addrs: &[IpAddr]) -> bool {
@@ -1464,7 +1460,11 @@ async fn answer_wire(resolver: &DnsResolver, query: &[u8]) -> Result<Vec<u8>> {
             resolver.record_real_answers(&domain, pool, &addresses, ttl, false);
             return Ok(reply);
         }
-        return build_dns_response_with_ttl(query, &[IpAddr::V6(pool.allocate_v6(&domain))], 5);
+        return build_dns_response_with_ttl(
+            query,
+            &[IpAddr::V6(pool.allocate_v6(&domain)?)],
+            ANSWER_TTL,
+        );
     }
     // HTTPS/SVCB hints carry real addresses; a browser that dials them skips
     // the Fake-IP and with it domain routing.
@@ -1512,9 +1512,9 @@ async fn answer_wire(resolver: &DnsResolver, query: &[u8]) -> Result<Vec<u8>> {
     let fake = if addresses.is_empty() || qtype != 1 {
         vec![]
     } else {
-        vec![IpAddr::V4(pool.allocate(&domain))]
+        vec![IpAddr::V4(pool.allocate(&domain)?)]
     };
-    build_dns_response_with_ttl(query, &fake, 5)
+    build_dns_response_with_ttl(query, &fake, ANSWER_TTL)
 }
 
 /// Serve DNS over UDP on `bind_addr:port` until `shutdown` fires.
@@ -1559,6 +1559,7 @@ async fn serve_dns_socket(
 ) -> Result<()> {
     let socket = Arc::new(socket);
     let mut queries = tokio::task::JoinSet::new();
+    let local_probe = listener::local_probe();
     let mut buf = [0u8; 65535];
 
     loop {
@@ -1575,6 +1576,11 @@ async fn serve_dns_socket(
             .as_ref()
             .is_some_and(|open| !open.load(std::sync::atomic::Ordering::Relaxed))
         {
+            continue;
+        }
+        if peer.ip().is_loopback() && buf[2..n] == local_probe[2..] {
+            let response = build_dns_error_response(&buf[..n], 3);
+            let _ = socket.send_to(&response, peer).await;
             continue;
         }
         // Upstream timeouts must not turn a LAN DNS burst into an

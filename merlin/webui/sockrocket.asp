@@ -666,7 +666,7 @@ body.bg {min-width:0!important}
             <div id="sr-rule-import-panel" hidden>
               <div class="fg"><label for="sr-rule-import-url">规则列表链接</label><input type="url" id="sr-rule-import-url" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="https://example.com/rules.list"></div>
               <div class="toolbar" style="margin-top:8px"><button type="button" class="btn btn-accent" id="sr-rule-import-fetch" onclick="fetchRuleList()">读取并预览</button><span class="hint" id="sr-rule-import-state" role="status" aria-live="polite"></span></div>
-              <p class="hint">支持文本、Clash YAML（rules、payload 或列表）和 Mihomo MRS（域名、IP 网段）直链。未指定出口或策略名无法识别时，使用下方所选出口。预览会列出跳过的类型和数量。确认后追加到当前组，重复规则跳过，不自动更新。</p>
+              <p class="hint">支持文本、Clash YAML（rules、payload 或列表）和 Mihomo MRS（域名、IP 网段）直链。未指定出口或策略名无法识别时，使用下方所选出口。预览会列出跳过的类型和数量。确认后追加到当前组，跳过组内重复规则，不自动更新。</p>
             </div>
           <div class="form-grid adaptive-form" id="sr-rule-default-fields">
             <div class="fg"><label for="sr-rule-type">类型</label>
@@ -688,7 +688,7 @@ body.bg {min-width:0!important}
             </div>
             <div class="fg"><label for="sr-rule-source">设备来源 IP / 网段</label><input type="text" id="sr-rule-source" placeholder="留空作为组内规则" autocomplete="off"><span class="hint">设备组可填 CIDR。IPv6 双栈生效时，可使用 IPv6 来源；同一设备已关联的 IPv6 地址可在设备规则中查看。</span></div>
             <div class="fg"><label for="sr-rule-priority">优先级</label><input type="number" id="sr-rule-priority" value="0" step="1" min="-2147483648" max="2147483647" placeholder="留空保留现有值"></div>
-            <div class="fg"><label>重复规则</label>
+            <div class="fg"><label for="sr-rule-dup">组内重复规则</label>
               <select id="sr-rule-dup">
                 <option value="skip">跳过</option>
                 <option value="replace">替换</option>
@@ -713,7 +713,7 @@ body.bg {min-width:0!important}
           </div>
           </div>
           </div>
-<section hidden class="rule-inline-editor" id="sr-rule-edit-panel" aria-labelledby="sr-rule-edit-title"><h3 id="sr-rule-edit-title">编辑规则</h3><p class="hint">可直接修改优先级，数字越大越先匹配。运行中的服务会重启以应用规则。</p><div class="form-grid"><div class="fg"><label for="sr-edit-rule-group">分组</label><input type="text" id="sr-edit-rule-group" list="sr-rule-group-list"></div><div class="fg"><label for="sr-edit-rule-type">类型</label><select id="sr-edit-rule-type" onchange="editRuleTypeChanged()"><option value="domain">完整域名</option><option value="domain-suffix">域名后缀</option><option value="domain-keyword">域名关键词</option><option value="domain-wildcard">域名通配符</option><option value="domain-pattern">域名分段匹配</option><option value="domain-set">域名集合</option><option value="ip-cidr">IP 网段</option><option value="geoip">地区</option><option value="dst-port">端口</option></select></div><div class="fg"><label for="sr-edit-rule-pattern">匹配内容</label><input type="text" id="sr-edit-rule-pattern" spellcheck="false"></div><div class="fg"><label for="sr-edit-rule-source">设备来源 IP / 网段</label><input id="sr-edit-rule-source" type="text" placeholder="留空作为组内规则" autocomplete="off"></div><div class="fg"><label for="sr-edit-rule-priority">优先级（数字越大越先匹配）</label><input type="number" id="sr-edit-rule-priority" step="1" min="-2147483648" max="2147483647"></div><div class="fg"><label for="sr-edit-rule-target">处理方式</label><select id="sr-edit-rule-target"><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select></div></div><label><input type="checkbox" id="sr-edit-rule-enabled"> 启用此规则</label><div class="dialog-actions"><button class="btn" onclick="cancelRuleEditor()">取消</button><button class="btn btn-accent" id="sr-rule-edit-save" onclick="saveRuleEdit()">保存修改</button></div></section>
+<section hidden class="rule-inline-editor" id="sr-rule-edit-panel" aria-labelledby="sr-rule-edit-title"><h3 id="sr-rule-edit-title">编辑规则</h3><p class="hint">可直接修改优先级，数字越大越先匹配。保存后热加载，新连接使用更新后的规则。</p><div class="form-grid"><div class="fg"><label for="sr-edit-rule-group">分组</label><input type="text" id="sr-edit-rule-group" list="sr-rule-group-list"></div><div class="fg"><label for="sr-edit-rule-type">类型</label><select id="sr-edit-rule-type" onchange="editRuleTypeChanged()"><option value="domain">完整域名</option><option value="domain-suffix">域名后缀</option><option value="domain-keyword">域名关键词</option><option value="domain-wildcard">域名通配符</option><option value="domain-pattern">域名分段匹配</option><option value="domain-set">域名集合</option><option value="ip-cidr">IP 网段</option><option value="geoip">地区</option><option value="dst-port">端口</option></select></div><div class="fg"><label for="sr-edit-rule-pattern">匹配内容</label><input type="text" id="sr-edit-rule-pattern" spellcheck="false"></div><div class="fg"><label for="sr-edit-rule-source">设备来源 IP / 网段</label><input id="sr-edit-rule-source" type="text" placeholder="留空作为组内规则" autocomplete="off"></div><div class="fg"><label for="sr-edit-rule-priority">优先级（数字越大越先匹配）</label><input type="number" id="sr-edit-rule-priority" step="1" min="-2147483648" max="2147483647"></div><div class="fg"><label for="sr-edit-rule-target">处理方式</label><select id="sr-edit-rule-target"><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select></div></div><label><input type="checkbox" id="sr-edit-rule-enabled"> 启用此规则</label><div class="dialog-actions"><button class="btn" onclick="cancelRuleEditor()">取消</button><button class="btn btn-accent" id="sr-rule-edit-save" onclick="saveRuleEdit()">保存修改</button></div></section>
           <div id="sr-rule-list-panel">
           <input type="text" id="sr-rule-search" autocomplete="off" spellcheck="false" aria-label="搜索规则" placeholder="查找组内规则（域名、IP 或名称）" oninput="renderRules()">
           <details id="sr-rule-filter-panel"><summary>更多筛选</summary><div class="rule-filters"><select id="sr-rule-filter-target" aria-label="筛选处理方式" onchange="renderRules()"><option value="">全部处理方式</option><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select><select id="sr-rule-filter-scope" aria-label="筛选规则来源" onchange="renderRules()"><option value="">全部来源</option><option value="global">全局规则</option><option value="device">设备专属规则</option></select><select id="sr-rule-filter-state" aria-label="筛选状态" onchange="renderRules()"><option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select></div><button class="btn btn-sm" onclick="changeRuleGroup(RULE_SELECTED_GROUP)">清除筛选</button></details><p class="hint" id="sr-rule-count" aria-live="polite"></p>
@@ -1665,7 +1665,7 @@ function renderChrome() {
     ? '代理出口连接失败，请检查节点；不会因此自动转为直连' : watchdog.outbound_ok === true
     ? '最近检查通过 · ' + Math.round(watchdog.age_secs || 0) + ' 秒前' : age >= 0 && age < 120
     ? '最近检查通过 · ' + Math.round(age) + ' 秒前' : '正在检查代理出口，连通性尚未确认';
-  var applyLabels = {applied:'已生效',validating:'正在校验',rejected:'更新被拒绝，沿用原配置',restart_required:'部分设置待重启',policy_pending:'正在应用网络规则',policy_failed:'网络规则应用失败'};
+  var applyLabels = {pending:'已保存，等待代理加载',applied:'已生效',validating:'正在校验',rejected:'更新被拒绝，沿用原配置',restart_required:'部分设置待重启',policy_pending:'正在应用网络规则',policy_failed:'网络规则应用失败'};
   srElement('config-apply').textContent = !SR_STATE.statusKnown ? '状态未知' : !running ? '待启动' : applyLabels[(probe.config_apply || {}).state] || '待确认';
   var runtime = probe.runtime || {}, tun = runtime.tun || {};
   var active = tun.running && typeof tun.active === 'number' ? tun.active : runtime.active_connections;
@@ -2068,20 +2068,25 @@ function setNode(i) {
   }, complete);
 }
 function testNode(i) {
-  if (!SR_STATE.nodes[i]) return;
-  var key = nodeViewKey(SR_STATE.nodes[i]);
+  var key = SR_STATE.nodes[i] && SR_STATE.nodes[i].test_id;
+  if (!key) { srShowMsg('请刷新节点列表后再测速。', 'err'); return; }
   var el = srElement('lat-' + i);
   if (el) el.textContent = '…';
-  // Per-node buttons use the same protocol-aware probe as the quick batch.
+  // Both the selected row and the returned measurement must belong to this node.
   function finish(d) {
-    if (!SR_STATE.nodes[i] || nodeViewKey(SR_STATE.nodes[i]) !== key) return;
-    SR_STATE.lat[i] = d && d.ok && d.latency >= 0 ? d.latency : -1;
-    SR_STATE.nodes[i].probeFailure = d && d.failure;
+    if (!SR_STATE.nodes[i] || SR_STATE.nodes[i].test_id !== key) return;
+    if (!d || d.test_id !== key) {
+      renderNodes();
+      srShowMsg(d && d.msg || '节点列表已变化，请刷新后重新测速。', 'err');
+      return;
+    }
+    SR_STATE.lat[i] = d.ok && d.latency >= 0 ? d.latency : -1;
+    SR_STATE.nodes[i].probeFailure = d.failure;
     saveSpeedTests();
     renderNodes();
     renderChrome();
   }
-  srApi('speedtest_node', { index: i }, finish, function () { renderNodes(); }, 60000);
+  srApi('speedtest_node', { index: i, expected_id: key }, finish, function () { renderNodes(); }, 60000);
 }
 var speedTestPollPending = false;
 var speedTestPollTimer = null;
@@ -3887,10 +3892,10 @@ function refreshRuleGroupList(rules) {
   });
   dl.innerHTML = opts.join('');
 }
-function ruleRowHtml(r, position, ordered) {
+function ruleRowHtml(r, position, ordered, visible) {
   var dim = r.enabled === false ? ' style="opacity:.6"' : '';
-  var all = ordered || orderedRules(SR_STATE.ruleRows || []), pos = position === undefined ? all.indexOf(r) : position;
-  function edge(dir) { var next = all[pos + dir]; return !next || rulePhase(next) !== rulePhase(r) ? ' disabled' : ''; }
+  var all = ordered || orderedRules(ruleGroupMembers((r.group||'').trim())), pos = position === undefined ? all.indexOf(r) : position;
+  function edge(dir) { var next = all[pos + dir]; return !next || rulePhase(next) !== rulePhase(r) || (visible && !visible.has(next.index)) ? ' disabled' : ''; }
   return '<div class="row rule-row"' + dim + '><div class="rule-main">' +
     '<span class="badge acc">' + srEsc(RULE_TYPE_LABEL[r.rule_type] || r.rule_type) + '</span> ' +
     '<span class="badge">' + srEsc(RULE_TARGET_LABEL[r.target] || r.target) + '</span>' +
@@ -3898,8 +3903,8 @@ function ruleRowHtml(r, position, ordered) {
     '<span class="rule-meta">' + (r.enabled === false ? '已停用' : '') + '</span></div>' +
     '<div class="rule-actions"><button class="btn btn-sm" onclick="editRule(' + Number(r.index) + ')">编辑</button>' +
     '<details><summary>更多</summary><div class="toolbar"><button class="btn btn-sm" onclick="inspectRule(' + Number(r.index) + ')">详情</button>' +
-    '<button class="btn btn-sm" onclick="moveRule(' + Number(r.index) + ',-1)" aria-label="上移规则"' + edge(-1) + '>↑</button>' +
-    '<button class="btn btn-sm" onclick="moveRule(' + Number(r.index) + ',1)" aria-label="下移规则"' + edge(1) + '>↓</button>' +
+    '<button class="btn btn-sm" onclick="moveRule(' + Number(r.index) + ',-1)" aria-label="组内上移规则"' + edge(-1) + '>↑</button>' +
+    '<button class="btn btn-sm" onclick="moveRule(' + Number(r.index) + ',1)" aria-label="组内下移规则"' + edge(1) + '>↓</button>' +
     '<button class="btn btn-danger btn-sm" onclick="delRule(' + Number(r.index) + ')">删除</button></div></details></div></div>';
 }
 var rulePending = false;
@@ -3968,11 +3973,10 @@ function changeRulePage(dir) { RULE_PAGE += dir; renderRules(false); }
 function renderRules(resetPage) {
   syncRuleWorkspace();renderRuleFlow();
   if(resetPage!==false)RULE_PAGE=0;
-  var el=srElement('rule-list'),members=ruleGroupMembers(RULE_SELECTED_GROUP),sorted=orderedRules(SR_STATE.ruleRows||[]),positions=Object.create(null);
+  var el=srElement('rule-list'),members=ruleGroupMembers(RULE_SELECTED_GROUP),sorted=orderedRules(members),positions=Object.create(null);
   sorted.forEach(function(r,i){positions[r.index]=i;});
   var query=srElement('rule-search').value.trim().toLowerCase(),target=srElement('rule-filter-target').value,state=srElement('rule-filter-state').value,scope=srElement('rule-filter-scope').value;
-  var rules=sorted.filter(function(r){return !isFinalRule(r) && (r.group||'').trim()===RULE_SELECTED_GROUP &&
-    (!scope || (scope==='global' ? !r.source : !!r.source)) &&
+  var rules=sorted.filter(function(r){return (!scope || (scope==='global' ? !r.source : !!r.source)) &&
     (!query || query===(RULE_SELECTED_GROUP||'').toLowerCase() || [r.pattern,r.source,r.name,RULE_TYPE_LABEL[r.rule_type]].join(' ').toLowerCase().indexOf(query)>=0) &&
     (!target || r.target===target) && (!state || (state==='disabled'?r.enabled===false:r.enabled!==false));});
   srElement('rule-count').hidden=!(query || target || scope || state || rulePending || RULE_READ_PENDING || RULE_FLOW_ERROR);
@@ -3981,9 +3985,10 @@ function renderRules(resetPage) {
   srElement('rule-pager').hidden=rules.length<=RULE_PAGE_SIZE;
   srElement('rule-page-label').textContent='第 '+(RULE_PAGE+1)+' / '+pages+' 页 · 每页最多 '+RULE_PAGE_SIZE+' 条';
   srElement('rule-page-prev').disabled=RULE_PAGE===0;srElement('rule-page-next').disabled=RULE_PAGE===pages-1;
+  var visible = new Set(rules.map(function(r){return r.index;}));
   rules=rules.slice(RULE_PAGE*RULE_PAGE_SIZE,(RULE_PAGE+1)*RULE_PAGE_SIZE);
   var phase=-1,labels=['设备目的规则','组内或未分组目的规则','设备兜底（内置国内 / 局域网分组之后）','全局设备兜底'];
-  el.innerHTML=rules.length?rules.map(function(r){var next=rulePhase(r),head=next!==phase?'<div class="rule-phase">'+labels[next]+'</div>':'';phase=next;return head+ruleRowHtml(r,positions[r.index],sorted);}).join(''):'<div class="hint">'+(members.length?'没有匹配的规则，请调整筛选条件。':RULE_SELECTED_GROUP===null?'暂无规则组。':'本组还没有规则，点击「添加规则」开始。')+'</div>';
+  el.innerHTML=rules.length?rules.map(function(r){var next=rulePhase(r),head=next!==phase?'<div class="rule-phase">'+labels[next]+'</div>':'';phase=next;return head+ruleRowHtml(r,positions[r.index],sorted,visible);}).join(''):'<div class="hint">'+(members.length?'没有匹配的规则，请调整筛选条件。':RULE_SELECTED_GROUP===null?'暂无规则组。':'本组还没有规则，点击「添加规则」开始。')+'</div>';
   if(ruleWorkspaceLocked()){if(el.querySelectorAll)Array.prototype.forEach.call(el.querySelectorAll('.rule-actions button'),function(button){button.disabled=true;});}
 }
 
@@ -4146,14 +4151,18 @@ function showRulePreview(bulk,text,pastedPreview,cache) {
     return '域名集合（'+members.length+' 个域名） '+members.slice(0,2).join('、')+(members.length>2?' 等':'')+' → '+target;
   });
   srElement('rule-preview-text').textContent = display || 'MATCH,' + srElement('rule-target').value.toUpperCase();
-  srElement('rule-preview-summary').textContent = '分组：' + (srElement('rule-group').value.trim() || '未分组') + (RULE_EDIT_GROUP !== null ? '。这会替换整个分组，并将其集中到首次出现的位置；未修改规则的启用状态和优先级会保留。' : '。类型：' + (pastedPreview ? 'Clash 规则' : RULE_IMPORT_MODE ? '链接规则，以每行类型与出口为准' : RULE_TYPE_LABEL[srElement('rule-type').value] || '混合') + '；默认处理：' + (RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value) + (RULE_IMPORT_MODE ? '。' : '。现有规则按所选重复处理方式保留或替换。'));
+  srElement('rule-preview-summary').textContent = '分组：' + (srElement('rule-group').value.trim() || '未分组') + (RULE_EDIT_GROUP !== null ? '。这会替换整个分组，并将其集中到首次出现的位置；未修改规则的启用状态和优先级会保留。' : '。类型：' + (pastedPreview ? 'Clash 规则' : RULE_IMPORT_MODE ? '链接规则，以每行类型与出口为准' : RULE_TYPE_LABEL[srElement('rule-type').value] || '混合') + '；默认处理：' + (RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value) + '。');
   srElement('rule-preview-summary').textContent += ' 优先级：'+(readRulePriority('rule-priority') === null ? (RULE_EDIT_GROUP !== null ? '保留原值，新规则沿用分组优先级' : '保留原值，新规则为 0') : readRulePriority('rule-priority'))+'（数字越大越先匹配）。';
   srElement('rule-preview-summary').textContent += ' 来源：'+(RULE_EDIT_GROUP !== null ? '保留每行 SOURCE 或原分组来源' : srElement('rule-source').value.trim() || (RULE_IMPORT_MODE?'由组绑定决定':'按组绑定、规则来源或兜底设置生效'))+'。';
   if (RULE_EDIT_GROUP !== null) srElement('rule-preview-summary').textContent += ' 未填写 ACTION 的行默认处理：'+(RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value)+'。';
-  if(RULE_IMPORT_MODE)srElement('rule-preview-summary').textContent+=' 本次追加到当前组；当前组内同类型、匹配内容和来源的已有规则跳过，不替换现有规则。';
+  if (bulk) {
+    var duplicates = RULE_EDIT_GROUP !== null ? '整组编辑时保留第一条' :
+      RULE_IMPORT_MODE || srElement('rule-dup').value !== 'replace' ? '跳过组内已有规则' : '仅替换组内有变化的规则';
+    srElement('rule-preview-summary').textContent += ' 同组内来源、类型和匹配内容相同才算重复，' + duplicates + '。其他组的相同规则会保留。';
+  }
   if(pastedPreview)srElement('rule-preview-summary').textContent+=' 共 '+Number(pastedPreview.count)+' 条可导入规则。'+skippedRuleMessage(pastedPreview);
   else if(RULE_IMPORT_MODE)srElement('rule-preview-summary').textContent+=ruleImportSkipped;
-  srElement('rule-preview-effect').textContent = bulk ? '保存后热加载，新连接使用更新后的规则。' : '运行中的服务会重启以应用规则，可能短暂影响连接。';
+  srElement('rule-preview-effect').textContent = '保存后热加载，新连接使用更新后的规则。';
   srElement('rule-preview-dialog').showModal();
 }
 function applyRulePreview() {
@@ -4263,7 +4272,7 @@ function ruleIndexRequest(i, extra) {
   return Object.assign({index:i,expected:expected},extra || {});
 }
 function moveRule(i, dir) {
-  var request=ruleIndexRequest(i,{dir:dir});if(!request)return;
+  var request=ruleIndexRequest(i,{dir:dir,revision:RULE_RULE_REVISION});if(!request)return;
   ruleApi('move_rule', request, function (d) {
     toastResp(d);
   });

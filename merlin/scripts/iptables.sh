@@ -1124,7 +1124,7 @@ do_start() {
         err "TUN route setup failed — LAN marking remains disabled"
         return 1
     fi
-    if ! ip rule show 2>/dev/null | grep -Eq "fwmark ${TUN_MARK}(/0xffffffff)? .*lookup ${SOCKROCKET_RT_TABLE}([[:space:]]|$)"; then
+    if ! tun_policy_installed; then
         if ! ip rule add fwmark "$TUN_MARK" table "$SOCKROCKET_RT_TABLE"; then
             flush_chains
             err "TUN policy rule setup failed — LAN marking remains disabled"
@@ -1309,26 +1309,47 @@ do_status() {
     iptables -t mangle -L "$MANGLE_CHAIN" -n --line-numbers 2>/dev/null || echo "(not active)"
 }
 
+tun_policy_installed() {
+    ip rule show 2>/dev/null | grep -Eq "fwmark ${TUN_MARK}(/0xffffffff)? .*lookup ${SOCKROCKET_RT_TABLE}([[:space:]]|$)"
+}
+
 do_verify() {
-    local errors=0 TUN_DEV
-    TUN_DEV=$(detect_tun_dev)
-    iptables -t mangle -L SOCKROCKET_MANGLE -n 2>/dev/null | grep -q "MARK" || {
-        err "SOCKROCKET_MANGLE chain missing or has no MARK rules"
-        errors=$((errors + 1))
-    }
-    iptables -t mangle -C PREROUTING -j SOCKROCKET_MANGLE 2>/dev/null || {
+    local errors=0 TUN_DEV proto
+    TUN_DEV=$(detect_tun_dev) || { err "TUN device missing"; return 1; }
+    load_lan_scope || { err "Primary LAN unavailable"; return 1; }
+    for proto in tcp udp; do
+        iptables -t mangle -C "$MANGLE_CHAIN" -i "$LAN_IFACE" -s "$LAN_SUBNET" -p "$proto" \
+            -j MARK --set-mark "$TUN_MARK" 2>/dev/null || {
+            err "LAN $proto MARK rule missing"
+            errors=$((errors + 1))
+        }
+    done
+    iptables -t mangle -C PREROUTING -j "$MANGLE_CHAIN" 2>/dev/null || {
         err "SOCKROCKET_MANGLE jump not in PREROUTING chain"
         errors=$((errors + 1))
     }
-    ip rule 2>/dev/null | grep -q "fwmark $TUN_MARK" || {
-        err "ip rule for fwmark $TUN_MARK missing"
+    tun_policy_installed || {
+        err "ip rule for fwmark $TUN_MARK table $SOCKROCKET_RT_TABLE missing"
         errors=$((errors + 1))
     }
-    # Check the return route as well as the marked outbound route.
-    ip route show 2>/dev/null | grep -Eq "^198.18.0.0/16 dev $TUN_DEV( |$)" || {
+    ip route show table "$SOCKROCKET_RT_TABLE" 2>/dev/null | grep -Eq "^default dev $TUN_DEV( |$)" || {
+        err "Marked default route to TUN missing"
+        errors=$((errors + 1))
+    }
+    iptables -C FORWARD -i "$TUN_DEV" -j ACCEPT 2>/dev/null || {
+        err "TUN return-path forwarding missing"
+        errors=$((errors + 1))
+    }
+    ip route show 2>/dev/null | grep -Eq "^198[.]18[.]0[.]0/16 dev $TUN_DEV( |$)" || {
         err "Fake-IP reverse route to TUN missing"
         errors=$((errors + 1))
     }
+    # The watchdog retries IPv6 and CN acceleration independently. A pending
+    # upgrade must not take a working IPv4 path down with it.
+    if [ "${1:-}" = ipv4 ]; then
+        [ "$errors" -eq 0 ]
+        return
+    fi
     if [ "$(get_conf cn_ipset_direct)" = "true" ] && [ ! -f "$SOCKROCKET_RUNTIME_DIR/cn_via_tun" ]; then
         cn_flow_installed || {
             err "cn_ipset_direct enabled but $IPSET_NAME bypass rule missing"
@@ -1373,7 +1394,7 @@ case "$1" in
         cn_ipv6 do_ipset_stop
         ;;
     status)  do_status ;;
-    verify)  do_verify ;;
+    verify)  do_verify "${2:-}" ;;
     *)
         echo "Usage: $0 {start|stop|restart|ipv6-apply|ipv6-guard|dns-start|dns-stop|ipset-on|ipset-off|refresh-rule-sources|status|verify}"
         exit 1

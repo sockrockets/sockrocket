@@ -36,6 +36,30 @@ assert.equal(state.lat[0],10);
 assert.ok(renders<=4);
 console.log('PASS: one backend batch, duplicate identities, failures, bounded rendering, reload reattachment');
 
+// A subscription refresh can replace a node before either side observes the new list.
+vm.runInContext(source.slice(source.indexOf('function testNode('), source.indexOf('var speedTestPollPending')), context);
+context.testNode(0);
+let probe = requests.shift();
+assert.equal(probe.action, 'speedtest_node');
+assert.equal(probe.data.expected_id, '0-abc');
+probe.ok({ok:true, test_id:'0-replacement', latency:75});
+assert.equal(state.lat[0], 10, 'a response for another node cannot overwrite an existing score');
+context.testNode(0);
+requests.shift().ok({ok:false, msg:'list changed'});
+assert.equal(state.lat[0], 10, 'a stale selection is not a failed measurement');
+context.testNode(0);
+state.nodes[0] = {test_id:'0-replacement'};
+requests.shift().ok({ok:true, test_id:'0-abc', latency:75});
+assert.equal(state.lat[0], 10, 'the original node was replaced during the probe');
+context.testNode(0);
+requests.shift().ok({ok:true, test_id:'0-replacement', latency:42});
+assert.equal(state.lat[0], 42);
+context.testNode(0);
+requests.shift().ok({ok:false, test_id:'0-replacement', latency:-1, failure:'timeout'});
+assert.equal(state.lat[0], -1);
+assert.equal(state.nodes[0].probeFailure, 'timeout');
+console.log('PASS: single probes check request, current row and response identity');
+
 context.confirm = () => true;
 vm.runInContext(source.slice(source.indexOf('var nodeSwitchPending'), source.indexOf('function testNode(')) +
   source.slice(source.indexOf('function delNode('), source.indexOf('/* ══ Subscriptions')), context);

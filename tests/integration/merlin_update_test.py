@@ -390,6 +390,34 @@ class RecoveryTest(unittest.TestCase):
                     self.assertEqual(os.fstat(holding_old_cli.fileno()).st_ino, old_inode)
                     self.assertFalse(tx.exists())
 
+    def test_concurrent_subscription_commit_cancels_before_backup_and_recovery_hooks(self):
+        for phase in ('--check-config', '--update-config-barrier'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                base = pathlib.Path(tmp)
+                root, pkg, work = [base / name for name in ('root', 'pkg', 'work')]
+                root.mkdir()
+                work.mkdir()
+                (pkg / 'bin').mkdir(parents=True)
+                (root / 'config.yaml').write_text('previous')
+                (root / 'update-recover.sh').write_text('previous recovery')
+                binary = pkg / 'bin/sockrocket-cli'
+                binary.write_text('#!/bin/sh\n'
+                    'if [ "$1" = "--update-config-barrier" ]; then\n'
+                    '    test -d "$SOCKROCKET_DIR/.update-transaction" || exit 8\n'
+                    '    touch "$SOCKROCKET_DIR/barrier"\n'
+                    'fi\n'
+                    'if [ "$1" = "$CHANGE_PHASE" ]; then echo refreshed > "$2"; fi\n')
+                binary.chmod(0o755)
+                result = subprocess.run(['sh', str(WORKER), str(pkg), str(work)],
+                    env={**os.environ, 'SOCKROCKET_DIR': str(root), 'CHANGE_PHASE': phase},
+                    capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('配置在校验后发生变化', result.stderr.decode())
+                self.assertTrue((root / 'barrier').exists())
+                self.assertEqual((root / 'config.yaml').read_text().strip(), 'refreshed')
+                self.assertEqual((root / 'update-recover.sh').read_text(), 'previous recovery')
+                self.assertFalse((root / '.update-transaction').exists())
+
     def test_incompatible_configuration_rejected_before_transaction(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = pathlib.Path(tmp)

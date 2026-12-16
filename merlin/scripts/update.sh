@@ -331,17 +331,28 @@ if [ "$mode" = --check-space ]; then
 fi
 # Compatibility is checked by the candidate itself, before any installed
 # file changes or service interruption. The candidate does not rewrite config.
+require_checked_config() {
+    [ -n "$config_hash" ] && [ "$config_hash" = "$(md5sum "$ROOT/config.yaml" | awk '{print $1}')" ] && return 0
+    trap - EXIT HUP INT TERM
+    echo 'failed: configuration changed; retry' > "$ROOT/update-status"
+    echo '配置在校验后发生变化，已取消升级，请重试' >&2
+    rm -rf "$TX" "$WORK"
+    exit 1
+}
+config_hash=$(md5sum "$ROOT/config.yaml" | awk '{print $1}')
 if ! "$PKG/bin/sockrocket-cli" --check-config "$ROOT/config.yaml" > "$WORK/config-check.log" 2>&1; then
     echo 'failed: configuration incompatible' > "$ROOT/update-status"
     echo '旧配置与新版不兼容；已取消升级，现有配置和程序保持不变' >&2
     exit 1
 fi
-config_hash=$(md5sum "$ROOT/config.yaml" | awk '{print $1}')
 mkdir "$TX" || { rm -rf "$WORK"; exit 1; }
 claim_owner
 echo preparing > "$ROOT/update-status"
 trap 'rm -rf "$TX" "$WORK"; echo "failed: preparation" > "$ROOT/update-status"' EXIT
 "$PKG/bin/sockrocket-cli" --update-config-barrier "$ROOT/config.yaml"
+# A writer already applying its change when the transaction started can
+# finish before this barrier. Keep that change and discard the old check.
+require_checked_config
 trap 'echo "update failed; recovery required" > "$ROOT/update-status"; exit 1' HUP INT TERM
 # Preparation never changes installed files. Failed preparation is safe to discard.
 prepare_snapshot
@@ -381,6 +392,8 @@ rollback() {
     rm -rf "$WORK"
     exit 1
 }
+# Catch external file edits during backup before touching the recovery hooks.
+require_checked_config
 trap rollback EXIT HUP INT TERM
 # Bootstrap is independent of scripts/, which can be interrupted mid-replacement.
 cp "$WORK/worker.sh" "$ROOT/update-recover.sh.new"
@@ -396,14 +409,6 @@ for hook in /jffs/scripts/services-start /koolshare/init.d/S98sockrocket.sh; do
 done
 sync
 
-# A concurrent settings save invalidates the compatibility check.
-[ "$config_hash" = "$(md5sum "$ROOT/config.yaml" | awk '{print $1}')" ] || {
-    trap - EXIT HUP INT TERM
-    echo 'failed: configuration changed; retry' > "$ROOT/update-status"
-    echo '配置在校验后发生变化；取消升级，请重试' >&2
-    rm -rf "$TX" "$WORK"
-    exit 1
-}
 echo stopping > "$TX/stage"
 clear_stale_pids
 sh "$SH" stop

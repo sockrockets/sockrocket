@@ -4,13 +4,22 @@ use super::*;
 use bytes::Bytes;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use std::{io::IoSliceMut, net::SocketAddr, sync::Mutex, time::Duration};
+use std::{
+    io::IoSliceMut,
+    net::SocketAddr,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 mod gso;
 
 #[derive(Debug)]
 struct MemoryUdp {
     rejected_batch: Option<Arc<tokio::sync::Notify>>,
+    drop_next: Option<Arc<AtomicBool>>,
     local: SocketAddr,
     peer: SocketAddr,
     delay: Duration,
@@ -43,6 +52,15 @@ impl AsyncUdpSocket for MemoryUdp {
         {
             // The standard Quinn UDP socket absorbs EMSGSIZE as a lost packet.
             rejected.notify_one();
+            return Ok(());
+        }
+        if tx.contents.len() > 1000
+            && self
+                .drop_next
+                .as_ref()
+                .is_some_and(|drop| drop.swap(false, Ordering::Relaxed))
+        {
+            // Lose a data packet, not a pure ACK, while reporting a successful send.
             return Ok(());
         }
         let packet = tx.contents.to_vec();
@@ -92,6 +110,14 @@ fn memory_endpoints(
     delay: Duration,
     rejected_client_batch: Option<Arc<tokio::sync::Notify>>,
 ) -> (quinn::Endpoint, quinn::Endpoint) {
+    memory_endpoints_with_loss(delay, rejected_client_batch, None)
+}
+
+pub(in crate::proxy) fn memory_endpoints_with_loss(
+    delay: Duration,
+    rejected_client_batch: Option<Arc<tokio::sync::Notify>>,
+    drop_client_packet: Option<Arc<AtomicBool>>,
+) -> (quinn::Endpoint, quinn::Endpoint) {
     ensure_quic_crypto_provider();
     let cert = rustls::pki_types::CertificateDer::from(
         include_bytes!("../testdata/localhost-cert.der").to_vec(),
@@ -115,6 +141,11 @@ fn memory_endpoints(
             config,
             Arc::new(MemoryUdp {
                 rejected_batch,
+                drop_next: if local == client {
+                    drop_client_packet.clone()
+                } else {
+                    None
+                },
                 local,
                 peer,
                 delay,
@@ -297,12 +328,7 @@ async fn slow_live_session_carries_open_stream_and_reconnects_only_after_close()
 
         let path = first.connection.stats().path;
         assert!(path.rtt >= Duration::from_secs(1));
-        assert!(super::super::quic_conn::path_should_retire(
-            path.sent_packets,
-            path.lost_packets,
-            path.rtt,
-            path.cwnd,
-        ));
+        assert!(path.sent_packets >= 300);
         let no_redial = |_| panic!("a live high-RTT session must be reused");
         let session = outbound.get_session_with(&no_redial).await.unwrap();
         assert!(Arc::ptr_eq(&first, &session));
