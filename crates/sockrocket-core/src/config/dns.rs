@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{AppConfig, BuiltinRoute, DeviceRuleGroup, Node, ProxyMode, RoutingRule};
 use crate::dns::{DnsConfig, DnsDomainRoute, DnsGroup, DnsServer};
-use crate::router::MatchRule;
+use crate::router::{DomainSet, MatchRule};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -426,6 +426,10 @@ fn dns_domain_routes(
         .collect();
     let mut prefer_cn = builtin == BuiltinRoute::Direct && device_groups.is_empty();
     let mut domains = Vec::new();
+    // Both DNS checks ask whether *any* route matches. Index ordinary names
+    // together, keeping the two identity policies separate even on overlaps.
+    let mut preserve = DomainSet::default();
+    let mut direct_only = DomainSet::default();
     for rule in rules.iter().filter(|rule| rule.enabled) {
         let scoped = !rule.source.is_empty();
         if scoped {
@@ -452,15 +456,29 @@ fn dns_domain_routes(
         if let Some(selector) =
             MatchRule::compile_domain(&rule.rule_type.to_ascii_lowercase(), &rule.pattern)
         {
-            domains.push(DnsDomainRoute {
-                selector,
-                preserve_identity: scoped
-                    || bound_to_device
-                    || !direct
-                    || builtin != BuiltinRoute::Direct,
-            });
+            let preserve_identity =
+                scoped || bound_to_device || !direct || builtin != BuiltinRoute::Direct;
+            let names = if preserve_identity {
+                &mut preserve
+            } else {
+                &mut direct_only
+            };
+            if let Err(selector) = names.insert_domain(selector) {
+                domains.push(DnsDomainRoute {
+                    selector,
+                    preserve_identity,
+                });
+            }
         } else if !direct {
             prefer_cn = false;
+        }
+    }
+    for (preserve_identity, names) in [(true, preserve), (false, direct_only)] {
+        if !names.is_empty() {
+            domains.push(DnsDomainRoute {
+                selector: MatchRule::DomainSet(names.into()),
+                preserve_identity,
+            });
         }
     }
     (domains, prefer_cn)
@@ -605,6 +623,43 @@ mod tests {
         assert!(dns.excludes_cn_preference("cdn.shared.example"));
         assert!(!dns.requires_domain_fakeip("cdn.shared.example"));
         assert!(!dns.requires_domain_fakeip("elsewhere.example"));
+    }
+
+    #[test]
+    fn large_dns_rule_lists_keep_device_and_global_identity_overrides() {
+        let mut app = AppConfig {
+            rules: serde_yaml::from_str(
+                r#"
+- {rule_type: domain-suffix, pattern: shared.example, target: direct}
+- {rule_type: domain, pattern: auth.shared.example, target: proxy}
+- {rule_type: domain, pattern: tv.shared.example, target: direct, source: 192.0.2.1}
+- {rule_type: domain-suffix, pattern: ..odd.example, target: proxy}
+- {rule_type: domain-set, pattern: 'packed.example|+.cdn.example', target: proxy}
+"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let template = app.rules[0].clone();
+        app.rules.extend((0..5000).map(|i| RoutingRule {
+            pattern: format!("Host{i}.Test."),
+            ..template.clone()
+        }));
+        let dns = DnsSettings::default().resolver_for_app(&app).unwrap();
+        assert!(dns.domain_routes.len() <= 4);
+        assert!(dns.excludes_cn_preference("www.host4999.test"));
+        assert!(!dns.requires_domain_fakeip("www.host4999.test"));
+        for host in [
+            "auth.shared.example",
+            "tv.shared.example",
+            "packed.example",
+            "sub.cdn.example",
+            "odd.example",
+        ] {
+            assert!(dns.requires_domain_fakeip(host), "{host}");
+        }
+        assert!(!dns.requires_domain_fakeip("sub.tv.shared.example"));
+        assert!(!dns.excludes_cn_preference("sub.odd.example"));
     }
 
     #[test]
