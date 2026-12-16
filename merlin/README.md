@@ -14,7 +14,11 @@ Transparent proxy integration for **AsusWRT-Merlin** routers.
 
 在「分流规则」中，可从链接导入 Clash 规则，也可在批量编辑框粘贴 YAML 的 `payload:`、`rules:` 或规则列表。建议只粘贴规则段，避免传输节点密钥。域名列表里的 `+.example.com` 包含根域和所有子域，`.example.com` 只匹配子域，`'*.example.com'` 只匹配一级子域。未指定出口或使用第三方策略名的条目沿用所选出口。请在预览中核对跳过的类型和数量，再确认导入并绑定设备。整组替换遇到跳过项会停止，保留原分组。[更多规则示例](../docs/routing.md#import-a-rule-list-into-a-merlin-rule-group)。
 
+完整域名、域名后缀和 IPv4 / IPv6 网段会自动建立前缀树索引。多台设备可共享同一规则组的索引。原有优先级和匹配顺序不变，导入后可以通过「检查分流」核对出口。详见[大批量规则匹配](../docs/routing.md#matching-large-rule-lists)。
+
 在「节点 → 从配置文件导入节点」选择 UTF-8 编码的 Clash YAML、sing-box JSON 或 Shadowrocket CONF 文件。插件提取文件中定义的节点，按连接参数去重，并显示新增、更新、重复和跳过的数量。Shadowrocket 配置需包含带节点定义的 `[Proxy]` 段。
+
+VLESS 支持 [XHTTP](../docs/protocols.md#vless-over-xhttp)，可使用 VLESS 分享链接或 Clash 配置导入。VMess、VLESS 和 Trojan 支持 [gRPC](../docs/protocols.md#grpc-over-http2)，请核对服务名和 `Tun` / `TunMulti` 模式。VLESS Vision 不能与这两种传输叠加。
 
 AnyTLS、Hysteria2 和 VMess TLS 节点支持 X25519 ECH，可读取内置 ECHConfigList 或通过已配置的引导 DNS 查询 HTTPS 记录。Shadowrocket 的 `[Proxy]` 节点可使用 `ech=true`、查询域名或 Base64 配置。启用 ECH 时使用原生 TLS 1.3 握手；获取配置或协商失败会终止连接。如果服务商为入口域名指定了专用 DNS，请保留包含解析器定义的原始配置。先导入了纯节点文件时，再导入完整的 sing-box JSON 可为匹配的本地节点补齐 DNS，保留节点名称和分组。
 
@@ -144,7 +148,7 @@ AnyTLS accepts `security=tls` and SHA-256 certificate pins through `pcs` or `pin
 
 sing-box TLS settings that cannot yet be enforced, including `certificate_public_key_sha256` (SPKI pins), custom trust certificates, client certificates and version constraints, cause the node to be rejected. They are never silently dropped, including with `insecure=true`. This differs from the supported leaf-certificate pins in URI/Clash imports.
 
-VLESS `xtls-rprx-vision` runs natively over TLS 1.3 or REALITY/TCP, including Vision padding and independent read/write raw-copy transitions. Non-HTTPS UDP uses XUDP through the Vision connection; the standard flow rejects UDP/443 to permit client TCP fallback. Unknown flows and Vision over WebSocket are rejected. The reference interoperability test covers ordinary TCP, TLS 1.3 data transfer, half-close and UDP without changing host routes.
+VLESS `xtls-rprx-vision` runs natively over TLS 1.3 or REALITY/TCP, including Vision padding and independent read/write raw-copy transitions. Non-HTTPS UDP uses XUDP through the Vision connection; the standard flow rejects UDP/443 to permit client TCP fallback. Unknown flows and Vision over WebSocket, gRPC or XHTTP are rejected. VLESS without Vision supports [XHTTP](../docs/protocols.md#vless-over-xhttp) and shares [gRPC](../docs/protocols.md#grpc-over-http2) support with VMess and Trojan. The reference interoperability test covers ordinary TCP, TLS 1.3 data transfer, half-close and UDP without changing host routes.
 
 **Exit**, available at the top of every plugin page, returns to Software Center while the proxy keeps its current state. Use **Stop service** on the Overview page to stop the proxy and run network cleanup; saved subscriptions and rules are preserved.
 
@@ -156,17 +160,11 @@ the installed marker and management API. Stopping or a daemon exit clears it.
 
 ## Per-device routing
 
-In **Routing rules**, set **Device source IP / subnet** to a client's fixed DHCP address, or a CIDR network for a device group. Leave it empty for a global rule. The destination condition still applies: two clients can send the same video domain to different actions (`proxy`, `direct`, or `reject`). A device-scoped final rule applies only to the remaining traffic from that device, after shared destination rules and built-in domestic routing.
+In **Routing rules**, set **Device source IP / subnet** to a client's fixed DHCP address, or a CIDR network for a device group. Leave it empty for a global rule. The destination condition still applies: two clients can send the same video domain to different actions (`proxy`, `direct`, or `reject`).
 
-In rule mode, matching order is:
+In Rule mode, a device with an active policy checks its own destination rules and bound groups, then built-in domestic direct routing, then its device fallback. Other devices check global destination rules, built-in domestic direct routing and the global fallback. The default fallback is proxy.
 
-1. Enabled device destination rules.
-2. Global destination rules.
-3. Built-in domestic / private-network direct routing.
-4. Device final rules for the matching source.
-5. Global final rules, or default proxy.
-
-Within each phase, higher priority wins; ties keep configuration order. Overlapping source networks do not automatically prefer the longest prefix. Global and direct modes bypass this policy entirely.
+[Prefix trees](../docs/routing.md#matching-large-rule-lists) speed up domain and CIDR lookups while preserving priority and configuration order. Overlapping networks do not automatically prefer the longest prefix. Global and Direct modes bypass rule matching.
 
 For example, replace the documentation-only address below with the device's actual fixed LAN IP:
 
@@ -183,7 +181,7 @@ rules:
 
 Settings survive service and router restarts. Applying changes restarts the service; existing hardware-accelerated direct sessions may require reconnecting the client application. Bulk add accepts a shared source selector; native export preserves different selectors with `SOURCE,192.0.2.10/32,DOMAIN-SUFFIX,video.example.invalid,PROXY`. This prefix is Sockrocket syntax, not a portable Clash rule. Group editing retains the prefix; remove a device restriction with the individual rule editor by clearing its source.
 
-The flow overview can preview a client's IP locally without changing configuration. It includes applicable overlapping subnets. A device final ends evaluation for that client after domestic and shared rules; it does not hide those earlier rules.
+The flow overview can preview a client's IP locally without changing configuration. It includes applicable overlapping subnets and shows which rule and exit won.
 
 Merlin's transparent path captures the main IPv4 LAN. Router/private destinations keep the existing kernel bypass. Compatibility mode keeps the IPv6 forward guard and does not intercept LAN IPv6. Dual-stack mode adds IPv6 policy routing and DNS interception for global on-link prefixes, and leaves queries already addressed to the router's own IPv6 addresses alone; that path is not accepted on a live router yet. Changing the IPv6 mode updates DNS in the running process and reapplies the firewall without exiting, so a rejected combination does not restart-loop the LAN into bypass. When the active node cannot carry UDP, QUIC still reaches a proxy group selected by an unsourced rule when that group can carry UDP; other proxied QUIC gets port unreachable so clients fall back to TCP. IPv6 source matching is available in the core for supported ingress paths. HTTP/SOCKS identify the socket peer; NAT or an intermediate proxy can hide the original device. MAC discovery, per-device DNS resolvers, and different proxy nodes per device are not included. DNS/ICMP handling is unchanged; these are routing policies, not a replacement for router firewall access controls.
 

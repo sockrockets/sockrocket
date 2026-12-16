@@ -49,11 +49,14 @@
     <aside class="doc-toc">
       <strong>ON THIS PAGE</strong>
       <div class="doc-locale" data-locale="zh">
-        <a href="#mieru" class="doc-locale" data-locale="zh">Mieru 实验性支持</a><a href="#table">协议一览</a>
+        <a href="#table">协议一览</a>
+        <a href="#transports">XHTTP 与 gRPC</a>
         <a href="#limits">兼容边界</a>
+        <a href="#mieru">Mieru 实验性支持</a>
       </div>
       <div class="doc-locale" data-locale="en" hidden>
         <a href="#en-table">Protocol matrix</a>
+        <a href="#en-transports">XHTTP and gRPC</a>
         <a href="#en-limits">Limits</a>
       </div>
       <div class="doc-locale" data-locale="zh"><a href="#protocol-faq">常见问题</a></div><div class="toc-group"><strong>MORE</strong>
@@ -69,24 +72,31 @@
           <thead><tr><th>协议</th><th>TCP</th><th>UDP</th><th>说明</th></tr></thead>
           <tbody>
             <tr><td>Shadowsocks</td><td>是</td><td>是</td><td>AEAD / SS2022；ShadowTLS 仅 TCP</td></tr>
-            <tr><td>VMess</td><td>是</td><td>是</td><td>仅 AEAD（alterId = 0）</td></tr>
-            <tr><td>VLESS</td><td>是</td><td>是</td><td>TLS / WS / REALITY；Vision 见下</td></tr>
-            <tr><td>Trojan</td><td>是</td><td>是</td><td>默认 TLS</td></tr>
+            <tr><td>VMess</td><td>是</td><td>是</td><td>支持 AEAD 和旧版非零 <code>alterId</code>，可用 gRPC</td></tr>
+            <tr><td>VLESS</td><td>是</td><td>是</td><td>TLS、WS、REALITY、XHTTP 和 gRPC。Vision 限制见下文</td></tr>
+            <tr><td>Trojan</td><td>是</td><td>是</td><td>默认使用 TLS，支持 gRPC。REALITY 仅用于原始 TCP</td></tr>
             <tr><td>TUIC v5</td><td>是</td><td>是</td><td>原生 QUIC</td></tr>
-            <tr><td>Hysteria2</td><td>是</td><td>是</td><td>原生 QUIC；混淆与端口跳跃未实现</td></tr>
+            <tr><td>Hysteria2</td><td>是</td><td>是</td><td>原生 QUIC，支持 Salamander、Gecko 混淆及 UDP 端口跳跃</td></tr>
             <tr><td>AnyTLS v2</td><td>是</td><td>是</td><td>原生 TLS 会话复用；UDP-over-TCP v2</td></tr>
             <tr><td>Mieru v3</td><td>实验性 / Experimental</td><td>不支持 / No</td><td>TCP carrier · single fixed port · Clash / mierus://</td></tr>
             <tr><td>WireGuard</td><td>是</td><td>是</td><td>用户态，最多 64 个 Peer；UDP 需符合隧道 MTU</td></tr>
           </tbody>
         </table></div>
+        <h2 id="transports">XHTTP 与 gRPC</h2>
+        <h3>VLESS 使用 XHTTP</h3>
+        <p>支持 HTTP/1.1、HTTP/2 和 HTTP/3。可按服务端配置选择 <code>auto</code>、<code>packet-up</code>、<code>stream-up</code> 或 <code>stream-one</code>。搭配 REALITY 时使用 HTTP/2。<code>stream-one</code> 在同一条流上收发数据，需要 HTTP/2 或 HTTP/3，不能单独设置下载通道。</p>
+        <p>可导入 VLESS 分享链接。Clash 节点使用 <code>network: xhttp</code> 和 <code>xhttp-opts</code>，Xray 使用 <code>xhttpSettings</code>。请核对路径和模式。sing-box 格式暂不支持导入 XHTTP。</p>
+        <h3>VMess、VLESS 和 Trojan 使用 gRPC</h3>
+        <p>gRPC 使用 HTTP/2，默认方法为 <code>Tun</code>。如果服务端使用 <code>TunMulti</code>，请将 <code>multiMode</code> 设为 <code>true</code>。必要时可通过 <code>authority</code> 指定 HTTP/2 的目标主机。</p>
+        <p>Clash 节点使用 <code>network: grpc</code>，在 <code>grpc-opts</code> 中填写 <code>grpc-service-name</code>。Xray 在 <code>grpcSettings</code> 中填写 <code>serviceName</code>。服务名需与服务端完全一致。</p>
         <h2 id="limits">兼容边界</h2>
         <ul>
-          <li>VLESS Vision：TLS 1.3 / REALITY TCP 与 XUDP；标准 flow 拒绝 UDP/443，便于客户端回退 TCP。</li>
-          <li>当前源码已实现 HTTPUpgrade、gRPC 和 VLESS XHTTP；具体协议组合与参数限制见仓库协议文档，发行包以对应版本说明为准。</li>
+          <li>VLESS Vision 仅支持原始 TCP 上的 TLS 1.3 或 REALITY，不能与 XHTTP 或 gRPC 叠加。Vision 支持 XUDP，标准 flow 拒绝 UDP/443。</li>
+          <li>HTTPUpgrade 也已支持。遇到不兼容的传输配置时，导入程序会报错或跳过该节点。</li>
           <li>WireGuard：当前源码支持每节点最多 64 个 Peer；不支持 IP 分片、AmneziaWG 与系统接口脚本。</li>
           <li>默认校验证书；节点的 <code>udp</code> 开关也会限制 UDP。</li>
         </ul>
-        <p>更细的 Vision / AnyTLS / WireGuard 说明见仓库：<a href="https://github.com/sockrockets/sockrocket/blob/main/docs/protocols.md">docs/protocols.md</a>。</p>
+        <p>更多导入示例、参数和互通测试见<a href="https://github.com/sockrockets/sockrocket/blob/main/docs/protocols.md">完整协议说明</a>。</p>
         <h2 id="mieru">梅林路由器 Mieru 协议支持与导入</h2><p>Sockrocket 已加入实验性 Mieru v3 支持：TCP carrier、单一固定端口、标准握手、每条连接一个会话。可导入 Clash 节点或简单的 <code>mierus://</code> 链接。当前不支持 UDP；Mieru 会同时关闭双向连接，因此不支持等待 TCP FIN 后才回复的目标服务。已完成 macOS 上与 Mihomo v1.19.31 的 TCP echo 测试，不能据此视为所有梅林机型均已验证。</p><p>使用前核对已安装版本的发行说明。完整实现与测试范围见<a href="https://github.com/sockrockets/sockrocket/blob/main/docs/protocols.md">协议支持文档</a>。</p>
         <h2 id="protocol-faq">梅林代理插件的协议与客户端兼容性</h2>
         <h3>Shadowsocks、VMess、VLESS、Trojan 节点怎么选？</h3>
@@ -94,7 +104,7 @@
         <h3>梅林路由器支持 Hysteria2、TUIC、AnyTLS 和 WireGuard 吗？</h3>
         <p>Sockrocket 的协议表包含这些协议，但应以所安装发行版及其限制为准。还要检查服务端配置、UDP 连通性和固件环境。安装教程负责固件选包，本页负责协议与传输兼容性。</p>
         <h3>VLESS REALITY 与 Vision 的支持范围是什么？</h3>
-        <p>本页列出的 VLESS Vision 能力包括 TLS 1.3 / REALITY TCP 与 XUDP；标准 flow 拒绝 UDP/443。当前源码支持 VLESS XHTTP，但 Vision 不能叠加在 XHTTP 上；不支持的参数会明确拒绝。请核对节点的完整传输配置，不要只根据 VLESS 标签判断可用。</p>
+        <p>先看节点的 <code>flow</code>。如果是 <code>xtls-rprx-vision</code>，服务端需要使用原始 TCP 配合 TLS 1.3 或 REALITY。如果是 VLESS + XHTTP + REALITY，传输使用 HTTP/2，不能同时启用 Vision。</p>
       </div>
       <div class="doc-locale" data-locale="en" hidden>
         <h2 id="en-table">Protocol matrix</h2>
@@ -102,23 +112,30 @@
           <thead><tr><th>Protocol</th><th>TCP</th><th>UDP</th><th>Notes</th></tr></thead>
           <tbody>
             <tr><td>Shadowsocks</td><td>Yes</td><td>Yes</td><td>AEAD / SS2022; ShadowTLS is TCP only</td></tr>
-            <tr><td>VMess</td><td>Yes</td><td>Yes</td><td>AEAD only (alterId = 0)</td></tr>
-            <tr><td>VLESS</td><td>Yes</td><td>Yes</td><td>TLS / WS / REALITY; Vision below</td></tr>
-            <tr><td>Trojan</td><td>Yes</td><td>Yes</td><td>TLS by default</td></tr>
+            <tr><td>VMess</td><td>Yes</td><td>Yes</td><td>AEAD and legacy nonzero <code>alterId</code>. Supports gRPC</td></tr>
+            <tr><td>VLESS</td><td>Yes</td><td>Yes</td><td>TLS, WS, REALITY, XHTTP and gRPC. See Vision limits below</td></tr>
+            <tr><td>Trojan</td><td>Yes</td><td>Yes</td><td>TLS by default, including gRPC. REALITY requires raw TCP</td></tr>
             <tr><td>TUIC v5</td><td>Yes</td><td>Yes</td><td>Native QUIC</td></tr>
-            <tr><td>Hysteria2</td><td>Yes</td><td>Yes</td><td>Native QUIC; obfuscation / port hopping not implemented</td></tr>
+            <tr><td>Hysteria2</td><td>Yes</td><td>Yes</td><td>Native QUIC with Salamander, Gecko and UDP port hopping</td></tr>
             <tr><td>AnyTLS v2</td><td>Yes</td><td>Yes</td><td>Native TLS reuse; UDP-over-TCP v2</td></tr>
             <tr><td>Mieru v3</td><td>实验性 / Experimental</td><td>不支持 / No</td><td>TCP carrier · single fixed port · Clash / mierus://</td></tr>
             <tr><td>WireGuard</td><td>Yes</td><td>Yes</td><td>Userspace, up to 64 peers; UDP must fit tunnel MTU</td></tr>
           </tbody>
         </table></div>
+        <h2 id="en-transports">XHTTP and gRPC</h2>
+        <h3>XHTTP for VLESS</h3>
+        <p>Choose <code>auto</code>, <code>packet-up</code>, <code>stream-up</code> or <code>stream-one</code> to match the server. XHTTP supports HTTP/1.1, HTTP/2 and HTTP/3. REALITY uses HTTP/2. The <code>stream-one</code> mode sends and receives on the same stream, so it requires HTTP/2 or HTTP/3 and cannot use a separate download channel.</p>
+        <p>Import a VLESS share link, a Clash node with <code>network: xhttp</code> and <code>xhttp-opts</code>, or Xray JSON with <code>xhttpSettings</code>. Check the path and mode. The sing-box importer does not accept XHTTP.</p>
+        <h3>gRPC for VMess, VLESS and Trojan</h3>
+        <p>gRPC uses HTTP/2. The default method is <code>Tun</code>. Set <code>multiMode</code> to <code>true</code> for a <code>TunMulti</code> server. The optional <code>authority</code> overrides the HTTP/2 authority.</p>
+        <p>In Clash, set <code>network: grpc</code> and specify <code>grpc-service-name</code> under <code>grpc-opts</code>. In Xray, set <code>serviceName</code> under <code>grpcSettings</code>. Match the service name exactly.</p>
         <h2 id="en-limits">Limits</h2>
         <ul>
-          <li>VLESS Vision: TLS 1.3 / REALITY TCP and XUDP; standard flow rejects UDP/443 for TCP fallback.</li>
-          <li>Current source supports HTTPUpgrade, gRPC and VLESS XHTTP; consult the repository protocol guide for supported combinations and release notes for installed packages.</li>
+          <li>VLESS Vision requires raw TCP with TLS 1.3 or REALITY and cannot run over XHTTP or gRPC. It supports XUDP. The standard flow rejects UDP/443.</li>
+          <li>HTTPUpgrade is also supported. The importer reports an error or skips a node if the transport settings are incompatible.</li>
           <li>WireGuard: up to 64 peers per node in current source; no IP fragmentation, AmneziaWG or OS interface hooks.</li>
         </ul>
-        <p>Details: <a href="https://github.com/sockrockets/sockrocket/blob/main/docs/protocols.md">docs/protocols.md</a>.</p>
+        <p>See the <a href="https://github.com/sockrockets/sockrocket/blob/main/docs/protocols.md">full protocol guide</a> for import examples and interoperability tests.</p>
       </div>
       <div class="doc-next">
         <a href="getting-started.html">→ 使用指南</a>

@@ -25,10 +25,12 @@
 1. 按完整型号及硬件修订选择下方安装包，在梅林软件中心离线安装。
 2. 打开 Sockrocket，导入节点或订阅，选择可用出口并启动服务。
 3. 在「分流规则」创建规则组，或从常用预设添加 AI、视频、游戏等规则。新建预设组默认启用。在「设备分流策略」中将它关联到「全局设备」、指定设备或网段。
-4. 选择「全部设备」或某台设备，绑定一个或多个规则组，分别指定优先级和出口。
+4. 为关联的规则组分别指定优先级和出口。
 5. 在流程图选择设备，输入目标网站并检查分流，核对命中的规则和出口。
 
-规则组保存一份内容，多台设备可以复用。设备自己的关联先匹配，再检查「全部设备」关联。关联优先级越高越先匹配，同级按组内规则优先级与配置顺序匹配。设备名称可以自定义，建议在固件中保留 DHCP 地址。
+多台设备可以复用同一份规则组。已设专属策略的设备先查自己的规则和关联组，再查内置国内直连，最后走设备兜底。其余设备依次检查全局规则、内置国内直连和全局兜底。建议在固件中为设备保留 DHCP 地址。
+
+规则模式会自动为完整域名、域名后缀和 IPv4 / IPv6 网段建立前缀树索引。关联优先级越高越先匹配，同级按规则优先级和配置顺序匹配。导入大列表后无需调整配置，详见[匹配示例与性能测试](docs/routing.md#matching-large-rule-lists)。
 
 「删除设备配置」清理该来源的组绑定、专属规则、默认出口和自定义名称。仍在线的设备会继续由 DHCP 或邻居表发现，之后可以重新配置；更大网段的策略仍可覆盖该设备。
 
@@ -80,7 +82,7 @@
 
 | 能力 | 用途 |
 | --- | --- |
-| 原生协议 | Shadowsocks、VMess、VLESS、Trojan、TUIC、Hysteria2、AnyTLS、WireGuard |
+| 原生协议 | Shadowsocks、VMess、VLESS、Trojan、TUIC、Hysteria2、AnyTLS、WireGuard、Mieru v3（实验性，仅 TCP） |
 | 节点与订阅 | 导入节点链接或 Clash / V2Ray / sing-box 订阅，更新、搜索、去重与延迟测试 |
 | 分流 | 规则、全局、直连。出口是全局节点、单个节点，或节点分组。见[分流](docs/routing.md) |
 | 流量接管 | 系统代理适合常用应用；TUN 用于需要接管更多流量的场景 |
@@ -88,20 +90,20 @@
 | 多端复用 | 桌面 GUI、CLI 与 Merlin WebUI，共用 Rust 内核 |
 | 多语言 | 中文、English、Tiếng Việt |
 
-协议与传输组合存在能力边界：ShadowTLS 不提供 UDP，VMess 原生 UDP 和 WireGuard UDP 有单包大小限制；VLESS Vision 支持 TLS 1.3/REALITY TCP 与 XUDP，标准 flow 拒绝 UDP/443；gRPC/XHTTP 尚未实现，相关配置会明确拒绝。详见[协议说明](docs/protocols.md)。软件不提供代理节点或订阅服务。
+## 协议与传输
 
-## 新增协议：AnyTLS 与 WireGuard
+以下功能由桌面端、CLI 和 Merlin 共用的 Rust 内核提供。安装包支持范围请查阅对应版本的[发行说明](https://github.com/sockrockets/sockrocket/releases)。
 
-> **版本范围**：以下描述当前源码能力。GitHub Releases 中的安装包以对应版本发布说明为准。
-
-| 协议 | 使用能力 | 当前边界 |
+| 协议或传输 | 支持范围 | 使用限制 |
 | --- | --- | --- |
-| AnyTLS v2 | 原生 TLS、会话复用、TCP 与 UDP-over-TCP v2；支持分享链接、Clash / sing-box 导入 | 默认验证证书；UDP 通过 TCP 承载 |
-| WireGuard | 原生用户态 TCP / UDP、预共享密钥、隧道内 DNS；支持单 Peer 配置文件和 Clash / sing-box 导入 | 每节点一个 Peer；UDP 需符合 MTU；不支持 IP 分片或配置脚本 |
+| [XHTTP](docs/protocols.md#vless-over-xhttp) | 仅 VLESS，支持 `auto`、`packet-up`、`stream-up`、`stream-one` 和 HTTP/1.1、HTTP/2、HTTP/3 | `stream-one` 需要 HTTP/2 或 HTTP/3，不能单独配置下载通道。REALITY 仅用 HTTP/2 |
+| [gRPC](docs/protocols.md#grpc-over-http2) | VMess、VLESS 和 Trojan 支持 HTTP/2 上的 `Tun` 与 `TunMulti` | 服务名和模式需与服务端一致。Trojan 的 REALITY 仅用于原始 TCP |
+| AnyTLS v2 | 原生 TLS、会话复用、TCP 与 UDP-over-TCP v2，支持分享链接、Clash 和 sing-box 导入 | 默认验证证书，UDP 通过 TCP 承载 |
+| WireGuard | 用户态 TCP / UDP、预共享密钥、隧道内 DNS，支持配置文件、Clash 和 sing-box 导入 | 每节点最多 64 个 Peer，UDP 单包需符合 MTU，不支持 IP 分片或配置脚本 |
 
-桌面端、CLI 和 Merlin 复用同一实现，节点与订阅沿用本机配置持久化。WireGuard 协议本身不创建额外系统网卡，也不修改系统路由或 DNS；应用的 TUN 接管由独立设置控制。两种协议均已通过独立服务端互通测试。
+VLESS Vision 只适用于 TLS 1.3 或 REALITY 上的原始 TCP，不能与 XHTTP 或 gRPC 叠加。Vision 支持 XUDP，标准 flow 拒绝 UDP/443。ShadowTLS 仅支持 TCP，VMess 原生 UDP 有单包大小限制。
 
-详细格式、限制及尚未实现的 gRPC/XHTTP 见[协议说明](docs/protocols.md)。
+AnyTLS 和 WireGuard 均已通过独立服务端互通测试。WireGuard 不创建额外系统网卡，也不修改系统路由或 DNS。应用的 TUN 接管由独立设置控制。节点与订阅保存在本机，软件不提供代理节点或订阅服务。导入参数和测试范围见[协议说明](docs/protocols.md)。
 
 ## 界面预览：了解日常操作
 
@@ -133,7 +135,7 @@
 | 单个节点 | 只走这一个。换顶部节点时它不动 |
 | 节点分组 | 这个分组的成员和策略。分组里换成员，不改变全局节点 |
 
-手动分组只用一个节点。备用按列表顺序尝试，五分钟内从上次连上的成员开始，UDP 固定走第一个。测速把更快的握手保留五分钟，列表顺序不决定用哪一个。分组要生效，规则的出口必须选成它。步骤见[分流](docs/routing.md)。
+手动分组只用一个节点。备用按列表顺序尝试，五分钟内新建 TCP 连接从上次连上的成员开始。新 UDP 会话按顺序尝试支持 UDP 的成员。测速把更快的握手保留五分钟，列表顺序不决定用哪一个。分组要生效，规则的出口必须选成它。步骤见[分流](docs/routing.md)。
 
 ## Merlin 页面上
 
