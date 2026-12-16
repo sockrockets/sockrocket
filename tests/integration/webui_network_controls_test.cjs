@@ -2,7 +2,7 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const source=fs.readFileSync('merlin/webui/sockrocket.asp','utf8');
 const elements={},requests=[],messages=[];
-function element(id){return elements[id]||=( {textContent:'',disabled:false,className:'',classList:{toggle(){}},setAttribute(){}} );}
+function element(id){return elements[id]||=( {textContent:'',disabled:false,className:'',classList:{toggle(){}},setAttribute(name,value){this[name]=value;}} );}
 const c=vm.createContext({srElement:element,srApi:(...args)=>requests.push(args),srShowMsg:m=>messages.push(m),toastResp:d=>messages.push(d.msg),renderNodes(){},srLoadRules(){},rulePending:false,RULE_READ_PENDING:false,RULE_FLOW_ERROR:false,RULE_RULE_REVISION:null,SR_STATE:{page:'home',statusKnown:true,status:{running:false,transparent_proxy:true,dns_hijack:true}}});
 vm.runInContext(source.slice(source.indexOf('var refreshPending'),source.indexOf('function renderChrome()')),c);
 vm.runInContext(source.slice(source.indexOf('function setChip('),source.indexOf('/* ══ Service control')),c);
@@ -48,6 +48,41 @@ mutation[2]({ok:true});request('status')[2](state({proxy_mode:'global',cn_ipset_
 assert.equal(element('chip-cn').disabled,true);
 assert.equal(element('cn-state').textContent,'已关闭');
 c.toggleCnDirect();assert.equal(requests.length,0);
+// Older daemons have no failover toggle. Never guess the preference from past switches.
+assert.equal(element('auto-switch-control').hidden,true);
+c.toggleAutoSwitch();assert.equal(requests.length,0);
+assert.match(source,/id="sr-chip-auto-switch"[^>]*onclick="toggleAutoSwitch\(\)"/);
+const manual=state({health_check_enabled:true,auto_switch:false});
+const enabled=state({health_check_enabled:true,auto_switch:true});
+c.acceptStatus(enabled);
+assert.equal(element('auto-switch-control').hidden,false);
+assert.equal(element('auto-switch-state').textContent,'已开启');
+c.toggleAutoSwitch();mutation=request('set_auto_switch');
+assert.deepEqual(JSON.parse(JSON.stringify(mutation[1])),{auto_switch:false});
+assert.equal(element('chip-auto-switch').disabled,true);
+c.toggleAutoSwitch();c.toggleDns();assert.equal(requests.length,0);
+mutation[2]({ok:true,health_check_enabled:true,auto_switch:false});
+assert.equal(element('chip-auto-switch').disabled,true,'lock until fresh status confirms the change');
+request('status')[2](manual);
+assert.equal(element('auto-switch-state').textContent,'已关闭');
+assert.equal(element('chip-auto-switch')['aria-pressed'],'false');
+assert.equal(c.SR_STATE.status.health_check_enabled,true);
+c.toggleAutoSwitch();mutation=request('set_auto_switch');
+assert.equal(mutation[1].auto_switch,true);
+mutation[3]();request('status')[2](manual);
+assert.equal(element('auto-switch-state').textContent,'已关闭','request failure must not flip the displayed preference');
+c.acceptStatus(state({running:false,health_check_enabled:false,auto_switch:false}));
+c.toggleAutoSwitch();mutation=request('set_auto_switch');
+assert.deepEqual(JSON.parse(JSON.stringify(mutation[1])),{auto_switch:true});
+mutation[2]({ok:true,health_check_enabled:true,auto_switch:true});
+request('status')[2]({...enabled,running:false});
+assert.equal(element('chip-auto-switch')['aria-pressed'],'true');
+assert.equal(c.SR_STATE.status.running,false,'saving failover preference must not start the service');
+c.toggleAutoSwitch();request('set_auto_switch')[3]();request('status')[3]();
+assert.equal(element('auto-switch-state').textContent,'待确认');
+assert.equal(element('chip-auto-switch').disabled,true);
+c.toggleAutoSwitch();assert.equal(requests.length,0);
+c.acceptStatus(manual);
 // A response from the previous tab cannot invalidate the newly opened editor.
 let rulesReloads = 0, networkReloads = 0;
 Object.assign(c, {srLoadRules: () => rulesReloads++, loadNetworkPolicy: () => networkReloads++,

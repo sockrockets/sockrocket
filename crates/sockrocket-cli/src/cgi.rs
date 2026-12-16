@@ -132,12 +132,14 @@ fn query_param(name: &str) -> Option<String> {
     None
 }
 
+const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+
 fn request_body_limit(action: &str) -> u64 {
     match action {
-        // The backup is base64 inside JSON, so about 6 MiB of YAML fits.
-        "save_config" | "import_nodes" => 8 * 1024 * 1024,
+        // Bound the JSON envelope and the uncompressed file independently.
+        "save_config" | "import_nodes" => FILE_LIMIT,
         // The editable preview may contain 2 MiB plus JSON escaping and framing.
-        "batch_add_rules" | "replace_rule_group" => 4 * 1024 * 1024,
+        "batch_add_rules" | "replace_rule_group" | "preview_rule_list" => 4 * 1024 * 1024,
         _ => 1024 * 1024,
     }
 }
@@ -483,6 +485,13 @@ fn effective_toggles(map: &Mapping) -> (bool, bool) {
     )
 }
 
+fn health_check_config(map: &Mapping) -> serde_yaml::Result<sockrocket_core::HealthCheckConfig> {
+    match map.get("health_check") {
+        Some(value) => serde_yaml::from_value(value.clone()),
+        None => Ok(Default::default()),
+    }
+}
+
 fn conf_usize(map: &Mapping, key: &str) -> Option<usize> {
     map.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
 }
@@ -544,6 +553,7 @@ fn read_only_action(action: &str) -> bool {
             | "get_direct_domains"
             | "get_rules"
             | "fetch_rule_list"
+            | "preview_rule_list"
             | "trace_route"
             | "proxy_groups"
             | "listeners"
@@ -607,6 +617,7 @@ fn dispatch_inner(action: &str, post: &J) -> J {
         "set_mode" => act_set_mode(post),
         "set_proxy_mode" => act_set_proxy_mode(post),
         "set_toggles" => act_set_toggles(post),
+        "set_auto_switch" => act_set_auto_switch(post),
         "logs_clear" => act_logs_clear(),
         "ip_check" => act_ip_check(),
         "speedtest_node" => act_speedtest_node(post),
@@ -637,7 +648,8 @@ fn dispatch_inner(action: &str, post: &J) -> J {
         "save_network_settings" => network_settings::save(post),
         "dns_test" => network_settings::test(post),
         "get_rules" => act_get_rules(),
-        "fetch_rule_list" => act_fetch_rule_list(post),
+        "fetch_rule_list" => act_rule_list_preview(post, true),
+        "preview_rule_list" => act_rule_list_preview(post, false),
         "add_rule_preset" => rule_presets::add(post),
         "trace_route" => route_trace::act_trace_route(post),
         "add_rule" => act_add_rule(post),
@@ -665,6 +677,7 @@ fn act_status(revision_scope: Option<&str>) -> J {
     let running = daemon.is_some();
     let pid = daemon.as_ref().map_or("", |(_, text)| text.trim());
     let (transparent_proxy, dns_hijack) = effective_toggles(&map);
+    let checks = health_check_config(&map).unwrap_or_default();
     // Health-check runtime state, written by the daemon process on every
     // probe/switch event (tmpfs file). Null when the daemon has never run
     // with health_check.enabled.
@@ -696,6 +709,8 @@ fn act_status(revision_scope: Option<&str>) -> J {
         "dns_hijack": dns_hijack,
         "cn_ipset_direct": conf_bool(&map, "cn_ipset_direct", false),
         "version": version_string(),
+        "health_check_enabled": checks.enabled,
+        "auto_switch": checks.enabled && checks.auto_switch,
         "health": health,
         "watchdog": daemon.as_ref().map(|(pid, _)| crate::daemon_health::summary(*pid)).unwrap_or(J::Null),
     })
@@ -874,21 +889,52 @@ fn act_config() -> J {
     }
 }
 
+// New pages gzip the original UTF-8 file before wrapping it in JSON. Keep the
+// existing plain node text and base64 YAML formats for older pages.
+fn uploaded_file<'a>(post: &'a J, field: &str) -> Result<std::borrow::Cow<'a, str>, &'static str> {
+    const INVALID: &str = "文件数据不完整或格式有误，请重新上传。";
+    let bytes = if let Some(gzip) = post.get("file_gzip") {
+        if post.get(field).is_some() {
+            return Err(INVALID);
+        }
+        let compressed = B64
+            .decode(gzip.as_str().ok_or(INVALID)?)
+            .map_err(|_| INVALID)?;
+        // Read through the CRC/trailer and reject any extra member or junk.
+        let mut decoder = flate2::bufread::GzDecoder::new(compressed.as_slice());
+        let mut bytes = Vec::new();
+        decoder
+            .by_ref()
+            .take(FILE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| INVALID)?;
+        if bytes.len() as u64 > FILE_LIMIT {
+            return Err("解压后的文件超过 8 MiB，请缩小后重试。");
+        }
+        if !decoder.into_inner().is_empty() {
+            return Err(INVALID);
+        }
+        bytes
+    } else {
+        let value = post.get(field).and_then(J::as_str).ok_or(INVALID)?;
+        if field == "content" {
+            return Ok(value.into());
+        }
+        B64.decode(value).map_err(|_| INVALID)?
+    };
+    String::from_utf8(bytes)
+        .map(Into::into)
+        .map_err(|_| INVALID)
+}
+
 fn act_save_config(post: &J) -> J {
-    let Some(b64) = post.get("config").and_then(|v| v.as_str()) else {
-        return err_msg("No config data");
+    let text = match uploaded_file(post, "config") {
+        Ok(text) if !text.is_empty() => text,
+        Ok(_) => return err_msg("配置文件为空。"),
+        Err(message) => return err_msg(message),
     };
-    let Ok(bytes) = B64.decode(b64) else {
-        return err_msg("Invalid config data (base64 decode failed)");
-    };
-    if bytes.is_empty() {
-        return err_msg("Invalid config data (empty)");
-    }
     // Use the startup parser, including rule/group target validation. A
     // structurally valid YAML file can still prevent the daemon from starting.
-    let Ok(text) = String::from_utf8(bytes) else {
-        return err_msg("Invalid config data (UTF-8 decode failed)");
-    };
     if let Err(e) = validate_advanced_config(&text) {
         return err_msg(format!("Config validation failed: {e}"));
     }
@@ -1598,13 +1644,14 @@ fn act_import_nodes(post: &J) -> J {
         parse_subscription_content, subscription_entry_count,
     };
 
-    let Some(content) = post.get("content").and_then(J::as_str) else {
-        return err_msg("请选择节点配置文件。");
+    let content = match uploaded_file(post, "content") {
+        Ok(content) => content,
+        Err(message) => return err_msg(message),
     };
-    let Ok(parsed) = parse_subscription_content(content, "auto") else {
+    let Ok(parsed) = parse_subscription_content(&content, "auto") else {
         return err_msg("无法读取节点定义，请检查配置文件的格式及内容。");
     };
-    let mut skipped = subscription_entry_count(content).saturating_sub(parsed.len());
+    let mut skipped = subscription_entry_count(&content).saturating_sub(parsed.len());
     let Ok(mut map) = load_conf() else {
         return err_msg("无法读取现有配置。");
     };
@@ -2055,6 +2102,36 @@ fn act_set_proxy_mode(post: &J) -> J {
         _ => "Rule (load rules + China-direct)",
     };
     json!({"ok": true, "msg": format!("Proxy mode: {label}"), "proxy_mode": mode})
+}
+
+/// The daemon hot-reloads this section. Disabling failover keeps probes running.
+fn act_set_auto_switch(post: &J) -> J {
+    let Some(want) = post.get("auto_switch").and_then(J::as_bool) else {
+        return err_msg("auto_switch 必须为布尔值");
+    };
+    let Ok(mut map) = load_conf() else {
+        return err_msg("无法读取当前配置");
+    };
+    let Ok(checks) = health_check_config(&map) else {
+        return err_msg("健康检查配置无效，请检查高级配置中的 health_check");
+    };
+    if want != checks.auto_switch || (want && !checks.enabled) {
+        // Only change the two switches, retaining custom thresholds and unknown fields.
+        let section = map
+            .entry(ykey("health_check"))
+            .or_insert_with(|| Y::Mapping(Mapping::new()));
+        let Some(section) = section.as_mapping_mut() else {
+            return err_msg("health_check 必须为映射");
+        };
+        if want {
+            section.insert(ykey("enabled"), Y::Bool(true));
+        }
+        section.insert(ykey("auto_switch"), Y::Bool(want));
+        if let Err(error) = save_conf(&map) {
+            return save_failed(&error);
+        }
+    }
+    json!({"ok":true, "auto_switch":want, "health_check_enabled":want || checks.enabled})
 }
 
 /// Flip the two independent toggles.
@@ -2717,6 +2794,8 @@ const RULE_TYPES: &[&str] = &[
     "domain",
     "domain-suffix",
     "domain-keyword",
+    "domain-wildcard",
+    "domain-pattern",
     "domain-set",
     "ip-cidr",
     "geoip",
@@ -2731,30 +2810,9 @@ const RULE_TARGETS: &[&str] = &["direct", "proxy", "reject"];
 fn valid_rule_pattern(rule_type: &str, pattern: &str) -> std::result::Result<String, String> {
     let p = pattern.trim();
     match rule_type {
-        "domain" => {
-            if valid_domain(p) {
-                Ok(p.to_lowercase())
-            } else {
-                Err("Invalid domain format (e.g. www.example.com)".into())
-            }
-        }
-        "domain-suffix" => {
-            let s = p.trim_start_matches('.');
-            if valid_domain(s) {
-                Ok(s.to_lowercase())
-            } else {
-                Err("Invalid domain suffix format (e.g. example.com)".into())
-            }
-        }
-        "domain-set" => {
+        "domain" | "domain-suffix" | "domain-keyword" | "domain-set" | "domain-wildcard"
+        | "domain-pattern" | "geoip" => {
             sockrocket_core::make_typed_rule(rule_type, p, "proxy", "").map(|r| r.pattern)
-        }
-        "domain-keyword" => {
-            if !p.is_empty() && !p.chars().any(char::is_whitespace) {
-                Ok(p.to_lowercase())
-            } else {
-                Err("Keyword must not be empty or contain whitespace".into())
-            }
         }
         "ip-cidr" => {
             let (addr, prefix) = p.split_once('/').unwrap_or((p, ""));
@@ -2765,13 +2823,6 @@ fn valid_rule_pattern(rule_type: &str, pattern: &str) -> std::result::Result<Str
             match prefix.parse::<u8>() {
                 Ok(n) if n <= max => Ok(format!("{addr}/{n}")),
                 _ => Err(format!("Invalid prefix length (0-{max})")),
-            }
-        }
-        "geoip" => {
-            if p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic()) {
-                Ok(p.to_uppercase())
-            } else {
-                Err("Invalid GeoIP country code (e.g. CN, US)".into())
             }
         }
         "dst-port" => {
@@ -2845,8 +2896,13 @@ fn routing_rule_to_yaml(r: sockrocket_core::RoutingRule) -> Y {
     entry.insert(ykey("rule_type"), Y::String(r.rule_type));
     entry.insert(ykey("pattern"), Y::String(r.pattern));
     entry.insert(ykey("target"), Y::String(r.target));
-    entry.insert(ykey("priority"), Y::Number(r.priority.into()));
-    entry.insert(ykey("enabled"), Y::Bool(r.enabled));
+    // Both the daemon and the editor default to enabled at priority zero.
+    if r.priority != 0 {
+        entry.insert(ykey("priority"), Y::Number(r.priority.into()));
+    }
+    if !r.enabled {
+        entry.insert(ykey("enabled"), Y::Bool(false));
+    }
     Y::Mapping(entry)
 }
 
@@ -3037,8 +3093,9 @@ fn act_add_rule(post: &J) -> J {
         Ok(n) => n,
         Err(e) => return err_msg(e),
     };
-    entry.insert(ykey("priority"), Y::Number(priority.into()));
-    entry.insert(ykey("enabled"), Y::Bool(true));
+    if priority != 0 {
+        entry.insert(ykey("priority"), Y::Number(priority.into()));
+    }
     // Higher priority first: insert at front of equal-priority group so UI
     // "new rule" stays ahead of older same-priority rules (list order tie-break).
     let insert_at = seq
@@ -3255,27 +3312,34 @@ fn act_move_rule(post: &J) -> J {
     }
 }
 
-/// Read a remote list for preview without changing saved configuration.
-fn act_fetch_rule_list(post: &J) -> J {
-    let url = post.get("url").and_then(J::as_str).unwrap_or("").trim();
+/// Normalize a remote or pasted list for review without touching saved rules.
+/// Only a fetch request may initiate a download. Cache only normalized rules.
+fn act_rule_list_preview(post: &J, fetch: bool) -> J {
+    use sockrocket_core::config::rule_list::{fetch_rule_list, preview_rule_list};
+
     let target = post.get("target").and_then(J::as_str).unwrap_or("proxy");
     let group = post.get("group").and_then(J::as_str).unwrap_or("").trim();
     if !proxy_groups::valid_target(target) {
         return err_msg("请选择有效的规则出口");
     }
-    let result = (|| -> Result<_> {
-        let rt = CgiRuntime::new()?;
-        rt.block_on(sockrocket_core::config::rule_list::fetch_rule_list(
-            url,
-            target,
-            group,
-            if is_running() {
-                local_socks_addr()
-            } else {
-                None
-            },
-        ))
-    })();
+    let result = if fetch {
+        let url = post.get("url").and_then(J::as_str).unwrap_or("").trim();
+        let rt = match CgiRuntime::new() {
+            Ok(rt) => rt,
+            Err(error) => return err_msg(format!("启动规则下载失败：{error}")),
+        };
+        let socks = if is_running() {
+            local_socks_addr()
+        } else {
+            None
+        };
+        rt.block_on(fetch_rule_list(url, target, group, socks))
+    } else {
+        let Some(text) = post.get("text").and_then(J::as_str) else {
+            return err_msg("未收到规则内容，请重新粘贴。");
+        };
+        preview_rule_list(text, target, group)
+    };
     match result {
         Ok(preview) => {
             let token = if post["cache_preview"].as_bool() == Some(true) {
@@ -3295,34 +3359,8 @@ fn parse_pasted_rules(
     target: &str,
     group: &str,
 ) -> Result<Vec<sockrocket_core::RoutingRule>, J> {
-    // Unified Clash-style parse (`TYPE,pattern,TARGET`). Plain domains/CIDRs
-    // still auto-detect; typed paste without TYPE is accepted when `rule_type`
-    // is set (WebUI type dropdown) for one-line-per-pattern convenience.
-    let has_rule_types = || {
-        text.lines().map(str::trim).any(|l| {
-            let head = l.split([',', ' ', ':']).next().unwrap_or("");
-            matches!(
-                head.to_ascii_uppercase().as_str(),
-                "SOURCE"
-                    | "DOMAIN"
-                    | "DOMAIN-SUFFIX"
-                    | "DOMAIN-SET"
-                    | "DOMAIN-KEYWORD"
-                    | "IP-CIDR"
-                    | "IP-CIDR6"
-                    | "GEOIP"
-                    | "DST-PORT"
-                    | "PORT"
-                    | "MATCH"
-                    | "FINAL"
-            )
-        })
-    };
-    let parsed = if sockrocket_core::rule_type_supports_bulk(rule_type) && !has_rule_types() {
-        sockrocket_core::parse_typed_patterns(text, rule_type, target, group)
-    } else {
-        sockrocket_core::parse_batch_rules_in_group(text, target, group)
-    };
+    let parsed =
+        sockrocket_core::config::rules_batch::parse_rule_input(text, rule_type, target, group);
     if let Some(error) = parsed.errors.first() {
         return Err(err_msg(format!(
             "第 {} 行：{}；未保存任何更改",
@@ -3337,13 +3375,13 @@ fn act_batch_add_rules(post: &J) -> J {
     let cached;
     let text = if let Some(token) = post.get("preview_token") {
         if post.get("text").is_some() || post["group_only"].as_bool() != Some(true) {
-            return err_msg("缓存预览只可用于追加链接规则，请重新预览。");
+            return err_msg("缓存预览只可用于追加规则，请重新预览。");
         }
         let Some(text) = token
             .as_str()
             .and_then(|key| rule_preview_cache::load(key).ok())
         else {
-            return json!({"ok":false,"preview_unavailable":true,"msg":"临时预览已过期或不可用，草稿已保留。请重新读取链接，或再次确认以提交编辑框中的规则。"});
+            return json!({"ok":false,"preview_unavailable":true,"msg":"临时预览已过期或不可用，草稿已保留。请重新预览后再确认。"});
         };
         cached = text;
         cached.as_str()
@@ -4380,6 +4418,7 @@ mod tests {
             ("save_config", 8),
             ("import_nodes", 8),
             ("batch_add_rules", 4),
+            ("preview_rule_list", 4),
             ("replace_rule_group", 4),
             ("add_node", 1),
         ] {
@@ -5515,7 +5554,8 @@ dns_direct_domains:
         let config =
             sockrocket_core::AppConfig::from_yaml_str(&fs::read_to_string(conf_path()).unwrap())
                 .unwrap();
-        assert!(config.health_check.enabled && config.health_check.auto_switch);
+        assert!(config.health_check.enabled);
+        assert!(!config.health_check.auto_switch);
         assert_eq!(config.health_check.failure_threshold, 2);
         let add_node = |name| {
             dispatch(
@@ -6055,6 +6095,13 @@ groups: [{name: Main, members: []}]
         let cfg: sockrocket_core::AppConfig =
             serde_yaml::from_str(&text).expect("config with added rules must validate");
         assert_eq!(cfg.rules.len(), 2);
+        for rule in cfg.rules {
+            assert!(rule.enabled);
+            assert_eq!(rule.priority, 0);
+            let entry = routing_rule_to_yaml(rule);
+            assert!(entry.get("enabled").is_none());
+            assert!(entry.get("priority").is_none());
+        }
 
         // Delete by index.
         let r = act_del_rule(&json!({"index": 1}));
@@ -7121,13 +7168,21 @@ device_rule_groups:
     }
 
     #[test]
-    fn cached_link_preview_saves_the_displayed_rules_and_preserves_config_on_expiry() {
+    fn cached_paste_preview_saves_the_displayed_rules_and_preserves_config_on_expiry() {
         let _env = TestEnv::new(SAMPLE);
-        let input = "DOMAIN,cache.example.invalid,PROXY\n".repeat(2200);
-        let preview =
-            sockrocket_core::config::rule_list::preview_rule_list(&input, "proxy", "Group")
-                .unwrap();
-        let token = rule_preview_cache::store(&preview.text).unwrap();
+        let input = format!(
+            "secret: never-cache-this\npayload:\n{}",
+            "  - DOMAIN,cache.example.invalid,PROXY\n".repeat(2200)
+        );
+        let preview = dispatch(
+            "preview_rule_list",
+            &json!({"text":input,"target":"proxy","group":"Group","cache_preview":true}),
+        );
+        assert_eq!(preview["ok"], true, "{preview}");
+        let token = preview["preview_token"].as_str().unwrap();
+        let cached = rule_preview_cache::load(token).unwrap();
+        assert_eq!(cached, preview["text"].as_str().unwrap());
+        assert!(!cached.contains("never-cache-this"));
         let request =
             json!({"preview_token":token,"group_only":true,"group":"Group","target":"proxy"});
         let first = dispatch("batch_add_rules", &request);
@@ -7211,6 +7266,109 @@ device_rule_groups:
             saved,
             "repeated import must preserve existing rules"
         );
+    }
+
+    #[test]
+    fn pasted_clash_preview_only_returns_rules_and_skipped_counts() {
+        let _env = TestEnv::new(SAMPLE);
+        let before = fs::read(conf_path()).unwrap();
+        assert!(read_only_action("preview_rule_list"));
+        let yaml = "proxies:\n  - name: ignored\n    password: never-echo-this\nrules:\n  - DOMAIN-WILDCARD,api-?.example.invalid,DIRECT\n  - GEOIP,PRIVATE,DIRECT\n  - IP-CIDR6,2001:db8::/32,no-resolve\n  - PROCESS-NAME,example,DIRECT\n  - MATCH,PROXY\n";
+        let preview = dispatch(
+            "preview_rule_list",
+            &json!({"text":yaml,"group":"Demo","target":"reject"}),
+        );
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["count"], 3);
+        assert_eq!(preview["skipped"], json!({"PROCESS-NAME":1,"MATCH":1}));
+        assert!(!preview.to_string().contains("never-echo-this"));
+        assert_eq!(fs::read(conf_path()).unwrap(), before);
+        let bad = dispatch(
+            "preview_rule_list",
+            &json!({"text":"proxies:\n  - password: never-echo-this\nrules:\n  - DOMAIN,invalid value,DIRECT"}),
+        );
+        assert_eq!(bad["ok"], false);
+        assert!(!bad.to_string().contains("never-echo-this"));
+        // Strict writes reject the same mixed list until the caller confirms
+        // the normalized preview. They may not drop rules during replacement.
+        let confirmed = dispatch(
+            "batch_add_rules",
+            &json!({"text":preview["text"],"group":"Demo","rule_type":"domain-suffix","destinations_only":true}),
+        );
+        assert_eq!(confirmed["ok"], true, "{confirmed}");
+        let current = act_get_rules();
+        let rows = current["rules"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r["group"] == "Demo"));
+        assert_eq!(rows[0]["rule_type"], "domain-wildcard");
+        assert_eq!(rows[1]["pattern"], "PRIVATE");
+        assert_eq!(rows[2]["rule_type"], "ip-cidr");
+        assert_eq!(rows[2]["target"], "reject");
+        let saved = fs::read(conf_path()).unwrap();
+        for text in [yaml, "DOMAIN,ok.invalid,DIRECT\nGEOSITE,cn,DIRECT"] {
+            for action in ["batch_add_rules", "replace_rule_group"] {
+                let response = dispatch(
+                    action,
+                    &json!({"text":text,"group":"Demo","rule_type":"domain-suffix","destinations_only":true}),
+                );
+                assert_eq!(response["ok"], false, "{response}");
+                assert!(!response.to_string().contains("never-echo-this"));
+                assert_eq!(fs::read(conf_path()).unwrap(), saved);
+            }
+        }
+    }
+
+    #[test]
+    fn clash_rule_types_survive_manual_add_edit_replace_and_export() {
+        let _env = TestEnv::new(SAMPLE);
+        let add = act_batch_add_rules(
+            &json!({"group":"Demo","rule_type":"domain-suffix","text":"DST-PORT,80/443/8000-8002,DIRECT"}),
+        );
+        assert_eq!(add["ok"], true, "{add}");
+        let rules = load_routing_rules(&load_conf().unwrap());
+        assert!(
+            rules
+                .iter()
+                .all(|r| r.rule_type == "dst-port" && r.target == "direct")
+        );
+        assert_eq!(
+            rules.iter().map(|r| r.pattern.as_str()).collect::<Vec<_>>(),
+            ["80", "443", "8000-8002"]
+        );
+        let replace = act_replace_rule_group(
+            &json!({"group":"Demo","rule_type":"domain-suffix","text":"IP-CIDR6,2001:db8::/32,DIRECT,no-resolve"}),
+        );
+        assert_eq!(replace["ok"], true, "{replace}");
+        assert_eq!(act_get_rules()["rules"][0]["rule_type"], "ip-cidr");
+        let add = act_batch_add_rules(
+            &json!({"group":"Demo","rule_type":"domain-wildcard","text":"api-?.*.example.invalid"}),
+        );
+        assert_eq!(add["ok"], true, "{add}");
+        assert_eq!(act_get_rules()["rules"][0]["rule_type"], "domain-wildcard");
+        for (kind, pattern) in [
+            ("domain-pattern", "*.example.invalid"),
+            ("geoip", "PRIVATE"),
+            ("domain-wildcard", "*.other.invalid"),
+        ] {
+            let add = act_add_rule(
+                &json!({"group":"Demo","rule_type":kind,"pattern":pattern,"target":"proxy"}),
+            );
+            assert_eq!(add["ok"], true, "{add}");
+            let rules = load_routing_rules(&load_conf().unwrap());
+            let edit = act_update_rule(
+                &json!({"index":0,"expected":rule_edit_snapshot(&rules[0]),"rule_type":kind,"pattern":pattern,"target":"direct"}),
+            );
+            assert_eq!(edit["ok"], true, "{edit}");
+        }
+        let export = act_export_rules();
+        let text = export["text"].as_str().unwrap();
+        for line in [
+            "DOMAIN-WILDCARD,*.other.invalid,DIRECT",
+            "DOMAIN-PATTERN,*.example.invalid,DIRECT",
+            "GEOIP,PRIVATE,DIRECT",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
     }
 
     #[test]
@@ -7356,8 +7514,63 @@ device_rule_groups:
         // SAMPLE has mode: tun and no explicit toggle keys -> both derived true.
         assert_eq!(s["transparent_proxy"], J::Bool(true), "{s}");
         assert_eq!(s["dns_hijack"], J::Bool(true), "{s}");
+        assert_eq!(s["health_check_enabled"], false);
+        assert_eq!(s["auto_switch"], false);
         // Missing proxy_mode key → rule (Merlin historical behaviour).
         assert_eq!(s["proxy_mode"], J::from("rule"), "{s}");
+    }
+
+    #[test]
+    fn auto_switch_opt_in_enables_probes_and_opt_out_preserves_them() {
+        let _env = TestEnv::new(SAMPLE);
+        let before = load_conf().unwrap();
+        let enabled = dispatch("set_auto_switch", &json!({"auto_switch":true}));
+        assert_eq!(enabled["ok"], true, "{enabled}");
+        assert_eq!(enabled["health_check_enabled"], true);
+        assert_eq!(enabled["auto_switch"], true);
+        assert_eq!(act_status(None)["auto_switch"], true);
+        let disabled = dispatch("set_auto_switch", &json!({"auto_switch":false}));
+        assert_eq!(disabled["ok"], true, "{disabled}");
+        assert_eq!(disabled["health_check_enabled"], true);
+        assert_eq!(disabled["auto_switch"], false);
+        let status = act_status(None);
+        assert_eq!(status["health_check_enabled"], true);
+        assert_eq!(status["auto_switch"], false);
+        let mut after = load_conf().unwrap();
+        after.remove("health_check");
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn auto_switch_respects_disabled_checks_and_preserves_custom_fields() {
+        let _env = TestEnv::new(&format!(
+            "{SAMPLE}health_check: {{enabled: false, auto_switch: true, interval_secs: 23, failure_threshold: 4, custom: keep}}\n"
+        ));
+        assert_eq!(act_status(None)["auto_switch"], false);
+        let mut expected = load_conf().unwrap();
+        let enabled = dispatch("set_auto_switch", &json!({"auto_switch":true}));
+        assert_eq!(enabled["ok"], true, "{enabled}");
+        expected["health_check"]["enabled"] = Y::Bool(true);
+        assert_eq!(load_conf().unwrap(), expected);
+        let disabled = dispatch("set_auto_switch", &json!({"auto_switch":false}));
+        assert_eq!(disabled["ok"], true, "{disabled}");
+        expected["health_check"]["auto_switch"] = Y::Bool(false);
+        assert_eq!(load_conf().unwrap(), expected);
+    }
+
+    #[test]
+    fn auto_switch_rejects_invalid_input_and_preserves_malformed_config() {
+        let _env = TestEnv::new(SAMPLE);
+        assert!(!read_only_action("set_auto_switch"));
+        for body in [json!({}), json!({"auto_switch":"false"})] {
+            assert_eq!(dispatch("set_auto_switch", &body)["ok"], false);
+        }
+        assert_eq!(fs::read_to_string(conf_path()).unwrap(), SAMPLE);
+        let invalid = format!("{SAMPLE}health_check: invalid\n");
+        fs::write(conf_path(), &invalid).unwrap();
+        let reply = dispatch("set_auto_switch", &json!({"auto_switch":true}));
+        assert_eq!(reply["ok"], false);
+        assert_eq!(fs::read_to_string(conf_path()).unwrap(), invalid);
     }
 
     #[test]

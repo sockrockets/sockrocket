@@ -85,13 +85,14 @@ console.log('PASS: manual HY2 fields, credentials, TLS, hopping, obfuscation and
 async function checkFileImport() {
   const calls = [], results = [], refreshes = [];
   const context = vm.createContext({
-    srElement, TextEncoder, TextDecoder,
+    srElement, TextEncoder, TextDecoder, CompressionStream, Response, Blob, btoa,
     srShowMsg: message => messages.push(message),
     toastResp: result => results.push(result),
     srRequestBodyLimit: () => 8 * 1024 * 1024,
     srApi: (...args) => calls.push(args),
     refreshNodeCatalogs: () => refreshes.push('nodes'), refreshStatus: () => refreshes.push('status')
   });
+  vm.runInContext(page.slice(page.indexOf('async function srFileBody'), page.indexOf('function srEsc(')), context);
   vm.runInContext(page.slice(page.indexOf('async function importNodeFile'), page.indexOf('function delNode(i)')), context);
   assert.match(page, /id="sr-node-file"[^>]*onchange="importNodeFile\(this\)"/);
   const text = '[Proxy]\n测试 = trojan, example.invalid, 443, password=sample';
@@ -110,6 +111,14 @@ async function checkFileImport() {
   await context.importNodeFile({files: [file]});
   calls.shift()[2]({ok: true, added: 0, updated: 1});
   assert.deepEqual(refreshes, ['nodes', 'status', 'nodes', 'status']);
+  const large = text.repeat(2000);
+  await context.importNodeFile({files:[new Blob([large])]});
+  const [, compressed, , fail] = calls.shift();
+  assert.equal(compressed.content, undefined);
+  assert.equal(require('node:zlib').gunzipSync(Buffer.from(compressed.file_gzip, 'base64')).toString(), large);
+  fail({staging:true});
+  assert.equal(srElement('node-import').disabled, false);
+  assert.match(messages.pop(), /尚未导入/);
   await context.importNodeFile({files: [new Blob([new Uint8Array([255])])]});
   assert.equal(calls.length, 0);
   assert.match(messages.pop(), /UTF-8/);

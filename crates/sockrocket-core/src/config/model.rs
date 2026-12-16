@@ -265,8 +265,8 @@ pub struct HealthCheckConfig {
     /// Consecutive probe failures before the node is considered dead (default: 2)
     #[serde(default = "default_health_failure_threshold")]
     pub failure_threshold: u32,
-    /// Automatically switch to the best reachable node on failure (default: true)
-    #[serde(default = "default_health_auto_switch")]
+    /// Switch the global node only after confirmed failures. Monitoring alone never switches.
+    #[serde(default)]
     pub auto_switch: bool,
 }
 
@@ -278,17 +278,13 @@ fn default_health_failure_threshold() -> u32 {
     2
 }
 
-fn default_health_auto_switch() -> bool {
-    true
-}
-
 impl Default for HealthCheckConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             interval_secs: default_health_interval(),
             failure_threshold: default_health_failure_threshold(),
-            auto_switch: default_health_auto_switch(),
+            auto_switch: false,
         }
     }
 }
@@ -903,8 +899,8 @@ pub struct RoutingRule {
     /// Merlin devices can link to the global destination rules in this group.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
-    /// Rule type: "domain", "domain-suffix", "domain-keyword", "ip-cidr",
-    /// "geoip", "dst-port", "match"/"final"
+    /// Rule type: "domain", "domain-suffix", "domain-keyword", "domain-set",
+    /// "domain-wildcard", "domain-pattern", "ip-cidr", "geoip", "dst-port", "match"/"final"
     pub rule_type: String,
     /// Match pattern
     pub pattern: String,
@@ -991,7 +987,7 @@ rules: []
         assert!(!config.health_check.enabled);
         assert_eq!(config.health_check.interval_secs, 60);
         assert_eq!(config.health_check.failure_threshold, 2);
-        assert!(config.health_check.auto_switch);
+        assert!(!config.health_check.auto_switch);
     }
 
     #[test]
@@ -1011,7 +1007,14 @@ health_check:
         assert!(config.health_check.enabled);
         assert_eq!(config.health_check.interval_secs, 60);
         assert_eq!(config.health_check.failure_threshold, 2);
-        assert!(config.health_check.auto_switch);
+        assert!(!config.health_check.auto_switch);
+    }
+
+    #[test]
+    fn health_check_keeps_explicit_failover_on_upgrade() {
+        let settings: HealthCheckConfig =
+            serde_yaml::from_str("enabled: true\nauto_switch: true\n").unwrap();
+        assert!(settings.enabled && settings.auto_switch);
     }
 
     #[test]

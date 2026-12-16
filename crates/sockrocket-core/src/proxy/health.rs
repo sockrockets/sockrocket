@@ -3,8 +3,8 @@
 //!
 //! The monitor snapshots the current [`SwappableOutbound`] and checks its
 //! default proxy with HTTPS, independently of domain routing rules. After `failure_threshold`
-//! consecutive failures (and with `auto_switch` on) it latency-tests all
-//! candidate nodes concurrently and swaps the shared outbound to the best
+//! consecutive failures (and with `auto_switch` on) it compares candidate
+//! HTTPS probes within a time budget and swaps the shared outbound to the best
 //! one, provided the active node still fails a final confirmation. Healthy
 //! nodes are kept regardless of candidate latency; recovered nodes are not
 //! replaced after the candidate search. The local listeners keep running untouched.
@@ -14,7 +14,7 @@
 //! boot or TUN re-enable fails over within seconds instead of waiting a
 //! full interval.
 //!
-//! The whole mechanism is opt-in via `health_check.enabled` (default off).
+//! Monitoring and failover have separate switches. Monitoring alone never switches.
 
 use std::sync::Arc;
 
@@ -71,6 +71,8 @@ pub enum HealthEvent {
         node_index: usize,
         node_name: String,
         node_key: String,
+        /// Identity of the failed node, for conditional persistence after a manual edit.
+        previous_node_key: Option<String>,
         latency_ms: u32,
     },
     /// Failover was attempted but no candidate node was reachable.
@@ -84,7 +86,6 @@ struct FailureTracker {
     candidate_cursor: usize,
     current: Option<usize>,
     avoided: std::collections::HashMap<usize, tokio::time::Instant>,
-    recent: Vec<usize>,
     last_outbound: Option<SharedOutbound>,
 }
 
@@ -96,7 +97,6 @@ impl FailureTracker {
             candidate_cursor: 0,
             current: None,
             avoided: Default::default(),
-            recent: vec![],
             last_outbound: None,
         }
     }
@@ -202,8 +202,11 @@ async fn probe_once(
         .0
         .default_proxy()
         .unwrap_or_else(|| snapshot.clone());
+    // Direct mode has no active proxy to replace. A failed direct probe must
+    // never turn a direct connection into a proxied one.
+    let auto_switch = config.auto_switch && !probe_outbound.0.is_direct();
     let probe = tokio::select! {
-        result = confirm_probe(config.auto_switch, || https_health_probe(&probe_outbound, PROBE_TIMEOUT_SECS)) => result,
+        result = confirm_probe(auto_switch, || https_health_probe(&probe_outbound, PROBE_TIMEOUT_SECS)) => result,
         _ = shutdown_rx.changed() => return false,
     };
     if !Arc::ptr_eq(&snapshot.0, &setup.swappable.current().0) {
@@ -212,11 +215,6 @@ async fn probe_once(
     match probe {
         Ok(ms) => {
             tracker.record_success();
-            if let Some(index) = tracker.current {
-                tracker.recent.retain(|i| *i != index);
-                tracker.recent.insert(0, index);
-                tracker.recent.truncate(4);
-            }
             let _ = events_tx.send(Some(HealthEvent::ProbeOk { latency_ms: ms }));
         }
         Err(e) => {
@@ -233,7 +231,7 @@ async fn probe_once(
                 error: format!("{:#}", e),
             }));
 
-            if !(should_switch && config.auto_switch) {
+            if !(should_switch && auto_switch) {
                 return true;
             }
             // Reset so a failed failover does not re-trigger on every tick.
@@ -280,10 +278,11 @@ async fn probe_once(
                                 return true;
                             }
                             tracker.last_outbound = Some(outbound);
-                            tracker.current = Some(index);
-                            tracker.recent.retain(|i| *i != index);
-                            tracker.recent.insert(0, index);
-                            tracker.recent.truncate(4);
+                            let previous_node_key = tracker
+                                .current
+                                .replace(index)
+                                .and_then(|i| setup.nodes.get(i))
+                                .map(crate::config::dedup::node_fingerprint);
                             tracing::info!(
                                 "health check: auto-switched to node index {} ({} ms)",
                                 index,
@@ -293,6 +292,7 @@ async fn probe_once(
                                 node_index: index,
                                 node_name: node.name.clone(),
                                 node_key: crate::config::dedup::node_fingerprint(node),
+                                previous_node_key,
                                 latency_ms: ms,
                             }));
                         }
@@ -375,39 +375,6 @@ async fn run(
     tracing::info!("health check stopped");
 }
 
-/// Latency-test all candidate nodes concurrently and return the index and
-/// latency of the fastest reachable one.
-// Previously successful nodes are revalidated before reuse; no blind switch.
-async fn find_replacement(nodes: &[Node], tracker: &mut FailureTracker) -> Option<(usize, u32)> {
-    for index in tracker
-        .recent
-        .iter()
-        .copied()
-        .filter(|i| !tracker.avoided.contains_key(i))
-        .take(1)
-        .collect::<Vec<_>>()
-    {
-        if tracker.avoided.contains_key(&index) {
-            continue;
-        }
-        if let Some(node) = nodes.get(index) {
-            if let Ok(outbound) = create_outbound_unwarmed(node)
-                && let Ok(ms) = https_health_probe(&outbound, CANDIDATE_TIMEOUT_SECS).await
-            {
-                return Some((index, ms));
-            }
-            tracker.avoided.insert(
-                index,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(120),
-            );
-        }
-    }
-    let available = eligible_candidates(nodes, &tracker.avoided);
-    let candidates: Vec<_> = available.iter().map(|(_, node)| (*node).clone()).collect();
-    let (index, ms) = find_best_node(&candidates, &mut tracker.candidate_cursor).await?;
-    Some((available[index].0, ms))
-}
-
 fn eligible_candidates<'a>(
     nodes: &'a [Node],
     avoided: &std::collections::HashMap<usize, tokio::time::Instant>,
@@ -418,19 +385,19 @@ fn eligible_candidates<'a>(
         .map(crate::config::dedup::node_fingerprint)
         .collect();
     let mut seen = std::collections::HashSet::new();
-    let available: Vec<_> = nodes
+    nodes
         .iter()
         .enumerate()
         .filter(|(_, node)| {
             let key = crate::config::dedup::node_fingerprint(node);
             !excluded.contains(&key) && seen.insert(key)
         })
-        .collect();
-    available
+        .collect()
 }
 
-async fn find_best_node(nodes: &[Node], cursor: &mut usize) -> Option<(usize, u32)> {
-    find_best_node_with(nodes, cursor, |node| async move {
+/// Even a previously working node competes on its current HTTPS result.
+async fn find_replacement(nodes: &[Node], tracker: &mut FailureTracker) -> Option<(usize, u32)> {
+    find_replacement_with(nodes, tracker, |node| async move {
         let outbound = create_outbound_unwarmed(&node).ok()?;
         https_health_probe(&outbound, CANDIDATE_TIMEOUT_SECS)
             .await
@@ -439,9 +406,9 @@ async fn find_best_node(nodes: &[Node], cursor: &mut usize) -> Option<(usize, u3
     .await
 }
 
-async fn find_best_node_with<F, Fut>(
+async fn find_replacement_with<F, Fut>(
     nodes: &[Node],
-    cursor: &mut usize,
+    tracker: &mut FailureTracker,
     probe: F,
 ) -> Option<(usize, u32)>
 where
@@ -449,13 +416,14 @@ where
     Fut: std::future::Future<Output = Option<u32>> + Send + 'static,
 {
     let mut set = tokio::task::JoinSet::new();
-    let mut ordered: Vec<_> = nodes.iter().cloned().enumerate().collect();
+    let mut ordered = eligible_candidates(nodes, &tracker.avoided);
+    // Historical latency affects probe order only. Compare fresh results below.
     ordered.sort_by_key(|(_, node)| node.latency_ms.unwrap_or(u32::MAX));
     if ordered.is_empty() {
         return None;
     }
     let count = ordered.len();
-    ordered.rotate_left(*cursor % count);
+    ordered.rotate_left(tracker.candidate_cursor % count);
     let mut candidates = ordered.into_iter();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut best: Option<(usize, u32)> = None;
@@ -466,8 +434,8 @@ where
                 break;
             };
             // Advance when scheduled, including probes canceled by the round deadline.
-            *cursor = (*cursor + 1) % count;
-            let future = probe(node);
+            tracker.candidate_cursor = (tracker.candidate_cursor + 1) % count;
+            let future = probe(node.clone());
             set.spawn(async move { future.await.map(|ms| (index, ms)) });
         }
         let result = tokio::select! {
@@ -478,7 +446,7 @@ where
             break;
         };
         if let Ok(Some((index, ms))) = result
-            && best.is_none_or(|(_, best_ms)| ms < best_ms)
+            && best.is_none_or(|(best_index, best_ms)| (ms, index) < (best_ms, best_index))
         {
             best = Some((index, ms));
         }
@@ -605,15 +573,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn find_best_node_returns_none_when_all_unreachable() {
+    async fn find_replacement_returns_none_when_all_unreachable() {
         let nodes = vec![dead_node("a"), dead_node("b")];
-        assert_eq!(find_best_node(&nodes, &mut 0).await, None);
+        assert_eq!(
+            find_replacement(&nodes, &mut FailureTracker::new(2)).await,
+            None
+        );
+    }
+
+    fn distinct_nodes(count: u16) -> Vec<Node> {
+        (0..count)
+            .map(|i| {
+                let mut node = dead_node(&i.to_string());
+                node.port = i + 1;
+                node
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fastest_live_candidate_wins_even_when_tested_last() {
+        let mut nodes = distinct_nodes(7);
+        nodes[1].latency_ms = Some(1);
+        nodes[6].latency_ms = Some(999);
+        let mut tracker = FailureTracker::new(2);
+        tracker.avoided.insert(0, tokio::time::Instant::now());
+        let winner = find_replacement_with(&nodes, &mut tracker, |node| async move {
+            assert_ne!(node.name, "0");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            match node.name.as_str() {
+                "1" => Some(120),
+                "6" => Some(15),
+                _ => None,
+            }
+        })
+        .await;
+        assert_eq!(winner, Some((6, 15)));
     }
 
     #[tokio::test(start_paused = true)]
     async fn bounded_rounds_eventually_reach_candidates_after_silent_prefix() {
-        let nodes: Vec<_> = (0..12).map(|i| dead_node(&i.to_string())).collect();
-        let mut cursor = 0;
+        let nodes = distinct_nodes(12);
+        let mut tracker = FailureTracker::new(2);
         let probe = |node: Node| async move {
             if node.name == "8" {
                 Some(10)
@@ -621,12 +622,18 @@ mod tests {
                 std::future::pending::<Option<u32>>().await
             }
         };
-        assert_eq!(find_best_node_with(&nodes, &mut cursor, probe).await, None);
-        assert_eq!(cursor, 4);
-        assert_eq!(find_best_node_with(&nodes, &mut cursor, probe).await, None);
-        assert_eq!(cursor, 8);
         assert_eq!(
-            find_best_node_with(&nodes, &mut cursor, probe).await,
+            find_replacement_with(&nodes, &mut tracker, probe).await,
+            None
+        );
+        assert_eq!(tracker.candidate_cursor, 4);
+        assert_eq!(
+            find_replacement_with(&nodes, &mut tracker, probe).await,
+            None
+        );
+        assert_eq!(tracker.candidate_cursor, 8);
+        assert_eq!(
+            find_replacement_with(&nodes, &mut tracker, probe).await,
             Some((8, 10))
         );
     }
@@ -652,11 +659,10 @@ mod tests {
         monitor.stop().await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn silent_tunnel_triggers_failover_instead_of_reporting_healthy() {
+    fn silent_setup(direct: bool) -> HealthCheckSetup {
         use crate::proxy::connector::{BoxProxyStream, Outbound};
 
-        struct SilentTunnel;
+        struct SilentTunnel(bool);
         impl Outbound for SilentTunnel {
             fn connect(
                 &self,
@@ -677,9 +683,13 @@ mod tests {
             fn name(&self) -> &str {
                 "silent tunnel"
             }
+
+            fn is_direct(&self) -> bool {
+                self.0
+            }
         }
 
-        let setup = HealthCheckSetup {
+        HealthCheckSetup {
             config: HealthCheckConfig {
                 enabled: true,
                 interval_secs: 60,
@@ -689,10 +699,46 @@ mod tests {
             nodes: vec![],
             active_node: None,
             swappable: Arc::new(SwappableOutbound::new(SharedOutbound(Arc::new(
-                SilentTunnel,
+                SilentTunnel(direct),
             )))),
             outbound_factory: Arc::new(|_| None),
-        };
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn monitoring_only_and_direct_mode_keep_selection_after_repeated_failures() {
+        for (direct, auto_switch) in [(false, false), (true, true)] {
+            let mut setup = silent_setup(direct);
+            setup.config.auto_switch = auto_switch;
+            setup.nodes = distinct_nodes(2);
+            let original = setup.swappable.current();
+            let (events_tx, events_rx) = watch::channel(None);
+            let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let mut tracker = FailureTracker::new(1);
+            tracker.current = Some(0);
+            for expected in 1..=3 {
+                assert!(
+                    probe_once(
+                        &setup,
+                        &setup.config,
+                        &mut tracker,
+                        &events_tx,
+                        &mut shutdown_rx
+                    )
+                    .await
+                );
+                assert!(
+                    matches!(&*events_rx.borrow(), Some(HealthEvent::ProbeFailed {consecutive_failures, ..}) if *consecutive_failures == expected)
+                );
+                assert!(tracker.avoided.is_empty());
+                assert!(Arc::ptr_eq(&original.0, &setup.swappable.current().0));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_tunnel_triggers_failover_instead_of_reporting_healthy() {
+        let setup = silent_setup(false);
         let (events_tx, mut events_rx) = watch::channel(None);
         let mut monitor = HealthMonitor::spawn(setup, events_tx);
         tokio::time::timeout(std::time::Duration::from_secs(15), async {

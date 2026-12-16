@@ -545,7 +545,11 @@ async fn async_main() -> Result<()> {
         config.http_port
     );
 
-    // Node health check + auto-switch (opt-in via `health_check.enabled`).
+    // Seed the UI before the first probe. A later hot reload can enable
+    // monitoring even if the daemon started with health checks off.
+    update_health_state(|s| {
+        s.begin_run(active_index, selected.map(|n| n.name.clone()));
+    });
     let mut outbound_factory = make_outbound_factory(router.clone(), &config);
     if config.health_check.enabled {
         service.enable_health_check(HealthCheckSetup {
@@ -561,93 +565,83 @@ async fn async_main() -> Result<()> {
             config.health_check.failure_threshold,
             config.health_check.auto_switch
         );
-        if let Some(mut rx) = service.health_events() {
-            let health_config_path = config_path.clone();
-            let traffic_ledger = traffic_ledger.clone();
-            spawn_background(async move {
-                while rx.changed().await.is_ok() {
-                    match rx.borrow().clone() {
-                        Some(HealthEvent::ProbeOk { latency_ms }) => {
-                            tracing::debug!("health probe ok ({} ms)", latency_ms);
-                            update_health_state(|s| s.record_probe_ok(latency_ms, unix_now()));
-                        }
-                        Some(HealthEvent::ProbeFailed {
-                            consecutive_failures,
-                            error,
-                        }) => {
-                            tracing::warn!(
-                                "health probe failed ({} in a row): {}",
-                                consecutive_failures,
-                                error
-                            );
-                            update_health_state(|s| {
-                                s.consecutive_failures = consecutive_failures;
-                                s.last_probe_at = Some(unix_now());
-                                s.last_error = Some(error);
-                            });
-                        }
-                        Some(HealthEvent::AutoSwitched {
-                            node_index,
-                            node_name,
-                            node_key,
-                            latency_ms,
-                        }) => {
-                            tracing::info!(
-                                "auto-switched to node index {} ({} ms)",
-                                node_index,
-                                latency_ms
-                            );
-                            update_health_state(|s| {
-                                s.current_node = Some(node_index);
-                                s.current_node_name = Some(node_name.clone());
-                                s.consecutive_failures = 0;
-                                s.last_probe_ms = Some(latency_ms);
-                                s.last_probe_at = Some(unix_now());
-                                s.switch_count += 1;
-                                s.last_switch = Some(SwitchRecord {
-                                    at: unix_now(),
-                                    node_index,
-                                    node_name: node_name.clone(),
-                                    latency_ms,
-                                });
-                            });
-                            // Persist the failover target so a daemon restart
-                            // comes up on the working node instead of the dead
-                            // one (which would cost failure_threshold probes
-                            // of downtime before switching again).
-                            // The outbound already points at the new node.
-                            let target = set_catalog_active(&node_public_id(&node_key), &node_name);
-                            traffic_ledger.set_current_node(
-                                Some(target.id.clone()),
-                                Some(target.name.clone()),
-                            );
-                            traffic_ledger.set_current_subscription(
-                                target.subscription_id.clone(),
-                                target.subscription_name.clone(),
-                            );
-                            if let Err(e) = sockrocket_core::config::storage::persist_active_node(
-                                Path::new(&health_config_path),
-                                &node_key,
-                            ) {
-                                tracing::warn!("failed to persist active_node: {e:#}");
-                            }
-                        }
-                        Some(HealthEvent::SwitchFailed { reason }) => {
-                            tracing::warn!("auto-switch failed: {}", reason);
-                            update_health_state(|s| {
-                                s.last_error = Some(reason);
-                            });
-                        }
-                        None => {}
+    }
+    if let Some(mut rx) = service.health_events() {
+        let health_config_path = config_path.clone();
+        let traffic_ledger = traffic_ledger.clone();
+        spawn_background(async move {
+            while rx.changed().await.is_ok() {
+                let event = rx.borrow_and_update().clone();
+                match event {
+                    Some(HealthEvent::ProbeOk { latency_ms }) => {
+                        tracing::debug!("health probe ok ({} ms)", latency_ms);
+                        update_health_state(|s| s.record_probe_ok(latency_ms, unix_now()));
                     }
+                    Some(HealthEvent::ProbeFailed {
+                        consecutive_failures,
+                        error,
+                    }) => {
+                        tracing::warn!(
+                            "health probe failed ({} in a row): {}",
+                            consecutive_failures,
+                            error
+                        );
+                        update_health_state(|s| {
+                            s.consecutive_failures = consecutive_failures;
+                            s.last_probe_at = Some(unix_now());
+                            s.last_error = Some(error);
+                        });
+                    }
+                    Some(HealthEvent::AutoSwitched {
+                        node_index,
+                        node_name,
+                        node_key,
+                        previous_node_key,
+                        latency_ms,
+                    }) => {
+                        match sockrocket_core::config::storage::persist_active_node(
+                            Path::new(&health_config_path),
+                            previous_node_key.as_deref(),
+                            &node_key,
+                        ) {
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(e) => tracing::warn!("failed to persist active_node: {e:#}"),
+                        }
+                        tracing::info!(
+                            "auto-switched to node index {} ({} ms)",
+                            node_index,
+                            latency_ms
+                        );
+                        update_health_state(|s| {
+                            s.current_node = Some(node_index);
+                            s.current_node_name = Some(node_name.clone());
+                            s.record_probe_ok(latency_ms, unix_now());
+                            s.switch_count += 1;
+                            s.last_switch = Some(SwitchRecord {
+                                at: unix_now(),
+                                node_index,
+                                node_name: node_name.clone(),
+                                latency_ms,
+                            });
+                        });
+                        let target = set_catalog_active(&node_public_id(&node_key), &node_name);
+                        traffic_ledger
+                            .set_current_node(Some(target.id.clone()), Some(target.name.clone()));
+                        traffic_ledger.set_current_subscription(
+                            target.subscription_id.clone(),
+                            target.subscription_name.clone(),
+                        );
+                    }
+                    Some(HealthEvent::SwitchFailed { reason }) => {
+                        tracing::warn!("auto-switch failed: {}", reason);
+                        update_health_state(|s| {
+                            s.last_error = Some(reason);
+                        });
+                    }
+                    None => {}
                 }
-            });
-        }
-        // Seed the state file so the UI can show the active node before any
-        // probe event fires. The file survives a daemon restart, and its
-        // node index, failure, and switch history belong to the previous run.
-        update_health_state(|s| {
-            s.begin_run(active_index, selected.map(|n| n.name.clone()));
+            }
         });
     }
 
@@ -661,7 +655,6 @@ async fn async_main() -> Result<()> {
     );
 
     let diagnostic_stats = service.stats().clone();
-    update_health_state(|health| health.config_apply = Default::default());
     if let Err(error) = inbound_start {
         let _rejected = config_apply::ApplyAttempt::begin(&[]);
         tracing::error!("入站监听启动失败：{error:#}");
@@ -918,6 +911,19 @@ async fn async_main() -> Result<()> {
                                     *set = collect_server_domains(&new_config.nodes);
                                 }
                                 outbound_factory = make_outbound_factory(new_router, &new_config);
+                                update_health_state(|state| {
+                                    let name = new_index.map(|i| new_config.nodes[i].name.clone());
+                                    if state.current_node != new_index || state.current_node_name != name
+                                        || !new_config.health_check.enabled
+                                    {
+                                        state.current_node = new_index;
+                                        state.current_node_name = name;
+                                        state.last_probe_at = None;
+                                        state.last_probe_ms = None;
+                                        state.consecutive_failures = 0;
+                                        state.last_error = None;
+                                    }
+                                });
                                 // Disabling health checks must also stop the old monitor.
                                 {
                                     service

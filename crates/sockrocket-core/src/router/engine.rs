@@ -7,6 +7,7 @@ use lru::LruCache;
 
 use super::geoip::{GeoIpDb, parse_cidr};
 use crate::config::model::RoutingRule;
+use crate::config::rules_batch::normalize_domain_pattern;
 
 mod bindings;
 use bindings::{DeviceBindings, RuleView};
@@ -40,6 +41,9 @@ pub fn validate_rule(rule: &RoutingRule) -> Result<(), &'static str> {
             {
                 return Err("Invalid domain routing pattern");
             }
+        }
+        kind @ ("domain-wildcard" | "domain-pattern") => {
+            normalize_domain_pattern(kind, &rule.pattern).map_err(|_| "Invalid domain pattern")?;
         }
         "domain-set" => {
             if crate::config::rules_batch::domain_set_members(&rule.pattern)
@@ -115,6 +119,10 @@ pub enum MatchRule {
     DomainSet(Arc<DomainSet>),
     /// Domain keyword match: contains "google"
     DomainKeyword(String),
+    /// Mihomo DOMAIN-WILDCARD matches characters across label boundaries.
+    DomainWildcard(String),
+    /// A Clash domain provider pattern matches whole labels.
+    DomainPattern(String),
     /// IPv4/IPv6 CIDR match
     IpCidr { addr: IpAddr, prefix_len: u8 },
     /// GeoIP country code (e.g., "CN", "US")
@@ -472,6 +480,66 @@ impl RouteDecision {
     }
 }
 
+// Match the whole ASCII name. Only the most recent star needs a retry
+// position, so consecutive stars and near misses cannot cause exponential work.
+fn wildcard_matches(pattern: &str, host: &str) -> bool {
+    let (pattern, host) = (pattern.as_bytes(), host.as_bytes());
+    let (mut p, mut h) = (0, 0);
+    let mut star = None;
+    while h < host.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, h));
+            }
+            Some(c) if *c == b'?' || *c == host[h] => {
+                p += 1;
+                h += 1;
+            }
+            _ => {
+                let Some((resume, consumed)) = star else {
+                    return false;
+                };
+                p = resume;
+                h = consumed + 1;
+                star = Some((p, h));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+// A provider '*' consumes exactly one label. Match right-to-left to
+// distinguish an exact label count, a required subdomain (.) and an
+// optional chain of subdomains (+.) without allocating a label vector.
+fn domain_pattern_matches(pattern: &str, host: &str) -> bool {
+    let mut labels = host.rsplit('.');
+    let body = pattern
+        .strip_prefix("+.")
+        .or_else(|| pattern.strip_prefix('.'))
+        .unwrap_or(pattern);
+    for part in body.rsplit('.') {
+        let Some(label) = labels.next() else {
+            return false;
+        };
+        if part != "*" && part != label {
+            return false;
+        }
+    }
+    pattern.starts_with("+.") || pattern.starts_with('.') == labels.next().is_some()
+}
+
+fn is_pattern_host(host: &str) -> bool {
+    // A domain glob must not capture connections to literal addresses.
+    !host.is_empty()
+        && host.len() <= 253
+        && host.is_ascii()
+        && !host.contains(':')
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && !(host.as_bytes()[0].is_ascii_digit() && host.parse::<Ipv4Addr>().is_ok())
+}
+
 impl MatchRule {
     pub(crate) fn compile_domain(kind: &str, pattern: &str) -> Option<Self> {
         match kind {
@@ -486,6 +554,12 @@ impl MatchRule {
                 }))
             }
             "domain-keyword" => Some(Self::DomainKeyword(pattern.to_lowercase())),
+            "domain-wildcard" => normalize_domain_pattern(kind, pattern)
+                .ok()
+                .map(Self::DomainWildcard),
+            "domain-pattern" => normalize_domain_pattern(kind, pattern)
+                .ok()
+                .map(Self::DomainPattern),
             _ => None,
         }
     }
@@ -500,6 +574,12 @@ impl MatchRule {
                     || host_lower == suffix.trim_start_matches('.')
             }
             Self::DomainKeyword(keyword) => host_lower.contains(keyword.as_str()),
+            Self::DomainWildcard(pattern) => {
+                is_pattern_host(host_lower) && wildcard_matches(pattern, host_lower)
+            }
+            Self::DomainPattern(pattern) => {
+                is_pattern_host(host_lower) && domain_pattern_matches(pattern, host_lower)
+            }
             _ => false,
         }
     }
@@ -615,8 +695,7 @@ impl Router {
         decision
     }
 
-    /// Evaluate only the DOMAIN rules (domain / domain-suffix /
-    /// domain-keyword) for `host`; `None` when no domain rule matches.
+    /// Evaluate only domain rules for `host`; `None` when no domain rule matches.
     ///
     /// Unlike [`route`](Self::route) this never falls through to IP rules,
     /// the catch-all, or the default action — it answers the narrow
@@ -715,7 +794,9 @@ impl Router {
             MatchRule::DomainSet(_)
             | MatchRule::Domain(_)
             | MatchRule::DomainSuffix(_)
-            | MatchRule::DomainKeyword(_) => rule.matches_domain(host_lower),
+            | MatchRule::DomainKeyword(_)
+            | MatchRule::DomainWildcard(_)
+            | MatchRule::DomainPattern(_) => rule.matches_domain(host_lower),
 
             MatchRule::IpCidr { addr, prefix_len } => {
                 ip.is_some_and(|ip| cidr_match(ip, *addr, *prefix_len))
@@ -1114,6 +1195,50 @@ mod tests {
         assert_eq!(router.route("www.google.com", 443), RouteAction::Proxy);
         assert_eq!(router.route("googleapis.com", 443), RouteAction::Proxy);
         assert_eq!(router.route("example.com", 443), RouteAction::Proxy); // default
+    }
+
+    #[test]
+    fn wildcard_matches_characters_across_labels_without_recursive_backtracking() {
+        let pattern = "api-?*end.example";
+        assert!(wildcard_matches(pattern, "api-1end.example"));
+        assert!(wildcard_matches(pattern, "api-1.sub.end.example"));
+        assert!(!wildcard_matches(pattern, "api-end.example"));
+        assert!(!wildcard_matches(pattern, "xapi-1end.example"));
+        assert!(!wildcard_matches(pattern, "api-1end.example.org"));
+        assert!(wildcard_matches("a**b*c*", "aaabbbc"));
+        assert!(!wildcard_matches(
+            &format!("{}z", "*a".repeat(60)),
+            &"a".repeat(200)
+        ));
+    }
+
+    #[test]
+    fn provider_patterns_keep_label_boundaries_and_apex_semantics() {
+        for (pattern, expected) in [
+            ("example.org", [true, false, false]),
+            ("*.example.org", [false, true, false]),
+            (".example.org", [false, true, true]),
+            ("+.example.org", [true, true, true]),
+            ("+.*.org", [true, true, true]),
+            (".*.example.org", [false, false, true]),
+            ("*.b.*.org", [false, false, true]),
+        ] {
+            for (host, matched) in ["example.org", "b.example.org", "a.b.example.org"]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(
+                    domain_pattern_matches(pattern, host),
+                    matched,
+                    "{pattern} / {host}"
+                );
+            }
+            assert!(!domain_pattern_matches(pattern, "example.org.net"));
+        }
+        let pattern = MatchRule::DomainPattern("*.*.*.*".into());
+        assert!(!pattern.matches_domain("192.0.2.1"));
+        assert!(!pattern.matches_domain("abc..example.org"));
+        assert!(pattern.matches_domain("a.b.example.org"));
     }
 
     #[test]

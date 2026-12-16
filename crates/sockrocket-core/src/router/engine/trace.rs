@@ -170,6 +170,8 @@ fn step(entry: RuleView<'_>, outcome: &'static str) -> RouteTraceStep {
         MatchRule::Domain(p) => ("domain", p.clone()),
         MatchRule::DomainSuffix(p) => ("domain-suffix", p.trim_start_matches('.').into()),
         MatchRule::DomainKeyword(p) => ("domain-keyword", p.clone()),
+        MatchRule::DomainWildcard(p) => ("domain-wildcard", p.clone()),
+        MatchRule::DomainPattern(p) => ("domain-pattern", p.clone()),
         MatchRule::IpCidr { addr, prefix_len } => ("ip-cidr", format!("{addr}/{prefix_len}")),
         MatchRule::GeoIp(p) => ("geoip", p.clone()),
         MatchRule::DstPort { min, max } => (
@@ -210,6 +212,34 @@ mod tests {
             name: String::new(),
             group: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn trace_matches_compiled_wildcard_and_provider_rules() {
+        let rules = [
+            rule("domain-pattern", "*.EXAMPLE.org", "direct", "", 0),
+            rule("domain-wildcard", "a?*.example.org", "reject", "", 0),
+        ];
+        for r in &rules {
+            validate_rule(r).unwrap();
+        }
+        assert!(validate_rule(&rule("domain-pattern", "p*.example.org", "reject", "", 0)).is_err());
+        let router = Router::new(RuleSet::from_config(&rules));
+        for (host, index, action) in [
+            ("API.EXAMPLE.ORG.", 0, RouteAction::Direct),
+            ("Api.Inner.EXAMPLE.org", 1, RouteAction::Reject),
+        ] {
+            let trace = router.trace_route(host, 443, None, None, false).await;
+            assert_eq!(trace.matched_rule, Some(index));
+            assert_eq!(trace.action, action);
+            assert_eq!(trace.dns, "not_needed");
+            let step = trace.steps.last().unwrap();
+            assert_eq!(step.rule_type, rules[index].rule_type);
+            assert_eq!(step.pattern, rules[index].pattern.to_ascii_lowercase());
+            assert_eq!(router.route(host, 443), action);
+            assert_eq!(router.route_domain_only(host), Some(action));
+        }
+        assert_eq!(router.route_domain_only("example.org"), None);
     }
 
     #[tokio::test]

@@ -250,8 +250,9 @@ pub fn atomic_write_private(
     result
 }
 
-/// Save the failover target against the current node list without replacing other YAML fields.
-pub fn persist_active_node(path: &Path, fingerprint: &str) -> Result<()> {
+/// Commit a failover only if the user still has the failed node selected.
+/// Return false for an event superseded by a manual change or a disabled policy.
+pub fn persist_active_node(path: &Path, previous: Option<&str>, fingerprint: &str) -> Result<bool> {
     let _transaction = MutationGuard::acquire(path)?;
     anyhow::ensure!(
         !path
@@ -263,6 +264,17 @@ pub fn persist_active_node(path: &Path, fingerprint: &str) -> Result<()> {
     );
     let mut value = parse_yaml_document(&fs::read_to_string(path)?)?;
     let current = super::model::AppConfig::from_yaml_value(value.clone())?;
+    // Re-read under the same lock as manual selection. The daemon can be up
+    // to one hot-reload interval behind the file by the time this event arrives.
+    let active = current.nodes.get(current.active_node.unwrap_or(0));
+    if !current.health_check.enabled
+        || !current.health_check.auto_switch
+        || current.proxy_mode == super::model::ProxyMode::Direct
+        || previous.is_none()
+        || active.map(super::dedup::node_fingerprint).as_deref() != previous
+    {
+        return Ok(false);
+    }
     let index = current
         .nodes
         .iter()
@@ -274,7 +286,8 @@ pub fn persist_active_node(path: &Path, fingerprint: &str) -> Result<()> {
             serde_yaml::Value::Number(index.into()),
         );
     }
-    atomic_write_private(path, &serde_yaml::to_string(&value)?, true)
+    atomic_write_private(path, &serde_yaml::to_string(&value)?, true)?;
+    Ok(true)
 }
 
 /// Replace `nodes`, `subscriptions`, and `active_node` in an existing config
@@ -356,18 +369,23 @@ mod tests {
         assert_eq!(reopened.nodes[0].server, "192.0.2.1");
         assert_eq!(reopened.active_node, Some(0));
         config.active_node = None;
+        config.health_check.enabled = true;
+        config.health_check.auto_switch = true;
+        let mut backup = config.nodes[0].clone();
+        backup.name = "Example B".into();
+        backup.port = 8443;
+        config.nodes.push(backup);
+        let previous = super::super::dedup::node_fingerprint(&config.nodes[0]);
+        let target = super::super::dedup::node_fingerprint(&config.nodes[1]);
         let original =
             serde_yaml::to_string(&config).unwrap() + "merlin_extension: !private [one, two]\n";
         fs::write(&path, &original).unwrap();
-        assert!(persist_active_node(&path, "removed").is_err());
+        assert!(persist_active_node(&path, Some(&previous), "removed").is_err());
+        assert!(!persist_active_node(&path, Some("stale"), &target).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
-        persist_active_node(
-            &path,
-            &super::super::dedup::node_fingerprint(&config.nodes[0]),
-        )
-        .unwrap();
+        assert!(persist_active_node(&path, Some(&previous), &target).unwrap());
         let saved = parse_yaml_document(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["active_node"].as_u64(), Some(0));
+        assert_eq!(saved["active_node"].as_u64(), Some(1));
         assert_eq!(
             saved["merlin_extension"],
             parse_yaml_document(&original).unwrap()["merlin_extension"]
@@ -376,6 +394,15 @@ mod tests {
             fs::read_to_string(path.with_extension("yaml.bak")).unwrap(),
             original
         );
+        for (enabled, auto_switch) in [(true, true), (true, false), (false, true)] {
+            config.active_node = Some(if auto_switch && enabled { 1 } else { 0 });
+            config.health_check.enabled = enabled;
+            config.health_check.auto_switch = auto_switch;
+            let manual = serde_yaml::to_string(&config).unwrap();
+            fs::write(&path, &manual).unwrap();
+            assert!(!persist_active_node(&path, Some(&previous), &target).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), manual);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
