@@ -1,7 +1,7 @@
 //! Named rule group bindings and editor operations.
 
 use crate::config::model::{DeviceRuleGroup, RoutingRule};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// How unassigned clients use each global destination member. Legacy files
 /// implicitly include other named groups alongside their saved bindings.
@@ -203,8 +203,7 @@ pub fn snapshot_rule_group(rules: &[RoutingRule], group: &str) -> Option<RuleGro
     })
 }
 
-/// Replace every member of `old_group` with `incoming`, keeping the block's
-/// position. Fails when the new group name already belongs to a different block.
+/// Replace the supplied group without moving its members ahead of other groups.
 pub fn replace_rule_group(
     rules: &mut Vec<RoutingRule>,
     old_group: &str,
@@ -216,29 +215,156 @@ pub fn replace_rule_group(
 pub fn replace_rule_group_where(
     rules: &mut Vec<RoutingRule>,
     old_group: &str,
-    mut incoming: Vec<RoutingRule>,
+    incoming: Vec<RoutingRule>,
     include: impl Fn(&RoutingRule) -> bool,
 ) -> Result<usize, String> {
-    super::rules_batch::deduplicate_group(&mut incoming);
-    if incoming.is_empty() {
-        return Err("分组里至少要有一条规则".into());
+    replace_group(rules, old_group, incoming, include, |_, _| {})
+}
+
+/// Text editors omit flags and priorities. Recover them before resolving
+/// duplicates, unless the user explicitly changed them for the whole group.
+pub fn save_rule_group_edits(
+    rules: &mut Vec<RoutingRule>,
+    old_group: &str,
+    incoming: Vec<RoutingRule>,
+    include: impl Fn(&RoutingRule) -> bool,
+    enabled: Option<bool>,
+    priority: Option<i32>,
+) -> Result<usize, String> {
+    replace_group(rules, old_group, incoming, include, |row, old| {
+        row.enabled = enabled.unwrap_or_else(|| old.map_or(row.enabled, |r| r.enabled));
+        row.priority = priority.unwrap_or_else(|| old.map_or(row.priority, |r| r.priority));
+        if row.name.is_empty()
+            && let Some(old) = old
+        {
+            row.name.clone_from(&old.name);
+        }
+    })
+}
+
+// Match before shrinking DOMAIN-SETs. A legacy file can contain several
+// actions for the same match, even repeated rows with different priorities.
+fn match_editor_rows(
+    rules: &[RoutingRule],
+    slots: &[usize],
+    incoming: &[RoutingRule],
+) -> Vec<Option<usize>> {
+    use super::rules_batch::editor_key;
+    let mut first = HashMap::with_capacity(slots.len());
+    let mut variants = HashMap::new();
+    for (i, &pos) in slots.iter().enumerate() {
+        let rule = &rules[pos];
+        let key = editor_key(rule);
+        let initial = *first.entry(key.clone()).or_insert(i);
+        if initial != i {
+            let target = rules[slots[initial]].target.as_str();
+            variants
+                .entry((key.clone(), target))
+                .or_insert_with(|| VecDeque::from([initial]));
+            variants
+                .entry((key, rule.target.as_str()))
+                .or_default()
+                .push_back(i);
+        }
     }
-    let new_name = incoming[0].group.trim().to_string();
-    if !same_rule_group(&new_name, old_group)
+    incoming
+        .iter()
+        .map(|row| {
+            let key = editor_key(row);
+            let initial = first.get(&key).copied();
+            variants
+                .get_mut(&(key, row.target.as_str()))
+                .and_then(VecDeque::pop_front)
+                .or(initial)
+        })
+        .collect()
+}
+
+// Fill gaps up to the next unchanged row. New lines that do not fit share
+// that row's slot. An explicit reorder instead uses the old slots in sequence.
+fn edit_positions(slots: &[usize], matches: &[Option<usize>]) -> Vec<usize> {
+    let mut positions = Vec::with_capacity(matches.len());
+    let mut next = 0;
+    let last = slots.len() - 1;
+    for (line, &matched) in matches.iter().enumerate() {
+        let Some(index) = matched else { continue };
+        if index < next {
+            return (0..matches.len()).map(|i| slots[i.min(last)]).collect();
+        }
+        while positions.len() < line {
+            positions.push(slots[next.min(index)]);
+            next += 1;
+        }
+        positions.push(slots[index]);
+        next = index + 1;
+    }
+    while positions.len() < matches.len() {
+        positions.push(slots[next.min(last)]);
+        next += 1;
+    }
+    positions
+}
+
+fn replace_group(
+    rules: &mut Vec<RoutingRule>,
+    old_group: &str,
+    mut incoming: Vec<RoutingRule>,
+    include: impl Fn(&RoutingRule) -> bool,
+    restore: impl Fn(&mut RoutingRule, Option<&RoutingRule>),
+) -> Result<usize, String> {
+    let slots: Vec<_> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| same_rule_group(&r.group, old_group) && include(r))
+        .map(|(i, _)| i)
+        .collect();
+    let matches = match_editor_rows(rules, &slots, &incoming);
+    for (row, &matched) in incoming.iter_mut().zip(&matches) {
+        restore(row, matched.map(|i| &rules[slots[i]]));
+    }
+    let keep = super::rules_batch::deduplicate_group(&mut incoming);
+    let Some(first) = keep.iter().position(|&k| k) else {
+        return Err("分组里至少要有一条规则".into());
+    };
+    let new_name = incoming[first].group.trim();
+    if !same_rule_group(new_name, old_group)
         && rules
             .iter()
-            .any(|r| include(r) && same_rule_group(&r.group, &new_name))
+            .any(|r| include(r) && same_rule_group(&r.group, new_name))
     {
         return Err(format!("分组「{new_name}」已存在"));
     }
-    let insert_at = rules
-        .iter()
-        .position(|r| include(r) && same_rule_group(&r.group, old_group))
-        .unwrap_or(rules.len());
-    rules.retain(|r| !include(r) || !same_rule_group(&r.group, old_group));
-    let at = insert_at.min(rules.len());
+    let start = slots.first().copied().unwrap_or(rules.len());
+    let end = slots.last().map_or(start, |i| i + 1);
+    let mut flags = keep.iter();
+    incoming.retain(|_| *flags.next().unwrap());
     let n = incoming.len();
-    rules.splice(at..at, incoming);
+    if end - start == slots.len() {
+        rules.splice(start..end, incoming);
+    } else {
+        let matches: Vec<_> = matches
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(original, keep)| keep.then_some(original))
+            .collect();
+        let mut rows = edit_positions(&slots, &matches)
+            .into_iter()
+            .zip(incoming)
+            .peekable();
+        let mut merged = Vec::with_capacity(end - start - slots.len() + n);
+        let mut slots = slots.into_iter().peekable();
+        for (offset, old) in rules.drain(start..end).enumerate() {
+            let pos = start + offset;
+            if slots.next_if_eq(&pos).is_some() {
+                while let Some((_, row)) = rows.next_if(|(i, _)| *i == pos) {
+                    merged.push(row);
+                }
+            } else {
+                merged.push(old);
+            }
+        }
+        rules.splice(start..start, merged);
+    }
     Ok(n)
 }
 
@@ -326,6 +452,101 @@ mod tests {
         assert_eq!(rules[1].target, "direct");
         assert_eq!(rules[2].pattern, "b.com");
         assert_eq!(rules[3].source, "192.0.2.1/32");
+    }
+
+    #[test]
+    fn text_edits_restore_hidden_fields_and_honor_explicit_changes() {
+        let mut rules = vec![r("A", "old.test"), r("B", "b.test"), r("A", "keep.test")];
+        rules[2].enabled = false;
+        rules[2].priority = 42;
+        rules[2].name = "Original".into();
+        rules[2].source = "192.0.2.1".into();
+        let parse = |text| crate::parse_batch_rules_in_group(text, "proxy", "A").rules;
+        let input = parse("SOURCE,192.0.2.1,DOMAIN-SUFFIX,keep.test,DIRECT");
+        save_rule_group_edits(&mut rules, "A", input, |_| true, None, None).unwrap();
+        assert_eq!(rules[0].group, "B");
+        assert_eq!(rules[1].target, "direct");
+        assert_eq!(rules[1].name, "Original");
+        assert!(!rules[1].enabled);
+        assert_eq!(rules[1].priority, 42);
+
+        let input = parse("SOURCE,192.0.2.1,DOMAIN-SUFFIX,keep.test,PROXY # Edited");
+        save_rule_group_edits(&mut rules, "A", input, |_| true, Some(true), Some(8)).unwrap();
+        assert!(rules[1].enabled);
+        assert_eq!(rules[1].priority, 8);
+        assert_eq!(rules[1].name, "Edited");
+    }
+
+    #[test]
+    fn legacy_spellings_keep_disabled_rows_after_a_text_round_trip() {
+        let mut rules = vec![r("A", "enabled.test")];
+        for (kind, pattern) in [
+            ("domain-set", "X.test|+.Y.test."),
+            ("port", "443"),
+            ("geoip", "cn"),
+        ] {
+            let mut row = r("A", pattern);
+            row.rule_type = kind.into();
+            row.enabled = false;
+            rules.push(row);
+        }
+        let text = rules
+            .iter()
+            .map(crate::format_rule_clash_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = crate::parse_batch_rules_in_group(&text, "proxy", "A");
+        assert!(parsed.errors.is_empty());
+        save_rule_group_edits(&mut rules, "A", parsed.rules, |_| true, None, None).unwrap();
+        assert_eq!(rules.len(), 4);
+        assert!(rules[0].enabled);
+        assert!(rules[1..].iter().all(|r| !r.enabled));
+    }
+
+    #[test]
+    fn removed_duplicates_and_shortened_sets_keep_the_surviving_slots() {
+        let mut rules = vec![
+            r("A", "x.test"),
+            r("B", "y.test"),
+            r("A", "+.x.test|y.test"),
+            r("A", "z.test"),
+        ];
+        rules[0].enabled = false;
+        rules[2].rule_type = "domain-set".into();
+        rules[2].target = "direct".into();
+        let input = crate::parse_batch_rules_in_group(
+            "DOMAIN-SUFFIX,x.test,PROXY\nDOMAIN-SET,+.x.test|y.test,DIRECT\nDOMAIN-SUFFIX,z.test,PROXY",
+            "proxy", "A",
+        ).rules;
+        save_rule_group_edits(&mut rules, "A", input, |_| true, None, None).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].group, "B");
+        assert_eq!(rules[1].pattern, "+.x.test|y.test");
+
+        rules.insert(0, r("A", "x.test"));
+        let input = rules.iter().filter(|r| r.group == "A").cloned().collect();
+        replace_rule_group(&mut rules, "A", input).unwrap();
+        assert_eq!(rules[1].group, "B");
+        assert_eq!(rules[2].pattern, "y.test");
+    }
+
+    #[test]
+    fn inserted_and_reordered_rows_stay_in_editor_order_around_excluded_rows() {
+        let mut rules = vec![r("A", "a"), r("A", "skip"), r("A", "b"), r("B", "last")];
+        let edit = |rules: &mut Vec<RoutingRule>, patterns: &[&str]| {
+            let input = patterns.iter().map(|p| r("A", p)).collect();
+            replace_rule_group_where(rules, "A", input, |r| r.pattern != "skip").unwrap();
+            rules
+                .iter()
+                .map(|r| r.pattern.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(
+            edit(&mut rules, &["a", "new", "b", "c"]),
+            "a,skip,new,b,c,last"
+        );
+        assert_eq!(edit(&mut rules, &["b", "a"]), "b,skip,a,last");
     }
 
     #[test]

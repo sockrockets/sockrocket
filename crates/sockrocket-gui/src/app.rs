@@ -36,6 +36,7 @@ use sockrocket_core::config::model::{
     AppConfig, GroupType, HealthCheckConfig, Node, ProxyGroupConfig, ProxyProtocol, RoutingRule,
     Subscription, TransportConfig, TransportType,
 };
+use sockrocket_core::config::rule_groups::save_rule_group_edits;
 use sockrocket_core::config::storage::{SubscriptionRefreshSnapshot, node_catalog_identity};
 use sockrocket_core::config::subscription::fetch_subscription_report_with;
 use sockrocket_core::proxy::ProxyStats;
@@ -47,9 +48,9 @@ use sockrocket_core::{
     create_outbound, dedup_nodes, fallback_pick, fetch_subscription_with, format_rule_clash_line,
     format_rules_export, generate_token, get_system_proxy as get_os_proxy, local_lan_ip,
     make_typed_rule, merge_batch_rules, new_shared_state, node_fingerprint, normalize_node_names,
-    parse_batch_rules_in_group, parse_proxy_uri, replace_rule_group, resolve_members,
-    resolve_to_ips, rule_scene_by_id, same_rule_group, setup_tun_routes, start_share_server,
-    system_proxy_supported, uniquify_node_names, url_test_pick,
+    parse_batch_rules_in_group, parse_proxy_uri, resolve_members, resolve_to_ips, rule_scene_by_id,
+    same_rule_group, setup_tun_routes, start_share_server, system_proxy_supported,
+    uniquify_node_names, url_test_pick,
 };
 use sockrocket_gui::desktop_rules::{conflicting_final_groups, conflicting_rule};
 
@@ -5209,7 +5210,8 @@ impl AppState {
             return;
         }
         let total = incoming.len();
-        let n = match replace_rule_group(&mut self.rules, &group, incoming) {
+        let n = match save_rule_group_edits(&mut self.rules, &group, incoming, |_| true, None, None)
+        {
             Ok(n) => n,
             Err(msg) => {
                 self.rules_status = format!("✗ {msg}");

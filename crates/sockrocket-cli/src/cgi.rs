@@ -3722,67 +3722,21 @@ fn act_replace_rule_group(post: &J) -> J {
     };
     let default_enabled = members.iter().any(|r| r.enabled);
     let default_priority = members[0].priority;
-    let mut previous_by_key = std::collections::HashMap::with_capacity(members.len());
-    // The editor omits flags and priorities. For repeated matches, restore
-    // each action in original occurrence order so a later enabled row cannot
-    // inherit an earlier disabled row's position in a tie. Unique matches
-    // need no queue and still retain their metadata when the action changes.
-    let mut variants = std::collections::HashMap::new();
-    for &rule in &members {
-        let key = (
-            rule_kind(&rule.rule_type),
-            rule.pattern.as_str(),
-            rule.source.as_str(),
-        );
-        match previous_by_key.entry(key) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(rule);
-            }
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let first = *entry.get();
-                variants
-                    .entry((key, first.target.as_str()))
-                    .or_insert_with(|| std::collections::VecDeque::from([first]));
-                variants
-                    .entry((key, rule.target.as_str()))
-                    .or_default()
-                    .push_back(rule);
-            }
-        }
-    }
     for rule in &mut incoming {
         rule.group.clone_from(&new_group);
         if post.get("source").is_some() || rule.source.is_empty() {
             rule.source.clone_from(&source);
         }
-        let key = (
-            rule_kind(&rule.rule_type),
-            rule.pattern.as_str(),
-            rule.source.as_str(),
-        );
-        let previous = variants
-            .get_mut(&(key, rule.target.as_str()))
-            .and_then(|rows| rows.pop_front())
-            .or_else(|| previous_by_key.get(&key).copied());
-        rule.enabled = if post.get("enabled").is_some() {
-            enabled
-        } else {
-            previous.map_or(default_enabled, |r| r.enabled)
-        };
-        rule.priority = if post.get("priority").is_some() {
-            priority
-        } else {
-            previous.map_or(default_priority, |r| r.priority)
-        };
-        if let Some(previous) = previous {
-            rule.name.clone_from(&previous.name);
-        }
+        rule.enabled = default_enabled;
+        rule.priority = default_priority;
     }
-    if let Err(e) = sockrocket_core::config::rule_groups::replace_rule_group_where(
+    if let Err(e) = sockrocket_core::config::rule_groups::save_rule_group_edits(
         &mut rules,
         &old_group,
         incoming,
         |r| includes_group_rule(post, r),
+        post.get("enabled").map(|_| enabled),
+        post.get("priority").map(|_| priority),
     ) {
         return err_msg(&e);
     }
@@ -7171,6 +7125,29 @@ device_rule_groups:
             assert_eq!(rule_kind(&rows[0].rule_type), "ip-cidr");
             assert_eq!(rows[0].pattern, network);
         }
+    }
+
+    #[test]
+    fn saving_an_interleaved_group_keeps_the_other_groups_winning_rule() {
+        use sockrocket_core::router::{RouteAction, Router, RuleSet};
+        let _env = TestEnv::new(&SAMPLE.replace(
+            "rules: []",
+            "rules:
+  - {group: A, rule_type: domain, pattern: first.test, target: proxy}
+  - {group: B, rule_type: domain, pattern: shared.test, target: reject}
+  - {group: A, rule_type: domain, pattern: shared.test, target: direct}",
+        ));
+        let route = || {
+            let rows = load_routing_rules(&load_conf().unwrap());
+            Router::new(RuleSet::from_config(&rows)).route("shared.test", 443)
+        };
+        assert_eq!(route(), RouteAction::Reject);
+        let result = act_replace_rule_group(&json!({
+            "group": "A", "destinations_only": true,
+            "text": "DOMAIN,first.test,PROXY\nDOMAIN,shared.test,DIRECT"
+        }));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(route(), RouteAction::Reject);
     }
 
     #[test]
