@@ -7,16 +7,16 @@ Sockrocket uses one native Rust core shared by the desktop client, CLI and Merli
 | Protocol | TCP | UDP | Notes |
 | --- | --- | --- | --- |
 | Shadowsocks | Yes | Yes | AEAD and SS2022; ShadowTLS wrapping is TCP only |
-| VMess | Yes | Yes | AEAD and legacy alter IDs; native UDP has a per-packet size limit |
-| VLESS | Yes | Yes | Raw TCP, TLS, WebSocket, XHTTP (HTTP/1.1–3) or REALITY; Vision over TLS 1.3/REALITY TCP, XUDP (standard flow excludes UDP/443) |
-| Trojan | Yes | Yes | TLS by default; REALITY over raw TCP |
+| VMess | Yes | Yes | AEAD and legacy alter IDs. Supports [gRPC](#grpc-over-http2). Native UDP has a per-packet size limit |
+| VLESS | Yes | Yes | Raw TCP, TLS, WebSocket, [gRPC](#grpc-over-http2), [XHTTP](#vless-over-xhttp) and REALITY. [Vision](#vless-vision) requires raw TCP with TLS 1.3 or REALITY |
+| Trojan | Yes | Yes | TLS by default, including [gRPC](#grpc-over-http2). REALITY requires raw TCP |
 | TUIC v5 | Yes | Yes | Native QUIC datagrams, reliable QUIC streams, UDP-over-stream v1/v2 |
 | Hysteria2 | Yes | Yes | Native QUIC; certificate pinning, ALPN, bandwidth limits and Fast Open; Salamander, Gecko and UDP destination port hopping |
 | AnyTLS v2 | Yes | Yes | Native TLS sessions with bounded reuse; UDP-over-TCP v2 |
 | Mieru v3 | Experimental | No | TCP carrier, one fixed port, standard handshake and one session per connection. Import a Clash node or a simple `mierus://` link. Mieru closes both directions together, so a destination that waits for TCP FIN before replying is unsupported. A TCP echo test passed against Mihomo v1.19.31 on macOS. |
 | WireGuard | Yes | Yes | Native userspace, up to 64 peers per node; UDP payload must fit tunnel MTU |
 
-UDP availability also depends on the node's `udp` option. Certificate verification is enabled by default. TLS, WebSocket and REALITY are transports, not separate VPN protocols.
+UDP availability also depends on the node's `udp` option. Certificate verification is enabled by default. Choose the transport and security settings to match the server. For example, a VLESS node can use XHTTP with REALITY or gRPC with TLS.
 
 ## Known outbound parameter gaps
 
@@ -70,10 +70,10 @@ of a resumed handshake and WireGuard longest-prefix routing across overlapping
 peers. The WireGuard test also checked the configured source port and reserved
 bytes on outgoing packets.
 
-The HTTPUpgrade client passes raw bytes after a validated HTTP 101. The gRPC
-client opens one flow-controlled HTTP/2 connection per stream and supports
-`service_name`, `authority` and Xray's `multiMode`. Connection reuse and
-gRPC idle-ping configuration are outstanding. VMess padding and authenticated
+The HTTPUpgrade client passes raw bytes after a validated HTTP 101.
+Trojan over TLS passed TCP and UDP tests with sing-box for `Tun` and Xray for
+`TunMulti`. These tests cover the Trojan combinations in the table.
+VMess padding and authenticated
 lengths have independent sing-box TCP and UDP cases, including both settings
 together. The Hysteria2 hopping case forwards through two UDP ports and checks
 that the same application connection carries traffic through both.
@@ -114,7 +114,9 @@ preserves integer `up_mbps` and `down_mbps` through the native bandwidth setting
 
 ## VLESS Vision
 
-Vision is a native Rust implementation; no external core is launched by the application. An independent sing-box reference server test verifies TCP, TLS 1.3 data transfer, half-close, XUDP and cleanup. Outer TLS reads stop at record boundaries to preserve coalesced raw data at a direct-copy transition. The leaf-certificate/authentication policy of the selected TLS or REALITY transport is retained.
+Set `flow` to `xtls-rprx-vision` only for raw VLESS TCP with TLS 1.3 or REALITY. Vision supports XUDP. The standard flow rejects UDP/443 so clients can fall back to TCP. Other flows and combinations of Vision with WebSocket, HTTPUpgrade, gRPC or XHTTP are rejected. Sockrocket preserves the requested flow during import.
+
+Vision runs in the native Rust core. An independent sing-box reference server test verifies TCP, TLS 1.3 data transfer, half-close, XUDP and cleanup. Outer TLS reads stop at record boundaries to preserve coalesced raw data at a direct-copy transition. The leaf-certificate/authentication policy of the selected TLS or REALITY transport is retained.
 
 Run the opt-in reference test with a separately verified sing-box executable:
 
@@ -167,11 +169,29 @@ WireGuard runs inside the process using BoringTun and smoltcp. It creates no hos
 
 Limits: up to 64 peers per node, at most two local addresses (one per family), four DNS IPs, 64 allowed networks per peer, eight active endpoints per process and 128 admitted flows per endpoint. IP fragmentation is not implemented: outgoing UDP payloads above `MTU - 28` for IPv4 or `MTU - 48` for IPv6 return an explicit error. AmneziaWG, OS interface requests and profile hooks are rejected. Shell hooks are never executed. `wireguard://` is an application share format rather than a universal WireGuard standard.
 
+## gRPC over HTTP/2
+
+VMess, VLESS without Vision, and Trojan support gRPC. Match the service name and method to the server. The default method is `Tun`. Set `multiMode` to `true` for `TunMulti`. The native configuration uses `service_name` for the service. The optional `authority` overrides the HTTP/2 `:authority` header. Trojan with REALITY requires raw TCP.
+
+For example, add these fields to a Clash node that uses `TunMulti`, replacing the example service and host with the server's values.
+
+```yaml
+network: grpc
+grpc-opts:
+  grpc-service-name: example.Service
+  multiMode: true
+  authority: edge.example.com
+```
+
+In Xray JSON, set `streamSettings.network` to `grpc` and put `serviceName`, `multiMode` and any `authority` in `streamSettings.grpcSettings`. In a VLESS share link, the corresponding service and mode parameters are `type=grpc&serviceName=example.Service&mode=multi`.
+
+Both methods use one flow-controlled HTTP/2 connection per stream. `TunMulti` selects the server method. Connection reuse and configurable idle pings are still unavailable.
+
 ## Transport boundaries and remaining work
 
-Raw TCP, TLS, WebSocket, HTTPUpgrade, gRPC and VLESS REALITY are implemented. Unsupported transports are rejected during conversion; they are never silently changed to raw TCP. VLESS `xtls-rprx-vision` is implemented natively over TLS 1.3 or REALITY/TCP: padding, fragmented frames, independent read/write raw-copy transitions, half-close and XUDP. The standard flow rejects UDP/443 to permit client TCP fallback. Other flows and Vision over WebSocket are rejected; the flow is never silently removed. Legacy VMess with nonzero `alterId` is also rejected.
+Sockrocket rejects unsupported transport combinations during conversion. It never silently switches the transport to raw TCP or removes a requested Vision flow. VMess nodes with a nonzero `alterId` use legacy authentication.
 
-Further protocol work must retain the native Rust core and pass independent interoperability tests before being listed as supported. Current remaining candidates include gRPC connection reuse and broader WireGuard profile compatibility.
+Remaining work includes gRPC connection reuse and broader WireGuard profile compatibility. New protocol support must use the native Rust core and pass independent interoperability tests.
 
 ## Validation
 
@@ -217,16 +237,25 @@ The native Rust client implements the XHTTP wire modes and options from [Xray v2
 | Feature | Behavior |
 |---|---|
 | Upload modes | `packet-up`, `stream-up`, `stream-one`; `auto` selects packet-up normally, stream-one for REALITY, or stream-up for REALITY with a separate download leg |
-| HTTP versions | HTTP/1.1, HTTP/2 and HTTP/3; stream-one requires HTTP/2 or HTTP/3 |
-| Transport security | Native TLS and REALITY over HTTP/2; HTTP/3 uses QUIC/TLS and the existing QUIC certificate policy |
+| HTTP versions | HTTP/1.1, HTTP/2 and HTTP/3. `stream-one` requires HTTP/2 or HTTP/3 and cannot use separate `downloadSettings` |
+| Transport security | REALITY always uses HTTP/2. HTTP/3 uses QUIC/TLS and the existing QUIC certificate policy |
 | Split download | Separate address, port, HTTP version, TLS/REALITY and XHTTP host/path/options in `downloadSettings` |
 | Metadata | Session and sequence in path, query, header or Cookie; configurable keys, session alphabet and length |
 | Packet upload | Body, header or Cookie payload; configurable chunk size, POST size, upload method and pacing |
 | Padding | Legacy Referer padding or obfuscated header/query/Cookie/query-in-header; repeat-x and HPACK-length-aware tokenish padding |
 | Multiplexing | Shared H2/H3 connections; configurable concurrency or connection target, reuse/request/age rotation and keepalive |
-| Formats | Native configuration, Clash YAML, Xray JSON and VLESS share URIs; exports preserve XHTTP options |
+| Formats | Native configuration, Clash YAML, Xray JSON and VLESS share URIs. The sing-box importer does not accept XHTTP |
 
-Clash uses `network: xhttp` and `xhttp-opts`, while Xray JSON uses `xhttpSettings`. Advanced options may be direct fields or an `extra` object. As in Xray, an `extra` object replaces the direct advanced options, while the outer host/path/mode take precedence. Unknown options fail explicitly. `noSSEHeader`, `scMaxBufferedPosts`, `scStreamUpServerSecs`, `serverMaxHeaderBytes` and `h2Params` include server-side settings in Xray; accepting and preserving them does not apply them to an unrelated server. Their client-side counterparts remain locally bounded.
+For Clash, use the following transport fields on a VLESS node and match the path to the server.
+
+```yaml
+network: xhttp
+xhttp-opts:
+  path: /example
+  mode: auto
+```
+
+In Xray JSON, use `streamSettings.network` set to `xhttp` and `streamSettings.xhttpSettings` for the options. Exports preserve the XHTTP settings. Advanced options may be direct fields or an `extra` object. As in Xray, an `extra` object replaces the direct advanced options, while the outer host/path/mode take precedence. Unknown options fail explicitly. `noSSEHeader`, `scMaxBufferedPosts`, `scStreamUpServerSecs`, `serverMaxHeaderBytes` and `h2Params` include server-side settings in Xray; accepting and preserving them does not apply them to an unrelated server. Their client-side counterparts remain locally bounded.
 
 Router budgets are deliberate: at most 32 cached connections per factory, 256 sessions per connection, an 8 MiB shared packet-upload budget, at most 4 MiB per upload packet and 128 KiB of HTTP headers. Stream pipes are 16 KiB. XHTTP and gRPC share a process-wide allowance for 512 KiB HTTP/2 download windows, one connection per 64 MiB of device RAM (minimum one, maximum 32). Each connection shares its window across streams. Additional connections use the standard 65,535-byte window. Ordinary XHTTP/3 connections allow one download stream to use the full 256 KiB connection receive window. Chrome QUIC preserves its required 15 MiB window and 2 MiB datagram budget; all XHTTP QUIC connections share a 96 MiB reservation limit. Cached idle connections are reclaimed after about 90 seconds. Expired reuse slots are retired without aborting existing requests. Dropping a tunnel cancels its request tasks; dropping the last connection owner stops its driver. Header timeouts and non-200 responses return errors without exposing response bodies.
 

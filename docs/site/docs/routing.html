@@ -50,6 +50,7 @@
       <strong>ON THIS PAGE</strong>
       <div class="doc-locale" data-locale="zh">
         <a href="#modes">三种模式</a>
+        <a href="#index">大批量规则匹配</a>
         <a href="#exits">三种出口</a>
         <a href="#groups">节点分组</a>
         <a href="#enable">让分组生效</a>
@@ -57,6 +58,7 @@
       </div>
       <div class="doc-locale" data-locale="en" hidden>
         <a href="#en-modes">Three modes</a>
+        <a href="#en-index">Large rule lists</a>
         <a href="#en-exits">Three exits</a>
         <a href="#en-groups">Node groups</a>
         <a href="#en-enable">Use a group</a>
@@ -76,6 +78,16 @@
           <li><strong>全局</strong>：代理流量都走概览顶部当前选中的节点。</li>
           <li><strong>直连</strong>：不走代理节点。</li>
         </ul>
+        <h2 id="index">规则多了，匹配顺序会变吗？</h2>
+        <p>不会。规则模式加载或更新列表时，会自动为完整域名、域名后缀和 IPv4 / IPv6 网段建立前缀树索引。多台设备复用同一个规则组时，也会共享它的索引。无需转换列表或打开额外开关。关键词、通配符、GeoIP 和端口仍按原有方式匹配。</p>
+        <p><strong>优先级和顺序决定出口。</strong> 在同一设备策略下，优先检查关联优先级更高的规则组。关联优先级相同时，先看规则优先级，再看配置顺序。比如同组同优先级的两条规则按以下顺序排列。</p>
+        <ol>
+          <li>域名后缀 <code>example.org</code> 走直连。</li>
+          <li>完整域名 <code>api.example.org</code> 走代理。</li>
+        </ol>
+        <p>访问 <code>api.example.org</code> 会命中第一条，走直连。要让它走代理，可以把第二条移到前面或提高它的优先级。在「检查分流」输入设备 IP 和目标域名即可验证。检查时会逐条解释匹配过程，耗时可能比实际转发时的规则查询更长。</p>
+        <h3>域名查询实测</h3>
+        <p>在 ARM64 Mac 上，用 32,768 条规则分别测试命中和未命中。关闭路由缓存后，单次命中的平均耗时从 47.979 微秒降到 0.148 微秒，未命中从 87.724 微秒降到 0.145 微秒。以上取五轮均值的中位数，只测域名匹配，不含 DNS 或网络传输。路由器上的实际耗时取决于硬件和规则类型。查看<a href="https://github.com/sockrockets/sockrocket/blob/main/docs/routing.md#uncached-domain-lookup-benchmark">测试方法与复现命令</a>。</p>
         <h2 id="exits">三种出口</h2>
         <div class="doc-table"><table>
           <thead><tr><th>出口</th><th>跟着谁走</th></tr></thead>
@@ -125,6 +137,16 @@
           <li><strong>Global</strong>: proxied traffic uses the node selected at the top of the overview.</li>
           <li><strong>Direct</strong>: no proxy node.</li>
         </ul>
+        <h2 id="en-index">Does a large list change matching order?</h2>
+        <p>No. When Rule mode loads or reloads a list, it builds prefix trees for exact domains, domain suffixes and IPv4 / IPv6 networks. Devices using the same rule group share its index. No conversion or extra setting is needed. Keywords, wildcards, GeoIP and ports keep their existing matchers.</p>
+        <p><strong>Priority and order determine the exit.</strong> Within a device policy, higher binding priority wins. Ties use rule priority, then configuration order. Consider two rules in the same group with equal priority, in this order.</p>
+        <ol>
+          <li>Send the domain suffix <code>example.org</code> directly.</li>
+          <li>Proxy the exact name <code>api.example.org</code>.</li>
+        </ol>
+        <p>A request to <code>api.example.org</code> goes direct because the first rule matches. To proxy it, move the second rule up or raise its priority. Verify the result with the client IP and destination in the routing check. The check walks rules in order to explain the result and can take longer than a live lookup.</p>
+        <h3>Domain lookup benchmark</h3>
+        <p>With 32,768 rules on an ARM64 Mac and the routing cache disabled, average lookup time fell from 47.979 to 0.148 µs for a match and from 87.724 to 0.145 µs for a miss. These are medians of five runs measuring domain matching alone, excluding DNS and network I/O. Router hardware and rule mix affect results. See the <a href="https://github.com/sockrockets/sockrocket/blob/main/docs/routing.md#uncached-domain-lookup-benchmark">benchmark and reproduction command</a>.</p>
         <h2 id="en-exits">Three exits</h2>
         <div class="doc-table"><table>
           <thead><tr><th>Exit</th><th>What it follows</th></tr></thead>

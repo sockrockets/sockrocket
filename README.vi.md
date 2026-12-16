@@ -37,7 +37,7 @@ Tra đúng tên model và phiên bản phần cứng, tải gói tương ứng r
 
 | Khả năng | Mục đích |
 | --- | --- |
-| Giao thức native | Shadowsocks, VMess, VLESS, Trojan, TUIC, Hysteria2, AnyTLS và WireGuard |
+| Giao thức native | Shadowsocks, VMess, VLESS, Trojan, TUIC, Hysteria2, AnyTLS, WireGuard và Mieru v3 (thử nghiệm, chỉ TCP) |
 | Node và subscription | Nhập liên kết node hoặc subscription Clash / V2Ray / sing-box; cập nhật, tìm kiếm, lọc trùng và đo độ trễ |
 | Định tuyến | Rule, Global và Direct. Lối ra là node toàn cục, một node, hoặc một nhóm node. Xem [Định tuyến](docs/routing.md) |
 | Chuyển lưu lượng | Proxy hệ thống cho ứng dụng tương thích; TUN để xử lý nhiều ứng dụng hơn |
@@ -45,20 +45,22 @@ Tra đúng tên model và phiên bản phần cứng, tải gói tương ứng r
 | Dùng chung lõi | GUI desktop, CLI và Merlin WebUI |
 | Ngôn ngữ | English, Tiếng Việt và 中文 |
 
-Các tổ hợp giao thức có giới hạn: ShadowTLS không cung cấp UDP; UDP native của VMess và WireGuard có giới hạn kích thước mỗi gói. VLESS Vision hỗ trợ TLS 1.3/REALITY qua TCP và XUDP; flow tiêu chuẩn từ chối UDP/443. gRPC/XHTTP chưa được triển khai và sẽ bị từ chối rõ ràng. Xem [hướng dẫn giao thức](docs/protocols.md). Sockrocket không cung cấp node hoặc dịch vụ subscription.
+Trong chế độ Rule, Sockrocket tự động lập chỉ mục bằng cây tiền tố cho tên miền chính xác, hậu tố tên miền và mạng IPv4 / IPv6. Thứ tự ưu tiên vẫn giữ nguyên. Xem [ví dụ và kết quả đo hiệu năng](docs/routing.md#matching-large-rule-lists).
 
-## Giao thức mới: AnyTLS và WireGuard
+## Giao thức và phương thức truyền tải
 
-> **Phạm vi phiên bản:** các tính năng này mô tả mã nguồn hiện tại. Gói trên GitHub Releases tuân theo ghi chú của từng phiên bản.
+Desktop, CLI và Merlin dùng chung lõi Rust. Các tính năng bên dưới mô tả mã nguồn hiện tại. Với gói đã cài đặt, hãy xem [ghi chú phát hành](https://github.com/sockrockets/sockrocket/releases) của phiên bản tương ứng.
 
-| Giao thức | Khả năng | Giới hạn hiện tại |
+| Giao thức hoặc phương thức truyền tải | Phạm vi hỗ trợ | Giới hạn |
 | --- | --- | --- |
-| AnyTLS v2 | TLS native, tái sử dụng phiên, TCP và UDP-over-TCP v2; nhập liên kết, Clash và sing-box | Mặc định xác minh chứng chỉ; UDP được truyền qua TCP |
-| WireGuard | TCP / UDP trong tiến trình, khóa chia sẻ trước và DNS trong đường hầm; nhập cấu hình một peer, Clash và sing-box | Một peer mỗi node; UDP phải nằm trong MTU; chưa hỗ trợ phân mảnh IP hoặc script cấu hình |
+| [XHTTP](docs/protocols.md#vless-over-xhttp) | Chỉ VLESS, hỗ trợ `auto`, `packet-up`, `stream-up`, `stream-one` qua HTTP/1.1, HTTP/2 hoặc HTTP/3 | `stream-one` cần HTTP/2 hoặc HTTP/3 và không dùng được kênh tải xuống riêng. REALITY chỉ dùng HTTP/2 |
+| [gRPC](docs/protocols.md#grpc-over-http2) | VMess, VLESS và Trojan hỗ trợ `Tun` và `TunMulti` qua HTTP/2 | Tên dịch vụ và chế độ phải khớp với máy chủ. Trojan chỉ dùng REALITY qua TCP thuần |
+| AnyTLS v2 | TLS native, tái sử dụng phiên, TCP và UDP-over-TCP v2. Nhập liên kết, Clash và sing-box | Mặc định xác minh chứng chỉ. UDP được truyền qua TCP |
+| WireGuard | TCP / UDP trong tiến trình, khóa chia sẻ trước và DNS trong đường hầm. Nhập tệp cấu hình, Clash và sing-box | Tối đa 64 peer mỗi node. Gói UDP phải nằm trong MTU. Không hỗ trợ phân mảnh IP hoặc script cấu hình |
 
-Desktop, CLI và Merlin dùng chung cách triển khai và cơ chế lưu cấu hình trên thiết bị. Đường truyền WireGuard không tạo thêm giao diện mạng hay thay đổi tuyến mạng và DNS của hệ thống; chế độ TUN của ứng dụng được điều khiển riêng. Cả hai giao thức đã vượt qua kiểm tra tương thích với máy chủ độc lập.
+VLESS Vision chỉ hoạt động qua TCP thuần với TLS 1.3 hoặc REALITY, không kết hợp được với XHTTP hay gRPC. Vision hỗ trợ XUDP, nhưng flow tiêu chuẩn từ chối UDP/443. ShadowTLS chỉ hỗ trợ TCP. UDP native của VMess có giới hạn kích thước mỗi gói.
 
-Xem [hướng dẫn giao thức](docs/protocols.md) để biết định dạng, giới hạn và phần Vision, gRPC/XHTTP chưa triển khai.
+AnyTLS và WireGuard đã được kiểm tra với máy chủ độc lập. WireGuard không tạo thêm giao diện mạng hay thay đổi tuyến mạng và DNS của hệ thống. Chế độ TUN được điều khiển riêng. Node và subscription được lưu trên thiết bị. Sockrocket không cung cấp node hoặc dịch vụ subscription. Xem [hướng dẫn giao thức](docs/protocols.md) để biết các tham số nhập và phạm vi kiểm thử.
 
 ## Giao diện và thao tác
 
@@ -90,7 +92,7 @@ Chế độ Global dùng node đang chọn ở đầu trang. Direct không dùng
 | Một node | Chỉ node đó. Đổi lựa chọn ở đầu trang không làm quy tắc này đổi theo |
 | Nhóm node | Thành viên và chiến lược của nhóm. Đổi thành viên không đổi node toàn cục |
 
-Nhóm thủ công dùng một node. Dự phòng thử theo thứ tự và, trong năm phút, bắt đầu lại từ lần kết nối thành công gần nhất; UDP luôn đi qua thành viên đầu tiên. URL test giữ bắt tay nhanh nhất trong năm phút, thứ tự danh sách không chọn người thắng. Nhóm chưa có tác dụng cho đến khi lối ra của một quy tắc là nhóm đó. Các bước: [Định tuyến](docs/routing.md).
+Nhóm thủ công dùng một node. Ở chế độ dự phòng, trong năm phút, kết nối TCP mới bắt đầu từ thành viên đã kết nối thành công gần nhất. Phiên UDP mới lần lượt thử các thành viên hỗ trợ UDP theo thứ tự trong danh sách. URL test giữ bắt tay nhanh nhất trong năm phút, thứ tự danh sách không chọn người thắng. Nhóm chưa có tác dụng cho đến khi lối ra của một quy tắc là nhóm đó. Các bước: [Định tuyến](docs/routing.md).
 
 ## Trên trang Merlin
 

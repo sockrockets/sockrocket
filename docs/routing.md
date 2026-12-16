@@ -2,6 +2,31 @@
 
 Rule mode is the only mode that consults rules. Global sends every proxied connection to the node selected at the top of the page. Direct does not use a proxy node. A node group, and a rule pinned to one node, take effect only in rule mode.
 
+## Matching large rule lists
+
+Sockrocket builds prefix trees automatically when it loads or reloads rules. It looks up exact domains and domain suffixes from right to left, and IPv4 and IPv6 networks by CIDR prefix. Devices linked to the same rule group share its index. No setting or list conversion is required. Keywords, wildcard patterns, GeoIP and ports still use their existing matchers.
+
+**The first eligible rule still wins.** Device scope and binding priority apply as before. Within a group, higher rule priority wins and ties follow configuration order. For example, if a direct rule for `example.org` and its subdomains comes before an equal-priority proxy rule for `api.example.org`, the API goes direct. To make it an exception, move the exact rule earlier or give it higher priority.
+
+DNS groups exact names and suffixes by whether a route needs the hostname preserved. With Fake-IP enabled, a matching proxy rule can therefore preserve the name even when a direct rule overlaps it. The router chooses the exit when the client connects.
+
+On Merlin, use **检查分流** with the client IP and destination to verify the winning rule and exit. The diagnostic trace walks rules in order so it can explain skipped entries. Its runtime can exceed the time needed to route a connection.
+
+### Uncached domain lookup benchmark
+
+On an ARM64 Mac, the release build matched 512 hostnames per case against 32,768 synthetic rules, half exact names and half suffixes. The table shows the median of five runs, each measuring average time per lookup.
+
+| Result | Sequential scan | Prefix index |
+|---|---:|---:|
+| Match | 47.979 µs | 0.148 µs |
+| No match | 87.724 µs | 0.145 µs |
+
+These timings cover domain matching alone. They exclude index construction, DNS and network I/O. Router hardware and rule mix affect the results. To repeat the benchmark, run this command from the repository root.
+
+```sh
+cargo test -p sockrocket-core --release --lib routing_index_benchmark -- --ignored --nocapture
+```
+
 ## Automatic CN preference
 
 In Rule mode, the default China-direct policy can find a mainland CDN address without a domain rule. For an A or AAAA answer that contains only addresses outside the built-in CN ranges, Sockrocket briefly checks the configured direct DNS servers for the same name and address family. If they return a CN address, the client can use it directly. If the check times out or finds no CN address, Sockrocket keeps the primary result. This lookup also discloses the queried name to the direct DNS provider.

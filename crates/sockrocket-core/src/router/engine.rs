@@ -11,6 +11,10 @@ use crate::config::rules_batch::normalize_domain_pattern;
 
 mod bindings;
 use bindings::{DeviceBindings, RuleView};
+mod index;
+use index::{Lookup, RuleIndex};
+#[cfg(test)]
+mod index_tests;
 mod trace;
 pub use trace::{RouteTrace, RouteTraceStep};
 
@@ -135,6 +139,7 @@ pub enum MatchRule {
     DomesticHint,
 }
 
+#[derive(Default)]
 pub struct DomainSet {
     exact: std::collections::HashSet<Box<str>>,
     suffix: std::collections::HashSet<Box<str>>,
@@ -142,10 +147,7 @@ pub struct DomainSet {
 
 impl DomainSet {
     fn new(pattern: &str) -> Option<Self> {
-        let mut set = Self {
-            exact: Default::default(),
-            suffix: Default::default(),
-        };
+        let mut set = Self::default();
         for member in crate::config::rules_batch::domain_set_members(pattern) {
             let (suffix, name) = member.ok()?;
             if suffix {
@@ -157,9 +159,30 @@ impl DomainSet {
         Some(set)
     }
 
+    pub(crate) fn insert_domain(&mut self, rule: MatchRule) -> Result<(), MatchRule> {
+        match rule {
+            MatchRule::Domain(name) => self.exact.insert(name.into()),
+            MatchRule::DomainSuffix(mut suffix)
+                if suffix.starts_with('.') && !suffix.starts_with("..") =>
+            {
+                suffix.remove(0);
+                self.suffix.insert(suffix.into())
+            }
+            other => return Err(other),
+        };
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     fn contains(&self, mut host: &str) -> bool {
         if self.exact.contains(host) {
             return true;
+        }
+        if self.suffix.is_empty() {
+            return false;
         }
         loop {
             if self.suffix.contains(host) {
@@ -253,6 +276,12 @@ pub struct RuleSet {
     global_final_start: Option<usize>,
 }
 
+struct Policy {
+    paused: bool,
+    assigned: bool,
+    remaining: std::ops::Range<usize>,
+}
+
 impl RuleSet {
     pub fn new() -> Self {
         Self {
@@ -289,7 +318,13 @@ impl RuleSet {
     /// Rules are ordered by **priority descending**, then original list
     /// index (stable). Higher `priority` wins when patterns overlap.
     pub fn from_config(rules: &[RoutingRule]) -> Self {
-        Self::from_indexed_config(rules.iter().enumerate())
+        let mut set = Self::from_indexed_config(rules.iter().enumerate());
+        // Standalone rulesets also serve TUN client-policy queries. Avoid
+        // searching all destination rules for a device on each connection.
+        set.device_scopes = set.rules.iter().filter_map(|entry| entry.source).collect();
+        set.device_scopes.sort_unstable();
+        set.device_scopes.dedup();
+        set
     }
 
     pub(crate) fn from_indexed_config<'a>(
@@ -349,28 +384,36 @@ impl RuleSet {
                 .any(|scope| source_matches(Some(*scope), source))
     }
 
+    fn policy(&self, source: Option<IpAddr>) -> Policy {
+        let paused = self.is_paused(source);
+        let assigned =
+            !paused && self.global_final_start.is_some() && self.has_device_scope(source);
+        let remaining = if assigned {
+            self.builtin_start..self.global_final_start.unwrap_or(self.rules.len())
+        } else {
+            self.bindings_start..self.rules.len()
+        };
+        Policy {
+            paused,
+            assigned,
+            remaining,
+        }
+    }
+
+    /// Diagnostics keep every step, including misses skipped by the live index.
     fn entries_for(
         &self,
         source: Option<IpAddr>,
         trace: bool,
     ) -> impl Iterator<Item = RuleView<'_>> {
-        let paused = self.is_paused(source);
-        let assigned = !paused && self.has_device_scope(source);
-        let globals_start = if assigned {
-            self.builtin_start
-        } else {
-            self.bindings_start
-        };
-        let end = if assigned {
-            self.global_final_start.unwrap_or(self.rules.len())
-        } else {
-            self.rules.len()
-        };
+        let Policy {
+            paused, remaining, ..
+        } = self.policy(source);
         self.rules[..self.bindings_start]
             .iter()
             .map(RuleView::from)
             .chain(self.bindings.entries(source, trace, paused))
-            .chain(self.rules[globals_start..end].iter().map(RuleView::from))
+            .chain(self.rules[remaining].iter().map(RuleView::from))
             .filter(move |entry| !paused || entry.source.is_none())
     }
 
@@ -592,6 +635,7 @@ impl MatchRule {
 /// Router evaluates rules against connection targets.
 pub struct Router {
     rules: RuleSet,
+    index: RuleIndex,
     pub(crate) route_domestic_hints: bool,
     geoip: Option<Arc<GeoIpDb>>,
     device_identities: Option<Arc<RwLock<BTreeMap<Ipv6Addr, Ipv4Addr>>>>,
@@ -607,6 +651,7 @@ impl Router {
         });
         Self {
             route_domestic_hints,
+            index: RuleIndex::new(&rules.rules),
             rules,
             geoip: None,
             device_identities: None,
@@ -628,21 +673,11 @@ impl Router {
         self
     }
 
-    fn has_source_policy(&self, source: Option<IpAddr>) -> bool {
-        self.rules.has_device_scope(source)
-            || (self.rules.global_final_start.is_none()
-                && self
-                    .rules
-                    .rules
-                    .iter()
-                    .any(|entry| entry.source.is_some() && source_matches(entry.source, source)))
-    }
-
     fn effective_source(&self, source: Option<IpAddr>) -> Option<IpAddr> {
         let (Some(IpAddr::V6(v6)), Some(identities)) = (source, &self.device_identities) else {
             return source;
         };
-        if self.rules.is_paused(source) || self.has_source_policy(source) {
+        if self.rules.is_paused(source) || self.rules.has_device_scope(source) {
             return source;
         }
         let v4 = identities
@@ -650,7 +685,7 @@ impl Router {
             .ok()
             .and_then(|map| map.get(&v6).copied())
             .map(IpAddr::V4);
-        if v4.is_some() && (self.rules.is_paused(v4) || self.has_source_policy(v4)) {
+        if v4.is_some() && (self.rules.is_paused(v4) || self.rules.has_device_scope(v4)) {
             v4
         } else {
             source
@@ -664,7 +699,7 @@ impl Router {
     /// Whether the current client has any enabled device-specific policy.
     pub fn has_client_rules(&self) -> bool {
         let source = self.client_source();
-        !self.rules.is_paused(source) && self.has_source_policy(source)
+        !self.rules.is_paused(source) && self.rules.has_device_scope(source)
     }
 
     /// Evaluate routing rules for a given destination.
@@ -683,12 +718,8 @@ impl Router {
         }
 
         let ip = host.parse::<IpAddr>().ok().or(key.destination.0);
-        let decision = self
-            .rules
-            .entries_for(source, false)
-            .filter(|entry| source_matches(entry.source, source))
-            .find_map(|entry| self.match_decision(entry, &key.host, ip.as_slice(), port))
-            .unwrap_or_else(|| RouteDecision::unbound(&self.rules.default_action));
+        let entry = self.first_match(&key.host, port, source, Lookup::Addresses(ip.as_slice()));
+        let decision = self.decision(entry, &key.host, ip.as_slice(), port);
         if let Ok(mut cache) = self.cache.write() {
             cache.put(key, decision.clone());
         }
@@ -705,17 +736,13 @@ impl Router {
     /// cached: callers invoke it once per new TUN stream, and rule
     /// evaluation is pure string matching.
     pub fn route_domain_only(&self, host: &str) -> Option<RouteAction> {
-        let host_lower = host.to_lowercase();
-        let source = self.client_source();
-        for entry in self.rules.entries_for(source, false) {
-            if !source_matches(entry.source, source) {
-                continue;
-            }
-            if entry.rule.matches_domain(&host_lower) {
-                return Some(entry.action.clone());
-            }
-        }
-        None
+        self.first_match(
+            &host.to_lowercase(),
+            0,
+            self.client_source(),
+            Lookup::DomainOnly,
+        )
+        .map(|entry| entry.action.clone())
     }
 
     /// Route like [`route`](Self::route), but resolves domain hosts via the
@@ -738,49 +765,76 @@ impl Router {
             return self.cached_decision(host, port, source);
         }
         let lower = host.to_lowercase();
-        let mut answers = None;
-        for entry in self.rules.entries_for(source, false) {
-            if !source_matches(entry.source, source) {
-                continue;
-            }
-            if entry.rule.needs_ip() && answers.is_none() {
-                answers = Some(resolve_host(&lower).await);
-            }
-            if let Some(decision) =
-                self.match_decision(entry, &lower, answers.as_deref().unwrap_or_default(), port)
-            {
-                return decision;
-            }
+        let entry = self.first_match(&lower, port, source, Lookup::Unresolved);
+        if entry.is_some_and(|entry| entry.rule.needs_ip()) {
+            let answers = resolve_host(&lower).await;
+            let entry = self.first_match(&lower, port, source, Lookup::Addresses(&answers));
+            return self.decision(entry, &lower, &answers, port);
         }
-        RouteDecision::unbound(&self.rules.default_action)
+        self.decision(entry, &lower, &[], port)
     }
 
-    fn match_decision(
+    fn first_match(
         &self,
-        entry: RuleView<'_>,
+        host: &str,
+        port: u16,
+        source: Option<IpAddr>,
+        lookup: Lookup<'_>,
+    ) -> Option<RuleView<'_>> {
+        let set = &self.rules;
+        let policy = set.policy(source);
+        let matches = |entry: &RuleEntry, lookup: Lookup<'_>| match lookup {
+            Lookup::DomainOnly => entry.rule.matches_domain(host),
+            Lookup::Unresolved if entry.rule.needs_ip() => true,
+            Lookup::Addresses(ips) if entry.rule.needs_ip() => ips
+                .iter()
+                .any(|&ip| self.rule_matches(&entry.rule, host, Some(ip), port)),
+            _ => self.rule_matches(&entry.rule, host, None, port),
+        };
+        let find = |range| {
+            let pos = self
+                .index
+                .first(&set.rules, range, host, lookup, &|entry, mode| {
+                    (!policy.paused || entry.source.is_none())
+                        && source_matches(entry.source, source)
+                        && matches(entry, mode)
+                })?;
+            Some(RuleView::from(&set.rules[pos]))
+        };
+        if policy.assigned {
+            if let Some(entry) = find(0..set.bindings_start) {
+                return Some(entry);
+            }
+            if let Some(entry) = set.bindings.first(source, host, lookup, &matches) {
+                return Some(entry);
+            }
+        }
+        find(policy.remaining)
+    }
+
+    fn decision(
+        &self,
+        entry: Option<RuleView<'_>>,
         host: &str,
         ips: &[IpAddr],
         port: u16,
-    ) -> Option<RouteDecision> {
-        let mut direct_ips = Vec::new();
-        if entry.rule.needs_ip() {
-            let mut matches = ips
-                .iter()
-                .copied()
-                .filter(|ip| self.rule_matches(entry.rule, host, Some(*ip), port));
-            let first = matches.next()?;
-            if entry.action == &RouteAction::Direct && host.parse::<IpAddr>().is_err() {
-                direct_ips.push(first);
-                direct_ips.extend(matches);
-            }
-        } else if !self.rule_matches(entry.rule, host, None, port) {
-            return None;
+    ) -> RouteDecision {
+        let Some(entry) = entry else {
+            return RouteDecision::unbound(&self.rules.default_action);
+        };
+        let mut decision = RouteDecision::unbound(entry.action);
+        if entry.rule.needs_ip()
+            && entry.action == &RouteAction::Direct
+            && host.parse::<IpAddr>().is_err()
+        {
+            decision.direct_ips.extend(
+                ips.iter()
+                    .copied()
+                    .filter(|&ip| self.rule_matches(entry.rule, host, Some(ip), port)),
+            );
         }
         tracing::debug!(%host, port, action = ?entry.action, rule = ?entry.rule, "Route match");
-        Some(RouteDecision {
-            action: entry.action.clone(),
-            direct_ips,
-        })
+        decision
     }
 
     fn rule_matches(

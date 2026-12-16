@@ -7,7 +7,7 @@
 | GUI | gpui + gpui-component | GPU UI, cross-platform |
 | Async | tokio | Network I/O |
 | Shadowsocks | shadowsocks crate | AEAD ciphers |
-| VMess / VLESS | In-tree | AEAD, TLS/Reality transports |
+| VMess / VLESS / Trojan | In-tree | Shared HTTP/2 gRPC transport, VLESS XHTTP |
 | TUIC v5 | quinn + protocol layer | QUIC |
 | TLS | rustls / craftls | No OpenSSL for TCP paths |
 | Config | serde_yaml / serde_json | Clash, V2Ray, subscriptions |
@@ -38,7 +38,7 @@ sockrocket/
 │ Config │ Local SOCKS5/HTTP │ Router│
 │        └──── Outbound factory ────┤
 │              SS VMess VLESS TUIC Hy2│
-│              Transport: TLS WS QUIC │
+│              TLS WS QUIC gRPC XHTTP │
 └────────────────────────────────────┘
                ▼
          Remote proxy nodes
@@ -52,7 +52,7 @@ SOCKS5/HTTP on `127.0.0.1` plus optional system proxy. TUN mode needs elevated p
 
 ### Upstream compatibility
 
-Client targets common server stacks: VMess AEAD, VLESS (Vision), Shadowsocks (incl. 2022), TUIC v5, Trojan, Hysteria2; transports TCP, TLS, WebSocket, QUIC, Reality, ShadowTLS.
+VMess, VLESS and Trojan share the [HTTP/2 gRPC transport](protocols.md#grpc-over-http2). [XHTTP](protocols.md#vless-over-xhttp) is specific to VLESS. VLESS Vision requires raw TCP with TLS 1.3 or REALITY. See the [protocol matrix](protocols.md#protocols) for the full list of protocols and tested combinations.
 
 ### Config import
 

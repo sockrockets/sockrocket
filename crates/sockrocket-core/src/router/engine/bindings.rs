@@ -23,17 +23,18 @@ impl<'a> From<&'a RuleEntry> for RuleView<'a> {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Member {
-    rank: usize,
-    entry: RuleEntry,
+#[derive(Debug, Clone, Default)]
+struct Members {
+    ranks: Vec<usize>,
+    rules: Vec<RuleEntry>,
+    index: RuleIndex,
 }
 
 #[derive(Debug, Clone)]
 struct Binding {
     scope: (IpAddr, u8),
     priority: u16,
-    members: Arc<[Member]>,
+    members: Arc<Members>,
     action: Option<RouteAction>,
 }
 
@@ -52,15 +53,36 @@ struct Cursor {
     offset: usize,
 }
 
+impl Binding {
+    fn cursor(&self, binding: usize, offset: usize) -> Cursor {
+        Cursor {
+            priority: self.priority,
+            member_rank: Reverse(self.members.ranks[offset]),
+            prefix: self.scope.1,
+            binding: Reverse(binding),
+            offset,
+        }
+    }
+
+    fn view(&self, offset: usize) -> RuleView<'_> {
+        let entry = &self.members.rules[offset];
+        RuleView {
+            source: Some(self.scope),
+            action: self.action.as_ref().unwrap_or(&entry.action),
+            ..RuleView::from(entry)
+        }
+    }
+}
+
 impl DeviceBindings {
     pub(super) fn compile(
         rules: &[(usize, &RoutingRule)],
         links: &[crate::config::model::DeviceRuleGroup],
     ) -> Self {
-        let mut groups: HashMap<&str, Vec<Member>> = links
+        let mut groups: HashMap<&str, Members> = links
             .iter()
             .filter(|link| !link.source.is_empty())
-            .map(|link| (link.group.as_str(), Vec::new()))
+            .map(|link| (link.group.as_str(), Members::default()))
             .collect();
         if groups.is_empty() {
             return Self::default();
@@ -73,16 +95,18 @@ impl DeviceBindings {
         members.sort_by_key(|(index, r)| (Reverse(r.priority), *index));
         for (rank, (index, rule)) in members.into_iter().enumerate() {
             if let Some(entry) = RuleEntry::compile(index, rule, &rule.target) {
-                groups
-                    .get_mut(rule.group.trim())
-                    .unwrap()
-                    .push(Member { rank, entry });
+                let group = groups.get_mut(rule.group.trim()).unwrap();
+                group.ranks.push(rank);
+                group.rules.push(entry);
             }
         }
-        let groups: HashMap<_, Arc<[Member]>> = groups
+        let groups: HashMap<_, _> = groups
             .into_iter()
-            .filter(|(_, members)| !members.is_empty())
-            .map(|(name, members)| (name, members.into()))
+            .filter(|(_, members)| !members.rules.is_empty())
+            .map(|(name, mut members)| {
+                members.index = RuleIndex::new(&members.rules);
+                (name, Arc::new(members))
+            })
             .collect();
         let links = links
             .iter()
@@ -100,6 +124,38 @@ impl DeviceBindings {
         Self { links }
     }
 
+    // Each shared group is in rank order, so only its first hit can win
+    // the same merge used by the full diagnostic iterator below.
+    pub(super) fn first(
+        &self,
+        source: Option<IpAddr>,
+        host: &str,
+        lookup: Lookup<'_>,
+        matches: &dyn Fn(&RuleEntry, Lookup<'_>) -> bool,
+    ) -> Option<RuleView<'_>> {
+        let source = source?;
+        let winner = self
+            .links
+            .iter()
+            .enumerate()
+            .filter_map(|(i, link)| {
+                if !source_matches(Some(link.scope), Some(source)) {
+                    return None;
+                }
+                let members = &link.members;
+                let offset = members.index.first(
+                    &members.rules,
+                    0..members.rules.len(),
+                    host,
+                    lookup,
+                    matches,
+                )?;
+                Some(link.cursor(i, offset))
+            })
+            .max()?;
+        Some(self.links[winner.binding.0].view(winner.offset))
+    }
+
     pub(super) fn entries(
         &self,
         source: Option<IpAddr>,
@@ -112,13 +168,7 @@ impl DeviceBindings {
         if !paused && (source.is_some() || include_other_sources) {
             for (i, link) in self.links.iter().enumerate() {
                 if include_other_sources || source_matches(Some(link.scope), source) {
-                    heap.push(Cursor {
-                        priority: link.priority,
-                        member_rank: Reverse(link.members[0].rank),
-                        prefix: link.scope.1,
-                        binding: Reverse(i),
-                        offset: 0,
-                    });
+                    heap.push(link.cursor(i, 0));
                 }
             }
         }
@@ -127,18 +177,13 @@ impl DeviceBindings {
             let i = head.binding.0;
             let offset = head.offset;
             let link = &self.links[i];
-            if let Some(next) = link.members.get(offset + 1) {
-                head.member_rank = Reverse(next.rank);
+            if let Some(next) = link.members.ranks.get(offset + 1) {
+                head.member_rank = Reverse(*next);
                 head.offset += 1;
             } else {
                 std::collections::binary_heap::PeekMut::pop(head);
             }
-            let entry = &link.members[offset].entry;
-            Some(RuleView {
-                source: Some(link.scope),
-                action: link.action.as_ref().unwrap_or(&entry.action),
-                ..RuleView::from(entry)
-            })
+            Some(link.view(offset))
         })
     }
     pub(super) fn is_empty(&self) -> bool {
