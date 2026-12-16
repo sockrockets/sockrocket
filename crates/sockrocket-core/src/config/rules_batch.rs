@@ -253,7 +253,7 @@ pub fn make_typed_rule(
     let mut rule = build_rule(typ, pattern.trim(), target)?;
     rule.group = group.trim().to_string();
     if typ == "domain-set" {
-        let (_, keep) = index_batch(std::slice::from_ref(&rule), BatchConflict::Replace);
+        let (_, keep) = index_batch(std::slice::from_ref(&rule), DuplicateOrder::First);
         retain_members(&mut rule, &mut keep.into_iter());
     }
     Ok(rule)
@@ -462,7 +462,7 @@ fn members(rule: &RoutingRule) -> impl Iterator<Item = &str> {
 /// Build once per single-row edit, including when the new rule is a large set.
 /// Editors reject overlaps instead of silently removing part of the submission.
 pub fn rule_conflict_checker(incoming: &RoutingRule) -> impl Fn(&RoutingRule) -> bool + '_ {
-    let (index, _) = index_batch(std::slice::from_ref(incoming), BatchConflict::Skip);
+    let (index, _) = index_batch(std::slice::from_ref(incoming), DuplicateOrder::First);
     move |other| {
         index
             .get(&scope(&other.group, &other.source))
@@ -472,9 +472,17 @@ pub fn rule_conflict_checker(incoming: &RoutingRule) -> impl Fn(&RoutingRule) ->
     }
 }
 
+enum DuplicateOrder {
+    First,
+    Last,
+    // The group editor round-trips rows with their saved flags and priorities.
+    // Preserve the rule the router would use, including its position on ties.
+    Effective,
+}
+
 // One flag per logical match, in paste order. Existing matches clear flags
 // directly, so even a partial MRS import never needs a second hash lookup.
-fn index_batch(incoming: &[RoutingRule], conflict: BatchConflict) -> (Pending<'_>, Vec<bool>) {
+fn index_batch(incoming: &[RoutingRule], order: DuplicateOrder) -> (Pending<'_>, Vec<bool>) {
     use std::collections::hash_map::Entry;
     let mut pending = Pending::new();
     let mut keep = Vec::with_capacity(incoming.len());
@@ -490,18 +498,25 @@ fn index_batch(incoming: &[RoutingRule], conflict: BatchConflict) -> (Pending<'_
                     offset: keep.len(),
                 };
                 let entry = matches.entry(match_key(&rule.rule_type, member));
-                // Skip historically keeps the last occurrence in the input.
-                // Replacement and whole-group editing keep the first.
                 match entry {
                     Entry::Vacant(slot) => {
                         slot.insert(current);
                         keep.push(true);
                     }
-                    Entry::Occupied(mut slot) if conflict == BatchConflict::Skip => {
-                        keep[slot.insert(current).offset] = false;
-                        keep.push(true);
+                    Entry::Occupied(mut slot) => {
+                        let replace = match order {
+                            DuplicateOrder::First => false,
+                            DuplicateOrder::Last => true,
+                            DuplicateOrder::Effective => {
+                                let old = &incoming[slot.get().line];
+                                (rule.enabled, rule.priority) > (old.enabled, old.priority)
+                            }
+                        };
+                        if replace {
+                            keep[slot.insert(current).offset] = false;
+                        }
+                        keep.push(replace);
                     }
-                    Entry::Occupied(_) => keep.push(false),
                 }
             }
             line += 1;
@@ -532,7 +547,7 @@ fn retain_members(rule: &mut RoutingRule, keep: &mut impl Iterator<Item = bool>)
 }
 
 pub(super) fn deduplicate_group(incoming: &mut Vec<RoutingRule>) {
-    let (_, keep) = index_batch(incoming, BatchConflict::Replace);
+    let (_, keep) = index_batch(incoming, DuplicateOrder::Effective);
     let mut keep = keep.into_iter();
     incoming.retain_mut(|rule| retain_members(rule, &mut keep));
 }
@@ -687,7 +702,13 @@ pub fn merge_batch_rules(
             };
         }
     }
-    let (pending, mut keep) = index_batch(&incoming, conflict);
+    // Ordinary imports retain their paste-order semantics.
+    let order = if conflict == BatchConflict::Skip {
+        DuplicateOrder::Last
+    } else {
+        DuplicateOrder::First
+    };
+    let (pending, mut keep) = index_batch(&incoming, order);
     let BatchUpdates {
         changed,
         priorities,

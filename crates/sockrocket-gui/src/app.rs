@@ -1969,6 +1969,7 @@ impl AppState {
                     return;
                 }
                 if let Some(previous) = previous_node_key
+                    && self.active_proxy_node != Some(node_index)
                     && self
                         .active_proxy_node
                         .and_then(|i| self.nodes.get(i))
@@ -2154,6 +2155,7 @@ impl AppState {
                         }
                         let first_new_fp = new_nodes.first().map(node_fingerprint);
                         let count = new_nodes.len();
+                        let _edit = this.begin_live_catalog_edit();
                         let previous = node_catalog_identity(&this.nodes);
                         this.nodes.extend(new_nodes);
                         this.dedup_catalog();
@@ -2318,6 +2320,7 @@ impl AppState {
     /// Remove nodes with identical credentials (protocol + address + port +
     /// password/UUID), keeping the first occurrence. Persisted immediately.
     pub(crate) fn dedup_nodes_action(&mut self, cx: &mut Context<Self>) {
+        let _edit = self.begin_live_catalog_edit();
         let removed = self.dedup_catalog();
         if removed > 0 && self.active_proxy_node.is_some() {
             self.refresh_live_catalog(cx);
@@ -3187,6 +3190,25 @@ impl AppState {
         self.group_test_pending = None;
     }
 
+    /// Pin the live selection before changing any indices. A monitor commit
+    /// can precede its UI event, so the displayed node alone is insufficient.
+    pub(crate) fn begin_live_catalog_edit(&mut self) -> Option<impl Drop + use<>> {
+        let (active, edit) = self
+            .proxy_swappable
+            .as_ref()?
+            .begin_catalog_edit(self.active_proxy_node);
+        if active != self.active_proxy_node {
+            if self.selected_node == self.active_proxy_node {
+                self.selected_node = active;
+            }
+            self.active_proxy_node = active;
+            if let Some(node) = active.and_then(|i| self.nodes.get(i)) {
+                self.proxy_status = format!("Connected — {} (auto-switched)", node.name);
+            }
+        }
+        Some(edit)
+    }
+
     /// A catalog edit can change the candidates without changing the
     /// connected endpoint. Preserve the separate highlighted row.
     pub(crate) fn refresh_live_catalog(&mut self, cx: &mut Context<Self>) {
@@ -3212,6 +3234,7 @@ impl AppState {
         if index >= self.nodes.len() {
             return;
         }
+        let _edit = self.begin_live_catalog_edit();
         // Stop proxy if deleting the active node
         if self.proxy_running && self.active_proxy_node == Some(index) {
             self.stop_proxy(cx);
@@ -3288,6 +3311,7 @@ impl AppState {
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect();
+        let _edit = self.begin_live_catalog_edit();
         let mut added = 0u32;
         let mut errors = Vec::new();
         for u in &uris {
@@ -3330,6 +3354,7 @@ impl AppState {
     }
 
     pub(crate) fn sort_nodes_by_latency(&mut self, cx: &mut Context<Self>) {
+        let _edit = self.begin_live_catalog_edit();
         let remap = sockrocket_gui::node_list::sort_by_latency(&mut self.nodes);
         let map = |i: usize| remap.get(i).copied();
         self.selected_node = self.selected_node.and_then(map);
@@ -3815,6 +3840,7 @@ impl AppState {
                         };
                         snapshot.retain_unparsed_nodes(&this.nodes, &mut new_nodes);
                         let retained = new_nodes.len() - count;
+                        let _edit = this.begin_live_catalog_edit();
                         let mut config = this.snapshot_config();
                         let migrations =
                             sockrocket_core::config::dedup::refresh_with_dns_migrations(
@@ -4498,6 +4524,7 @@ impl AppState {
             self.editing_sub_index = Some(edit - 1);
         }
 
+        let _edit = self.begin_live_catalog_edit();
         let mut config = self.snapshot_config();
         sockrocket_core::config::dedup::remove_subscription_nodes(&mut config, &url);
         let previous = self.active_proxy_node;

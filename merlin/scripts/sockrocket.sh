@@ -1098,6 +1098,8 @@ do_start() {
     # tracks a corpse, so clear strays BEFORE forking the new daemon.
     kill_stray_daemons
 
+    # A prior stop may have been interrupted while old workers were exiting.
+    retire_legacy_controllers || return 1
     # Starting clears the user's stop intent, re-arming the watchdog.
     rm -f "$SOCKROCKET_DIR/stopped"
 
@@ -1495,6 +1497,9 @@ do_stop() {
 
     local cleanup_rc=0
     restore_direct_network || cleanup_rc=1
+    # The old supervisor may be waiting for the daemon. Drain only after
+    # terminating it and restoring direct networking.
+    retire_legacy_controllers || cleanup_rc=1
     remove_cron
     restore_core_pattern
     prune_core_dumps
@@ -1504,7 +1509,7 @@ do_stop() {
     rm -f "$SOCKROCKET_DIR/.memory-pressure-since" "$SOCKROCKET_DIR/.recovery-blocked"
 
     if [ "$cleanup_rc" != 0 ]; then
-        log_error "Sockrocket stopped, but network cleanup failed; recovery state retained"
+        log_error "Sockrocket stopped, but cleanup is incomplete; recovery state retained"
         return 1
     fi
     ok "Sockrocket stopped (direct LAN network restored)"
@@ -1817,10 +1822,37 @@ start_controller() {
     printf '%s %s\n' "$pid" "$started" > "$file"
 }
 
+# Offline installs replace this script before restart. Pre-migration workers
+# inherited the launching script's argv and only check "stopped" between
+# probes. Keep it set until they exit. Never signal a bare JFFS PID.
+retire_legacy_controllers() {
+    local file pid remaining=30
+    for file in "$SOCKROCKET_DIR/sockrocket-guard.pid" "$SOCKROCKET_DIR/sockrocket-supervisor.pid"; do
+        [ -f "$file" ] || continue
+        pid=$(cat "$file") || return 1
+        case "$pid" in
+            ''|*[!0-9]*|0*|1|"$$") ;;
+            *)
+                # Allow for an in-flight DNS probe, a locked network-restore
+                # (up to 15s), and the next guard/supervisor tick.
+                while [ -r "$PROC_BASE/$pid/cmdline" ] &&
+                    tr '\000' '\n' < "$PROC_BASE/$pid/cmdline" | grep -Eq '(^|/)sockrocket[.]sh$'; do
+                    [ -f "$SOCKROCKET_DIR/stopped" ] || touch "$SOCKROCKET_DIR/stopped" || return 1
+                    if [ "$remaining" -eq 0 ]; then
+                        log_error "Legacy controller $pid still active; keeping service stopped"
+                        return 1
+                    fi
+                    sleep 1
+                    remaining=$((remaining - 1))
+                done
+                ;;
+        esac
+        rm -f "$file" || return 1
+    done
+}
+
 stop_controller() {
     local file="$1" role="$2" pid started cmd
-    # Older builds wrote bare PIDs to persistent storage. Never signal those.
-    rm -f "$SOCKROCKET_DIR/${file##*/}"
     [ -f "$file" ] || return 0
     read -r pid started < "$file" || pid=
     rm -f "$file"

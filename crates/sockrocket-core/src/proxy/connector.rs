@@ -357,6 +357,7 @@ struct PublishedOutbound {
     // Committed under the same lock as the outbound. A manual publication
     // resets this override to the active index from the applied config.
     failover_index: Option<usize>,
+    catalog_edits: usize,
     dns: Option<Arc<crate::dns::DnsConfig>>,
     resolver: Option<crate::dns::DnsResolver>,
 }
@@ -370,6 +371,7 @@ impl SwappableOutbound {
             inner: std::sync::RwLock::new(PublishedOutbound {
                 outbound,
                 failover_index: None,
+                catalog_edits: 0,
                 dns: None,
                 resolver: None,
             }),
@@ -398,6 +400,24 @@ impl SwappableOutbound {
         }
     }
 
+    /// Read the actual selection in the old catalog, including a failover
+    /// whose UI notification is pending. While the caller remaps indices,
+    /// old probes cannot commit, but connections keep using the live exit.
+    pub fn begin_catalog_edit(
+        self: &Arc<Self>,
+        active: Option<usize>,
+    ) -> (Option<usize>, impl Drop + use<>) {
+        struct CatalogEdit(Arc<SwappableOutbound>);
+        impl Drop for CatalogEdit {
+            fn drop(&mut self) {
+                self.0.inner.write().unwrap().catalog_edits -= 1;
+            }
+        }
+        let mut state = self.inner.write().unwrap();
+        state.catalog_edits += 1;
+        (state.failover_index.or(active), CatalogEdit(self.clone()))
+    }
+
     /// Commit a health failover only if no manual switch/reload superseded it.
     pub(crate) fn set_if_current(
         &self,
@@ -419,7 +439,7 @@ impl SwappableOutbound {
                 resolver
             });
             let mut state = self.inner.write().unwrap();
-            if !Arc::ptr_eq(&state.outbound.0, &expected.0) {
+            if state.catalog_edits != 0 || !Arc::ptr_eq(&state.outbound.0, &expected.0) {
                 return false;
             }
             if !same_dns(&state.dns, &dns) {
@@ -462,12 +482,11 @@ impl SwappableOutbound {
     pub fn publish(&self, outbound: SharedOutbound, dns: Arc<crate::dns::DnsConfig>) {
         let mut resolver = crate::dns::DnsResolver::with_config((*dns).clone());
         resolver.follow_runtime(outbound.clone());
-        *self.inner.write().unwrap() = PublishedOutbound {
-            outbound,
-            failover_index: None,
-            dns: Some(dns),
-            resolver: Some(resolver),
-        };
+        let mut state = self.inner.write().unwrap();
+        state.outbound = outbound;
+        state.failover_index = None;
+        state.dns = Some(dns);
+        state.resolver = Some(resolver);
     }
 
     /// Active node selected by the health monitor since the last publication.
@@ -592,6 +611,42 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn catalog_edit_keeps_a_queued_failover_across_reordering() {
+        let a = SharedOutbound::direct();
+        let b = SharedOutbound::direct();
+        let live = Arc::new(SwappableOutbound::new(a.clone()));
+        // A -> B is committed, but the desktop still displays A (index 0).
+        assert!(live.set_if_current(&a, b.clone(), 1));
+        let (active, edit) = live.begin_catalog_edit(Some(0));
+        let old = [
+            crate::parse_proxy_uri("trojan://test@192.0.2.1:443#A").unwrap(),
+            crate::parse_proxy_uri("trojan://test@192.0.2.2:443#B").unwrap(),
+        ];
+        let new = [old[1].clone(), old[0].clone()];
+        let index = crate::config::dedup::refreshed_node_index(
+            &old[active.unwrap()],
+            &new,
+            &Default::default(),
+        );
+        assert_eq!(index, Some(0));
+        assert!(!live.set_if_current(&b, a.clone(), 0));
+        assert!(Arc::ptr_eq(&live.current().0, &b.0));
+
+        let refreshed = SharedOutbound::direct();
+        live.publish(
+            refreshed.clone(),
+            Arc::new(crate::dns::DnsConfig::default()),
+        );
+        drop(edit);
+        assert_eq!(live.failover_index(), None); // ignore the delayed index 1 event
+        let (now, edit) = live.begin_catalog_edit(index);
+        assert_eq!(now, Some(0));
+        drop(edit);
+        assert!(!live.set_if_current(&b, a.clone(), 0));
+        assert!(live.set_if_current(&refreshed, a, 1));
+    }
 
     #[test]
     fn udp_refusal_is_typed_not_matched_by_text() {
