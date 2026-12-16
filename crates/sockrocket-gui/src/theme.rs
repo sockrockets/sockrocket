@@ -1,32 +1,165 @@
 //! Design tokens & shared UI primitives for the Sockrocket console UI.
 //!
-//! macOS Settings palette (light appearance): system blue accent,
-//! soft elevated surfaces, hairline separators, SF-style type scale.
-//! Views should use these helpers instead of scattering magic values.
+//! Colors resolve at render time from the active [`AppTheme`] (light or dark),
+//! so every view picks up the appearance automatically. Light values follow
+//! the macOS Settings palette (system blue accent, soft elevated surfaces,
+//! hairline separators, SF-style type scale); dark values are the matching
+//! macOS dark-appearance equivalents. Views should use these helpers instead
+//! of scattering magic values.
+
+#![allow(non_snake_case)] // uppercase accessors keep call sites terse: `rgb(ACCENT())`
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+pub(crate) use gpui_component::ThemeMode as AppTheme;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-// === Semantic colors: macOS Settings light appearance ===
+// Custom views read the same appearance that GPUI components use. Applying
+// a startup or disk preference must never schedule a configuration write.
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn apply_theme(theme: AppTheme, cx: &mut App) {
+    DARK_MODE.store(theme.is_dark(), Ordering::Relaxed);
+    gpui_component::Theme::change(theme, None, cx);
+}
+
+pub(crate) fn current_theme() -> AppTheme {
+    if DARK_MODE.load(Ordering::Relaxed) {
+        AppTheme::Dark
+    } else {
+        AppTheme::Light
+    }
+}
+
+/// Resolved color values for one appearance.
+struct Palette {
+    bg_app: u32,
+    bg_panel: u32,
+    bg_sidebar: u32,
+    bg_hover: u32,
+    bg_active_row: u32,
+    border: u32,
+    text_primary: u32,
+    text_secondary: u32,
+    text_muted: u32,
+    accent: u32,
+    success: u32,
+    warning: u32,
+    danger: u32,
+    purple: u32,
+    text_accent: u32,
+}
+
+/// macOS Settings light appearance.
+const LIGHT: Palette = Palette {
+    bg_app: 0xf5f5f7,
+    bg_panel: 0xffffff,
+    bg_sidebar: 0xececf0,
+    bg_hover: 0xe5e5ea,
+    bg_active_row: 0xe8f1ff,
+    border: 0xdcdce1,
+    text_primary: 0x1d1d1f,
+    text_secondary: 0x6e6e73,
+    text_muted: 0x76767c,
+    accent: 0x007aff,
+    success: 0x248a3d,
+    warning: 0x946200,
+    danger: 0xc9342b,
+    purple: 0x8944ab,
+    text_accent: 0x0065d1,
+};
+
+/// macOS dark-appearance equivalents.
+const DARK: Palette = Palette {
+    bg_app: 0x1e1e20,
+    bg_panel: 0x28282a,
+    bg_sidebar: 0x242426,
+    bg_hover: 0x333336,
+    bg_active_row: 0x1e3a5f,
+    border: 0x3a3a3c,
+    text_primary: 0xf5f5f7,
+    text_secondary: 0xa1a1a6,
+    text_muted: 0x8e8e93,
+    accent: 0x0a84ff,
+    success: 0x30d158,
+    warning: 0xffd60a,
+    danger: 0xff453a,
+    purple: 0xbf5af2,
+    text_accent: 0x4da3ff,
+};
+
+fn palette() -> &'static Palette {
+    match current_theme() {
+        AppTheme::Light => &LIGHT,
+        AppTheme::Dark => &DARK,
+    }
+}
 
 /// Main grouped window background.
-pub(crate) const BG_APP: u32 = 0xf5f5f7;
+pub(crate) fn BG_APP() -> u32 {
+    palette().bg_app
+}
+
 /// White grouped content surfaces.
-pub(crate) const BG_PANEL: u32 = 0xffffff;
+pub(crate) fn BG_PANEL() -> u32 {
+    palette().bg_panel
+}
+
 /// Quiet sidebar and title-bar background.
-pub(crate) const BG_SIDEBAR: u32 = 0xececf0;
-pub(crate) const BG_HOVER: u32 = 0xe5e5ea;
-pub(crate) const BG_ACTIVE_ROW: u32 = 0xe8f1ff;
-pub(crate) const BORDER: u32 = 0xdcdce1;
-pub(crate) const TEXT_PRIMARY: u32 = 0x1d1d1f;
-pub(crate) const TEXT_SECONDARY: u32 = 0x6e6e73;
-pub(crate) const TEXT_MUTED: u32 = 0x76767c;
-pub(crate) const ACCENT: u32 = 0x007aff;
-pub(crate) const SUCCESS: u32 = 0x248a3d;
-pub(crate) const WARNING: u32 = 0x946200;
-pub(crate) const DANGER: u32 = 0xc9342b;
-pub(crate) const PURPLE: u32 = 0x8944ab;
-pub(crate) const TEXT_ACCENT: u32 = 0x0065d1;
+pub(crate) fn BG_SIDEBAR() -> u32 {
+    palette().bg_sidebar
+}
+
+/// Hover surface.
+pub(crate) fn BG_HOVER() -> u32 {
+    palette().bg_hover
+}
+
+/// Selected/highlighted row surface.
+pub(crate) fn BG_ACTIVE_ROW() -> u32 {
+    palette().bg_active_row
+}
+
+/// Hairline separators.
+pub(crate) fn BORDER() -> u32 {
+    palette().border
+}
+
+pub(crate) fn TEXT_PRIMARY() -> u32 {
+    palette().text_primary
+}
+
+pub(crate) fn TEXT_SECONDARY() -> u32 {
+    palette().text_secondary
+}
+
+pub(crate) fn TEXT_MUTED() -> u32 {
+    palette().text_muted
+}
+
+pub(crate) fn ACCENT() -> u32 {
+    palette().accent
+}
+
+pub(crate) fn SUCCESS() -> u32 {
+    palette().success
+}
+
+pub(crate) fn WARNING() -> u32 {
+    palette().warning
+}
+
+pub(crate) fn DANGER() -> u32 {
+    palette().danger
+}
+
+pub(crate) fn PURPLE() -> u32 {
+    palette().purple
+}
+
+pub(crate) fn TEXT_ACCENT() -> u32 {
+    palette().text_accent
+}
 
 // === Type scale (px) — closer to macOS control sizes ===
 
@@ -50,11 +183,11 @@ pub(crate) const TINY: f32 = 10.0;
 /// Latency color thresholds: <80 good, 80–200 fair, >200 poor.
 pub(crate) fn latency_color(ms: u64) -> u32 {
     if ms < 80 {
-        SUCCESS
+        SUCCESS()
     } else if ms < 200 {
-        WARNING
+        WARNING()
     } else {
-        DANGER
+        DANGER()
     }
 }
 
@@ -84,10 +217,10 @@ pub(crate) enum AlertKind {
 impl AlertKind {
     pub(crate) fn color(self) -> u32 {
         match self {
-            AlertKind::Info => ACCENT,
-            AlertKind::Success => SUCCESS,
-            AlertKind::Warning => WARNING,
-            AlertKind::Danger => DANGER,
+            AlertKind::Info => ACCENT(),
+            AlertKind::Success => SUCCESS(),
+            AlertKind::Warning => WARNING(),
+            AlertKind::Danger => DANGER(),
         }
     }
 }
@@ -106,10 +239,10 @@ pub(crate) enum StatusKind {
 impl StatusKind {
     pub(crate) fn color(self) -> u32 {
         match self {
-            StatusKind::Connected => SUCCESS,
-            StatusKind::Verifying | StatusKind::Connecting => ACCENT,
-            StatusKind::Unreachable | StatusKind::Error => DANGER,
-            StatusKind::Stopped => TEXT_MUTED,
+            StatusKind::Connected => SUCCESS(),
+            StatusKind::Verifying | StatusKind::Connecting => ACCENT(),
+            StatusKind::Unreachable | StatusKind::Error => DANGER(),
+            StatusKind::Stopped => TEXT_MUTED(),
         }
     }
 
@@ -130,7 +263,7 @@ pub(crate) fn section_label(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(SECTION_LABEL))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_SECONDARY))
+        .text_color(rgb(TEXT_SECONDARY()))
         .child(text.into())
 }
 
@@ -158,11 +291,12 @@ pub(crate) fn tab_button(
         .border_b_2()
         .text_size(px(BODY));
     let btn = if active {
-        btn.border_color(rgb(ACCENT)).text_color(rgb(TEXT_PRIMARY))
+        btn.border_color(rgb(ACCENT()))
+            .text_color(rgb(TEXT_PRIMARY()))
     } else {
         btn.border_color(rgba(0x00000000))
-            .text_color(rgb(TEXT_MUTED))
-            .hover(|s| s.text_color(rgb(TEXT_SECONDARY)))
+            .text_color(rgb(TEXT_MUTED()))
+            .hover(|s| s.text_color(rgb(TEXT_SECONDARY())))
     };
     btn.child(label.into())
 }
@@ -200,14 +334,14 @@ pub(crate) fn kv_row(key: impl Into<SharedString>, value: impl Into<SharedString
             div()
                 .flex_shrink_0()
                 .text_size(px(SMALL))
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(TEXT_SECONDARY()))
                 .child(key.into()),
         )
         .child(
             div()
                 .min_w_0()
                 .text_size(px(SMALL))
-                .text_color(rgb(TEXT_PRIMARY))
+                .text_color(rgb(TEXT_PRIMARY()))
                 .child(value.into()),
         )
 }
@@ -224,12 +358,12 @@ pub(crate) fn empty_state(hint: impl Into<SharedString>, action: Option<AnyEleme
         .p_8()
         .rounded(px(12.0))
         .border_1()
-        .border_color(rgba(with_alpha(BORDER, 0xb0)))
-        .bg(rgb(BG_PANEL))
+        .border_color(rgba(with_alpha(BORDER(), 0xb0)))
+        .bg(rgb(BG_PANEL()))
         .child(
             div()
                 .text_size(px(BODY))
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(TEXT_SECONDARY()))
                 .child(hint.into()),
         )
         .when_some(action, |d, action| d.child(action))
@@ -244,8 +378,8 @@ pub(crate) fn card() -> Div {
         .gap_2()
         .rounded(px(12.0))
         .border_1()
-        .border_color(rgba(with_alpha(BORDER, 0xb0)))
-        .bg(rgb(BG_PANEL))
+        .border_color(rgba(with_alpha(BORDER(), 0xb0)))
+        .bg(rgb(BG_PANEL()))
 }
 
 /// Mini status badge.
@@ -264,12 +398,21 @@ pub(crate) fn mini_badge(text: impl Into<SharedString>, color: u32) -> Div {
 /// Protocol badge colors.
 pub(crate) fn proto_badge_color(short: &str) -> u32 {
     match short {
-        "vless" => ACCENT,
-        "ss" => SUCCESS,
-        "vmess" => PURPLE,
-        "trojan" => WARNING,
-        "hy2" | "tuic" => DANGER,
-        _ => TEXT_MUTED,
+        "vless" => ACCENT(),
+        "ss" => SUCCESS(),
+        "vmess" => PURPLE(),
+        "trojan" => WARNING(),
+        "hy2" | "tuic" => DANGER(),
+        _ => TEXT_MUTED(),
+    }
+}
+
+/// Check marks and switch thumbs need a dark foreground on the bright
+/// green and gray control fills used in dark mode.
+pub(crate) fn control_mark() -> Rgba {
+    match current_theme() {
+        AppTheme::Light => rgb(0xffffff),
+        AppTheme::Dark => rgb(BG_APP()),
     }
 }
 
@@ -283,9 +426,11 @@ pub(crate) fn toggle_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div>
         .flex_shrink_0()
         .cursor_pointer()
         .bg(if on {
-            rgb(SUCCESS)
+            rgb(SUCCESS())
+        } else if current_theme() == AppTheme::Dark {
+            rgb(TEXT_MUTED())
         } else {
-            rgba(with_alpha(TEXT_MUTED, 0x66))
+            rgba(with_alpha(TEXT_MUTED(), 0x66))
         });
     track.child(
         div()
@@ -294,7 +439,7 @@ pub(crate) fn toggle_switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div>
             .rounded_full()
             .mt(px(2.0))
             .ml(if on { px(18.0) } else { px(2.0) })
-            .bg(rgb(0xffffff)),
+            .bg(control_mark()),
     )
 }
 
@@ -318,7 +463,7 @@ pub(crate) fn throughput_sparkline(upload: &[f64], download: &[f64], height: f32
                 div()
                     .w_full()
                     .h(px(1.0))
-                    .bg(rgba(with_alpha(TEXT_MUTED, 0x40))),
+                    .bg(rgba(with_alpha(TEXT_MUTED(), 0x40))),
             );
     }
     let mut row = div()
@@ -337,11 +482,11 @@ pub(crate) fn throughput_sparkline(upload: &[f64], download: &[f64], height: f32
         let frac = if max > 0.0 { v / max } else { 0.0 };
         let h = (frac * (height - 4.0) as f64).max(2.0) as f32;
         let color = if v <= 0.0 {
-            rgba(with_alpha(TEXT_MUTED, 0x40))
+            rgba(with_alpha(TEXT_MUTED(), 0x40))
         } else if down >= up {
-            rgba(with_alpha(ACCENT, 0x99))
+            rgba(with_alpha(ACCENT(), 0x99))
         } else {
-            rgba(with_alpha(SUCCESS, 0x99))
+            rgba(with_alpha(SUCCESS(), 0x99))
         };
         row = row.child(div().w(px(2.0)).h(px(h)).rounded(px(1.0)).bg(color));
     }
@@ -359,11 +504,11 @@ pub(crate) fn primary_button(
         .py(px(6.0))
         .rounded(px(8.0))
         .cursor_pointer()
-        .bg(rgb(ACCENT))
+        .bg(rgb(ACCENT()))
         .text_size(px(SMALL))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(0xffffff))
-        .hover(|s| s.bg(rgba(with_alpha(ACCENT, 0xcc))))
+        .hover(|s| s.bg(rgba(with_alpha(ACCENT(), 0xcc))))
         .child(label.into())
 }
 
@@ -378,11 +523,11 @@ pub(crate) fn tint_action(
         .py(px(5.0))
         .rounded(px(7.0))
         .cursor_pointer()
-        .bg(rgba(with_alpha(ACCENT, 0x22)))
+        .bg(rgba(with_alpha(ACCENT(), 0x22)))
         .text_size(px(SMALL))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(TEXT_ACCENT))
-        .hover(|s| s.bg(rgba(with_alpha(ACCENT, 0x33))))
+        .text_color(rgb(TEXT_ACCENT()))
+        .hover(|s| s.bg(rgba(with_alpha(ACCENT(), 0x33))))
         .child(label.into())
 }
 
@@ -401,10 +546,10 @@ pub(crate) fn seg_button(
         .text_size(px(MICRO))
         .font_weight(FontWeight::MEDIUM);
     let btn = if active {
-        btn.bg(rgb(BG_PANEL)).text_color(rgb(TEXT_PRIMARY))
+        btn.bg(rgb(BG_PANEL())).text_color(rgb(TEXT_PRIMARY()))
     } else {
-        btn.text_color(rgb(TEXT_SECONDARY))
-            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+        btn.text_color(rgb(TEXT_SECONDARY()))
+            .hover(|s| s.text_color(rgb(TEXT_PRIMARY())))
     };
     btn.child(label.into())
 }
@@ -418,7 +563,7 @@ pub(crate) fn seg_group() -> Div {
         .gap(px(1.0))
         .p(px(2.0))
         .rounded(px(8.0))
-        .bg(rgba(with_alpha(BORDER, 0x66)))
+        .bg(rgba(with_alpha(BORDER(), 0x66)))
 }
 
 /// Soft filter / scene chip (Nodes protocol chips, Rules presets).
@@ -436,13 +581,13 @@ pub(crate) fn filter_chip(
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer();
     if active {
-        base.bg(rgba(with_alpha(ACCENT, 0x33)))
-            .text_color(rgb(TEXT_PRIMARY))
+        base.bg(rgba(with_alpha(ACCENT(), 0x33)))
+            .text_color(rgb(TEXT_PRIMARY()))
             .child(label.into())
     } else {
-        base.bg(rgba(with_alpha(BORDER, 0x66)))
-            .text_color(rgb(TEXT_SECONDARY))
-            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+        base.bg(rgba(with_alpha(BORDER(), 0x66)))
+            .text_color(rgb(TEXT_SECONDARY()))
+            .hover(|s| s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY())))
             .child(label.into())
     }
 }
@@ -462,7 +607,7 @@ pub(crate) fn inline_metric(
         .child(
             div()
                 .text_size(px(TINY))
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(TEXT_SECONDARY()))
                 .child(label.into()),
         )
         .child(

@@ -55,7 +55,10 @@ pub(crate) fn confirm_armed(slot: &AtomicU64) -> bool {
 
 /// 1px hairline divider (design-system §3: nested sections use a divider, not a card).
 fn hairline() -> Div {
-    div().w_full().h(px(1.0)).bg(rgba(with_alpha(BORDER, 0x99)))
+    div()
+        .w_full()
+        .h(px(1.0))
+        .bg(rgba(with_alpha(BORDER(), 0x99)))
 }
 
 /// Soft action button for toolbar ("Test All" / "Connect").
@@ -172,7 +175,7 @@ impl AppState {
             .min_h_0()
             .child(self.page_header_v3(
                 "icons/nav-nodes.svg",
-                ACCENT,
+                ACCENT(),
                 sockrocket_gui::i18n::t("nav.nodes"),
                 sockrocket_gui::i18n::t("nodes.subtitle"),
             ))
@@ -195,12 +198,12 @@ impl AppState {
                         .px_3()
                         .py_2()
                         .rounded(px(10.0))
-                        .bg(rgb(BG_PANEL))
+                        .bg(rgb(BG_PANEL()))
                         .child(
                             div()
                                 .text_size(px(SMALL))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(TEXT_PRIMARY()))
                                 .child(format!("{sel_count} selected")),
                         )
                         .child(div().flex_1().min_w(px(8.0)))
@@ -374,7 +377,7 @@ impl AppState {
                         div()
                             .w(px(1.0))
                             .h(px(16.0))
-                            .bg(rgba(with_alpha(BORDER, 0x99)))
+                            .bg(rgba(with_alpha(BORDER(), 0x99)))
                             .mx_1(),
                     );
                     let no_tag = cur_tag_filter.is_none();
@@ -432,13 +435,13 @@ impl AppState {
                                     .child(
                                         div()
                                             .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(TEXT_SECONDARY()))
                                             .child("No node selected"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child("Click a node to view details"),
                                     ),
                             )
@@ -474,14 +477,14 @@ impl AppState {
                                     .px_3()
                                     .py(px(6.0))
                                     .rounded(px(8.0))
-                                    .bg(rgb(BG_HOVER))
+                                    .bg(rgb(BG_HOVER()))
                                     .border_1()
-                                    .border_color(rgba(with_alpha(BORDER, 0x99)))
+                                    .border_color(rgba(with_alpha(BORDER(), 0x99)))
                                     .child(
                                         Icon::empty()
                                             .path("icons/search.svg")
                                             .with_size(ComponentSize::Size(px(14.0)))
-                                            .text_color(rgb(TEXT_MUTED)),
+                                            .text_color(rgb(TEXT_MUTED())),
                                     )
                                     .child(
                                         gpui_component::input::Input::new(&node_filter_input)
@@ -586,7 +589,7 @@ impl AppState {
                                 .min_w_0()
                                 .text_size(px(MICRO))
                                 .font_family(MONO_FONT)
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(TEXT_MUTED()))
                                 .child(text.to_string())
                         };
                         let show_type = !compact;
@@ -598,7 +601,7 @@ impl AppState {
                             .px_3()
                             .py_2()
                             .border_b_1()
-                            .border_color(rgba(with_alpha(BORDER, 0x99)))
+                            .border_color(rgba(with_alpha(BORDER(), 0x99)))
                             .child(div().w(px(20.0)).flex_shrink_0())
                             .child(hcell("NODE"))
                             .when(show_type, |d| {
@@ -608,7 +611,7 @@ impl AppState {
                                         .flex_shrink_0()
                                         .text_size(px(MICRO))
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .text_center()
                                         .child("TYPE"),
                                 )
@@ -619,7 +622,7 @@ impl AppState {
                                     .flex_shrink_0()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .text_right()
                                     .child("LATENCY"),
                             )
@@ -756,7 +759,7 @@ impl AppState {
                                 div()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child(format!("({})", scope_label)),
                             ),
                     )
@@ -841,7 +844,7 @@ impl AppState {
                             .child(
                                 div()
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child("Port"),
                             )
                             .child(
@@ -893,7 +896,7 @@ impl AppState {
                                                 .min_w_0()
                                                 .text_size(px(MICRO))
                                                 .font_family(MONO_FONT)
-                                                .text_color(rgb(ACCENT))
+                                                .text_color(rgb(ACCENT()))
                                                 .child(url),
                                         )
                                         .child(
@@ -928,7 +931,7 @@ impl AppState {
                                                     .pt_1()
                                                     .text_size(px(MICRO))
                                                     .font_family(MONO_FONT)
-                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .text_color(rgb(TEXT_MUTED()))
                                                     .child("Scan with a phone to subscribe"),
                                             ),
                                     )
@@ -961,12 +964,12 @@ impl AppState {
         let latency_color = node
             .latency_ms
             .map(|ms| rgb(latency_color(ms as u64)))
-            .unwrap_or(rgb(TEXT_MUTED));
+            .unwrap_or(rgb(TEXT_MUTED()));
 
         let bg = if is_active {
-            rgba(with_alpha(ACCENT, 0x14))
+            rgba(with_alpha(ACCENT(), 0x14))
         } else if is_selected {
-            rgba(with_alpha(BG_ACTIVE_ROW, 0x99))
+            rgba(with_alpha(BG_ACTIVE_ROW(), 0x99))
         } else {
             rgba(0x00000000u32)
         };
@@ -989,10 +992,10 @@ impl AppState {
             .px_3()
             .py_2()
             .border_b_1()
-            .border_color(rgba(with_alpha(BORDER, 0x66)))
+            .border_color(rgba(with_alpha(BORDER(), 0x66)))
             .bg(bg)
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(BG_HOVER)))
+            .hover(|s| s.bg(rgb(BG_HOVER())))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.select_node(index, cx);
                 // Double-click switches the proxy onto this node (v2 UX).
@@ -1011,14 +1014,16 @@ impl AppState {
                     .child({
                         let is_checked = self.selected_node_indices.contains(&index);
                         let checkbox_bg = if is_checked {
-                            rgb(ACCENT)
+                            rgb(ACCENT())
                         } else {
                             rgba(0x00000000u32)
                         };
                         let checkbox_border = if is_checked {
-                            rgb(ACCENT)
+                            rgb(ACCENT())
+                        } else if current_theme() == AppTheme::Dark {
+                            rgb(TEXT_MUTED())
                         } else {
-                            rgba(with_alpha(BORDER, 0x99))
+                            rgba(with_alpha(BORDER(), 0x99))
                         };
                         div()
                             .id(SharedString::from(format!("node-check-{}", index)))
@@ -1059,11 +1064,11 @@ impl AppState {
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(rgb(if is_active { ACCENT } else { TEXT_PRIMARY }))
+                            .text_color(rgb(if is_active { ACCENT() } else { TEXT_PRIMARY() }))
                             .overflow_x_hidden()
                             .child(name),
                     )
-                    .when(is_active, |d| d.child(mini_badge("in use", ACCENT)))
+                    .when(is_active, |d| d.child(mini_badge("in use", ACCENT())))
                     // Narrow layout: fold TYPE into the name row as a small badge.
                     .when(hide_type, |d| {
                         d.child(mini_badge(proto_short, proto_badge_color(proto_short)))
@@ -1108,14 +1113,14 @@ impl AppState {
                                     .w(px(5.0))
                                     .h(px(5.0))
                                     .rounded_full()
-                                    .bg(rgb(ACCENT))
+                                    .bg(rgb(ACCENT()))
                                     .opacity(if blink_on { 1.0 } else { 0.25 }),
                             )
                             .child(
                                 div()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child("…"),
                             )
                             .into_any_element()
@@ -1137,7 +1142,7 @@ impl AppState {
                                     div()
                                         .text_size(px(MICRO))
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child("ms"),
                                 )
                                 .into_any_element(),
@@ -1148,7 +1153,7 @@ impl AppState {
                                     // carries the classified reason.
                                     div()
                                         .id(SharedString::from(format!("node-fail-{}", index)))
-                                        .child(mini_badge("Unreachable", DANGER))
+                                        .child(mini_badge("Unreachable", DANGER()))
                                         .tooltip(move |window, cx| {
                                             gpui_component::tooltip::Tooltip::new(format!(
                                                 "Unreachable: {}",
@@ -1190,9 +1195,9 @@ impl AppState {
                                 Icon::empty()
                                     .path("icons/bolt.svg")
                                     .with_size(ComponentSize::Size(px(12.0)))
-                                    .text_color(rgb(TEXT_MUTED)),
+                                    .text_color(rgb(TEXT_MUTED())),
                             )
-                            .hover(|s| s.text_color(rgb(ACCENT)))
+                            .hover(|s| s.text_color(rgb(ACCENT())))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.use_node_by_index(index, cx);
                             })),
@@ -1207,9 +1212,9 @@ impl AppState {
                                 Icon::empty()
                                     .path("icons/copy.svg")
                                     .with_size(ComponentSize::Size(px(12.0)))
-                                    .text_color(rgb(TEXT_MUTED)),
+                                    .text_color(rgb(TEXT_MUTED())),
                             )
-                            .hover(|s| s.text_color(rgb(ACCENT)))
+                            .hover(|s| s.text_color(rgb(ACCENT())))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(node) = this.nodes.get(index) {
                                     let uri =
@@ -1228,9 +1233,9 @@ impl AppState {
                                 Icon::empty()
                                     .path("icons/x.svg")
                                     .with_size(ComponentSize::Size(px(12.0)))
-                                    .text_color(rgb(TEXT_MUTED)),
+                                    .text_color(rgb(TEXT_MUTED())),
                             )
-                            .hover(|s| s.text_color(rgb(DANGER)))
+                            .hover(|s| s.text_color(rgb(DANGER())))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_node(index, cx);
                             })),
@@ -1257,7 +1262,7 @@ impl AppState {
                 .py_2p5()
                 .cursor_pointer()
                 .rounded(px(12.0))
-                .hover(|s| s.bg(rgba(with_alpha(BG_HOVER, 0x66))))
+                .hover(|s| s.bg(rgba(with_alpha(BG_HOVER(), 0x66))))
                 .on_click(cx.listener(|_, _, _, cx| {
                     let open = SUBS_BAR_OPEN.load(Ordering::Relaxed);
                     SUBS_BAR_OPEN.store(!open, Ordering::Relaxed);
@@ -1266,21 +1271,21 @@ impl AppState {
                 .child(
                     div()
                         .text_size(px(SMALL))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(TEXT_MUTED()))
                         .child(if open { "▾" } else { "▸" }),
                 )
                 .child(
                     div()
                         .text_size(px(SMALL))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(TEXT_PRIMARY()))
                         .child("Subscriptions"),
                 )
                 .child(
                     div()
                         .text_size(px(TINY))
                         .font_family(MONO_FONT)
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(TEXT_MUTED()))
                         .child(format!("{} subs · {} nodes", sub_count, node_count)),
                 )
                 .child(div().flex_1())
@@ -1289,8 +1294,8 @@ impl AppState {
                         .id("subs-bar-manage")
                         .cursor_pointer()
                         .text_size(px(TINY))
-                        .text_color(rgb(ACCENT))
-                        .hover(|s| s.text_color(rgb(TEXT_ACCENT)))
+                        .text_color(rgb(ACCENT()))
+                        .hover(|s| s.text_color(rgb(TEXT_ACCENT())))
                         .child("Manage →")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.active_view = ActiveView::Config;
@@ -1306,14 +1311,14 @@ impl AppState {
                 .flex_col()
                 .gap_2()
                 .border_t_1()
-                .border_color(rgba(with_alpha(BORDER, 0x99)))
+                .border_color(rgba(with_alpha(BORDER(), 0x99)))
                 .px(px(14.0))
                 .py_2p5();
             if sub_count == 0 {
                 body = body.child(
                     div()
                         .text_size(px(SMALL))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(TEXT_MUTED()))
                         .child("No subscriptions — add one on the Config page."),
                 );
             }
@@ -1336,10 +1341,10 @@ impl AppState {
                         .px_2p5()
                         .py(px(6.0))
                         .rounded(px(8.0))
-                        .bg(rgba(with_alpha(BG_HOVER, 0x80)))
+                        .bg(rgba(with_alpha(BG_HOVER(), 0x80)))
                         .border_1()
-                        .border_color(rgba(with_alpha(BORDER, 0x99)))
-                        .child(status_dot(if is_refreshing { ACCENT } else { SUCCESS }))
+                        .border_color(rgba(with_alpha(BORDER(), 0x99)))
+                        .child(status_dot(if is_refreshing { ACCENT() } else { SUCCESS() }))
                         .child(
                             div()
                                 .flex()
@@ -1351,7 +1356,7 @@ impl AppState {
                                     div()
                                         .text_size(px(SMALL))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(TEXT_PRIMARY()))
                                         .overflow_x_hidden()
                                         .child(name),
                                 )
@@ -1359,7 +1364,7 @@ impl AppState {
                                     div()
                                         .text_size(px(TINY))
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child(format!("{} nodes · {}", sub_nodes, last_updated)),
                                 ),
                         )
@@ -1414,7 +1419,7 @@ impl AppState {
                         div()
                             .text_size(px(MICRO))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(format!("{}", sub_count)),
                     ),
             )
@@ -1424,7 +1429,7 @@ impl AppState {
             return section.child(
                 div()
                     .text_size(px(SMALL))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(TEXT_MUTED()))
                     .child("No subscriptions saved. Import one above."),
             );
         }
@@ -1460,8 +1465,8 @@ impl AppState {
                 .px_2()
                 .py_2()
                 .border_b_1()
-                .border_color(rgba(with_alpha(BORDER, 0x99)))
-                .hover(|s| s.bg(rgb(BG_HOVER)));
+                .border_color(rgba(with_alpha(BORDER(), 0x99)))
+                .hover(|s| s.bg(rgb(BG_HOVER())));
 
             if editing {
                 row = row
@@ -1512,8 +1517,8 @@ impl AppState {
                                             .cursor_pointer()
                                             .text_size(px(SMALL))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .hover(|s| s.text_color(rgb(TEXT_ACCENT)))
+                                            .text_color(rgb(TEXT_PRIMARY()))
+                                            .hover(|s| s.text_color(rgb(TEXT_ACCENT())))
                                             .child(name)
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.begin_sub_rename(i, window, cx);
@@ -1523,7 +1528,7 @@ impl AppState {
                                         div()
                                             .text_size(px(MICRO))
                                             .font_family(MONO_FONT)
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child(format!("{} nodes", node_count)),
                                     ),
                             )
@@ -1537,7 +1542,7 @@ impl AppState {
                                             .min_w_0()
                                             .text_size(px(MICRO))
                                             .font_family(MONO_FONT)
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .overflow_x_hidden()
                                             .child(url_display),
                                     )
@@ -1546,7 +1551,7 @@ impl AppState {
                                             .flex_shrink_0()
                                             .text_size(px(MICRO))
                                             .font_family(MONO_FONT)
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(TEXT_MUTED()))
                                             .child(if is_refreshing {
                                                 "· refreshing…".to_string()
                                             } else {
@@ -1638,11 +1643,11 @@ impl AppState {
             "Idle"
         };
         let status_color = if self.proxy_running && self.active_proxy_node == Some(index) {
-            SUCCESS
+            SUCCESS()
         } else if self.selected_node == Some(index) {
-            ACCENT
+            ACCENT()
         } else {
-            TEXT_MUTED
+            TEXT_MUTED()
         };
 
         // A node with no latency is either untested or known-unreachable. Say
@@ -1669,9 +1674,9 @@ impl AppState {
             .latency_ms
             .map(|ms| latency_color(ms as u64))
             .unwrap_or(if self.latency_failed.contains(&index) {
-                DANGER
+                DANGER()
             } else {
-                TEXT_MUTED
+                TEXT_MUTED()
             });
 
         // Subscription source (from sub_url tag)
@@ -1746,7 +1751,7 @@ impl AppState {
                                 div()
                                     .text_size(px(BODY))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(TEXT_PRIMARY()))
                                     .font(localized_font())
                                     .overflow_x_hidden()
                                     .child(node.name.clone()),
@@ -1755,7 +1760,7 @@ impl AppState {
                                 div()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child(format!(
                                         "{} · {}",
                                         protocol_name(&node.protocol),
@@ -1823,7 +1828,7 @@ impl AppState {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child("Protocol"),
                             )
                             .child(mini_badge(proto_short, proto_badge_color(proto_short))),
@@ -1844,7 +1849,7 @@ impl AppState {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child("Latency"),
                             )
                             .child(
@@ -1871,7 +1876,7 @@ impl AppState {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(SMALL))
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(TEXT_MUTED()))
                                     .child("TLS"),
                             )
                             .child(
@@ -1879,7 +1884,7 @@ impl AppState {
                                     .min_w_0()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(if tls_on { SUCCESS } else { TEXT_MUTED }))
+                                    .text_color(rgb(if tls_on { SUCCESS() } else { TEXT_MUTED() }))
                                     .child(if tls_on { security } else { "None".to_string() }),
                             ),
                     )
@@ -1910,11 +1915,11 @@ impl AppState {
                             .rounded(px(8.0))
                             .cursor_pointer()
                             .border_1()
-                            .bg(rgba(with_alpha(DANGER, 0x1a)))
-                            .border_color(rgba(with_alpha(DANGER, 0x33)))
+                            .bg(rgba(with_alpha(DANGER(), 0x1a)))
+                            .border_color(rgba(with_alpha(DANGER(), 0x33)))
                             .text_size(px(SMALL))
-                            .text_color(rgb(DANGER))
-                            .hover(|s| s.bg(rgba(with_alpha(DANGER, 0x33))))
+                            .text_color(rgb(DANGER()))
+                            .hover(|s| s.bg(rgba(with_alpha(DANGER(), 0x33))))
                             .child("Disconnect")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stop_proxy(cx);
@@ -2050,12 +2055,12 @@ impl AppState {
                                     .py(px(1.0))
                                     .rounded(px(3.0))
                                     .border_1()
-                                    .border_color(rgba(with_alpha(BORDER, 0x99)))
+                                    .border_color(rgba(with_alpha(BORDER(), 0x99)))
                                     .child(
                                         div()
                                             .text_size(px(MICRO))
                                             .font_family(MONO_FONT)
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(TEXT_SECONDARY()))
                                             .child(format!("#{}", tag)),
                                     )
                                     .child(
@@ -2121,7 +2126,7 @@ impl AppState {
                             .pt_1()
                             .text_size(px(MICRO))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(protocol_note(&node.protocol)),
                     ),
             )
@@ -2143,7 +2148,7 @@ impl AppState {
                                     .w_full()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_color(rgb(TEXT_SECONDARY()))
                                     .overflow_x_hidden()
                                     .child(share_uri),
                             )

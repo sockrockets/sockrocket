@@ -31,15 +31,15 @@ impl AppState {
                     .px_3()
                     .py_4()
                     .text_size(px(SMALL))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(TEXT_MUTED()))
                     .child("No matches"),
             );
         }
         for (i, item) in items.into_iter().take(12).enumerate() {
             let kind_color = match item.kind {
-                "page" => PURPLE,
-                "action" => ACCENT,
-                _ => SUCCESS,
+                "page" => PURPLE(),
+                "action" => ACCENT(),
+                _ => SUCCESS(),
             };
             let selected = i == self.palette_index;
             let row = div()
@@ -51,8 +51,8 @@ impl AppState {
                 .px_3()
                 .py_1p5()
                 .cursor_pointer()
-                .when(selected, |d| d.bg(rgba(with_alpha(ACCENT, 0x1a))))
-                .hover(|s| s.bg(rgba(with_alpha(ACCENT, 0x14))))
+                .when(selected, |d| d.bg(rgba(with_alpha(ACCENT(), 0x1a))))
+                .hover(|s| s.bg(rgba(with_alpha(ACCENT(), 0x14))))
                 .child(
                     div()
                         .w(px(56.0))
@@ -64,7 +64,7 @@ impl AppState {
                         .flex_1()
                         .min_w_0()
                         .text_size(px(SMALL))
-                        .text_color(rgb(if selected { ACCENT } else { TEXT_PRIMARY }))
+                        .text_color(rgb(if selected { ACCENT() } else { TEXT_PRIMARY() }))
                         .child(item.label.clone()),
                 )
                 .when(!item.hint.is_empty(), |d| {
@@ -72,7 +72,7 @@ impl AppState {
                         div()
                             .text_size(px(TINY))
                             .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(TEXT_MUTED()))
                             .child(item.hint.clone()),
                     )
                 })
@@ -100,9 +100,9 @@ impl AppState {
                         .w(px(420.0))
                         .flex_shrink_0()
                         .rounded(px(8.0))
-                        .bg(rgb(BG_PANEL))
+                        .bg(rgb(BG_PANEL()))
                         .border_1()
-                        .border_color(rgba(with_alpha(ACCENT, 0x40)))
+                        .border_color(rgba(with_alpha(ACCENT(), 0x40)))
                         .shadow_lg()
                         .occlude()
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -115,12 +115,12 @@ impl AppState {
                                 .px_3()
                                 .py_2()
                                 .border_b_1()
-                                .border_color(rgba(with_alpha(BORDER, 0x99)))
+                                .border_color(rgba(with_alpha(BORDER(), 0x99)))
                                 .child(
                                     div()
                                         .text_size(px(BODY))
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(ACCENT))
+                                        .text_color(rgb(ACCENT()))
                                         .child(">_"),
                                 )
                                 .child(Input::new(&self.palette_input).small().w_full()),
@@ -135,18 +135,18 @@ impl AppState {
                                 .px_3()
                                 .py_1p5()
                                 .border_t_1()
-                                .border_color(rgba(with_alpha(BORDER, 0x99)))
+                                .border_color(rgba(with_alpha(BORDER(), 0x99)))
                                 .child(
                                     div()
                                         .text_size(px(TINY))
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child("↑↓ navigate · Enter run · Esc close"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(TINY))
                                         .font_family(MONO_FONT)
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(TEXT_MUTED()))
                                         .child(format!("{} results", count)),
                                 ),
                         ),

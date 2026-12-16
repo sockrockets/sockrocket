@@ -439,8 +439,16 @@ fn main() {
             .expect("failed to load embedded fonts");
 
         gpui_component::init(cx);
-        // Match component inputs, menus and popovers to the Settings palette.
-        gpui_component::Theme::change(gpui_component::ThemeMode::Light, None, cx);
+        // Match component inputs, menus and popovers to the Settings palette,
+        // starting from the theme persisted in the config.
+        // Loading a legacy file can prompt for permission on macOS. Share
+        // this exact result with AppState, including a failed or missing file.
+        let loaded = app::load_gui_state();
+        let theme = loaded
+            .as_ref()
+            .map(sockrocket_gui::appearance::theme_for)
+            .unwrap_or_default();
+        crate::theme::apply_theme(theme, cx);
 
         // Application menu (macOS menu bar shows the first menu as the app name).
         // Without Quit here, the traffic-light close is the only exit path and
@@ -522,7 +530,7 @@ fn main() {
         startup_log("[7] calling cx.open_window");
         match cx.open_window(options, |window, cx| {
             startup_log("[8] inside open_window callback — constructing AppState");
-            let view = cx.new(|cx| app::AppState::new(window, cx, handle, buf));
+            let view = cx.new(|cx| app::AppState::new(window, cx, handle, buf, loaded));
             startup_log("[9] AppState constructed — wrapping in Root");
             cx.new(|cx| Root::new(view, window, cx))
         }) {
