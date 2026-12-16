@@ -18,8 +18,10 @@ pub fn only_theme_changed(mut current: AppConfig, next: &AppConfig) -> bool {
     // running services instead, and neither flag is applied on reload.
     current.auto_connect = next.auto_connect;
     current.tun_was_enabled = next.tun_was_enabled;
+    // Node metadata and headers are hash maps. Their iteration order
+    // can change across a disk round trip without any setting changing.
     matches!(
-        (serde_yaml::to_string(&current), serde_yaml::to_string(next)),
+        (serde_yaml::to_value(&current), serde_yaml::to_value(next)),
         (Ok(a), Ok(b)) if a == b
     )
 }
@@ -43,6 +45,25 @@ mod tests {
         let reloaded = AppConfig::from_yaml_str(&saved).unwrap();
         assert_eq!(reloaded.theme, "dark");
         assert_eq!(theme_for(&reloaded), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn reloading_node_metadata_does_not_turn_a_theme_edit_into_a_network_edit() {
+        let mut current = AppConfig::default();
+        let mut node: sockrocket_core::Node = serde_yaml::from_str(
+            "name: local\nserver: localhost\nport: 443\nprotocol: {type: anytls, password: test}",
+        )
+        .unwrap();
+        for i in 0..16 {
+            node.extra.insert(format!("key{i}"), i.to_string());
+        }
+        current.nodes.push(node);
+        let yaml = serde_yaml::to_string(&current).unwrap();
+        let mut next: AppConfig = serde_yaml::from_str(&yaml).unwrap();
+        next.theme = "dark".into();
+        assert!(only_theme_changed(current.clone(), &next));
+        next.nodes[0].extra.clear();
+        assert!(!only_theme_changed(current, &next));
     }
 
     #[test]
