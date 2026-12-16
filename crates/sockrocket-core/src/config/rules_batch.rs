@@ -450,6 +450,41 @@ fn match_key<'a>(kind: &'a str, value: &'a str) -> RuleMatch<'a> {
     (kind, name)
 }
 
+// A set is a single editor line even though its members match independently.
+// Normalize legacy host addresses and domain spellings just as imports do.
+pub(super) fn editor_key(rule: &RoutingRule) -> (&str, Cow<'_, str>, Cow<'_, str>) {
+    let kind = match rule.rule_type.as_str() {
+        "port" => "dst-port",
+        "ip-cidr6" => "ip-cidr",
+        other => other,
+    };
+    let value = rule.pattern.as_str();
+    let (kind, pattern) = match kind {
+        "domain" | "domain-suffix" | "final" | "match" => match_key(kind, value),
+        // Large imported sets are already canonical. Avoid allocating one
+        // normalized string per member when only looking up the original row.
+        "domain-set"
+            if value.split('|').all(|s| {
+                !s.ends_with('.')
+                    && s.bytes().all(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'.' | b'+' | b'-')
+                    })
+            }) =>
+        {
+            (kind, Cow::Borrowed(value))
+        }
+        _ => (
+            kind,
+            normalize_rule_pattern(kind, value)
+                .map(Cow::Owned)
+                .unwrap_or(Cow::Borrowed(value)),
+        ),
+    };
+    (kind, pattern, scope("", &rule.source).1)
+}
+
 fn members(rule: &RoutingRule) -> impl Iterator<Item = &str> {
     let limit = if rule.rule_type == "domain-set" {
         usize::MAX
@@ -546,10 +581,15 @@ fn retain_members(rule: &mut RoutingRule, keep: &mut impl Iterator<Item = bool>)
     true
 }
 
-pub(super) fn deduplicate_group(incoming: &mut Vec<RoutingRule>) {
+// Keep one flag per input line so removing a duplicate never transfers its
+// position relative to another group to the next surviving line.
+pub(super) fn deduplicate_group(incoming: &mut [RoutingRule]) -> Vec<bool> {
     let (_, keep) = index_batch(incoming, DuplicateOrder::Effective);
     let mut keep = keep.into_iter();
-    incoming.retain_mut(|rule| retain_members(rule, &mut keep));
+    incoming
+        .iter_mut()
+        .map(|rule| retain_members(rule, &mut keep))
+        .collect()
 }
 
 fn needs_update(old: &RoutingRule, new: &RoutingRule, conflict: BatchConflict) -> bool {
@@ -942,7 +982,21 @@ fn build_rule(rule_type: &str, pattern: &str, target: &str) -> Result<RoutingRul
     } else {
         rule_type
     };
-    let pattern = match rule_type {
+    let pattern = normalize_rule_pattern(rule_type, pattern)?;
+    Ok(RoutingRule {
+        source: String::new(),
+        name: String::new(),
+        group: String::new(),
+        rule_type: rule_type.into(),
+        pattern,
+        target: target.to_string(),
+        enabled: true,
+        priority: 0,
+    })
+}
+
+fn normalize_rule_pattern(rule_type: &str, pattern: &str) -> Result<String, String> {
+    Ok(match rule_type {
         "match" => "*".to_string(),
         "geoip" => {
             let p = pattern.trim();
@@ -978,16 +1032,6 @@ fn build_rule(rule_type: &str, pattern: &str, target: &str) -> Result<RoutingRul
             s.to_string()
         }
         other => return Err(format!("Unsupported rule type '{other}'")),
-    };
-    Ok(RoutingRule {
-        source: String::new(),
-        name: String::new(),
-        group: String::new(),
-        rule_type: rule_type.into(),
-        pattern,
-        target: target.to_string(),
-        enabled: true,
-        priority: 0,
     })
 }
 

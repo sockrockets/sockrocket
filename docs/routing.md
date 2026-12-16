@@ -112,6 +112,8 @@ Sockrocket uses `DOMAIN-PATTERN` in the editor and exports to preserve label mat
 
 Each rule group keeps its own copy of a rule. Within a group, a duplicate has the same client source, match type and pattern. An exact domain and a domain suffix are distinct, even inside an MRS set. Bulk paste skips existing matches by default. Choosing **替换** updates only matching members in that group. Reimporting an unchanged batch skips the save and reload. When saving a whole group with overlapping entries, enabled rules take precedence over disabled ones. Higher priority wins, with the first entry winning ties. Non-overlapping members of a domain set stay in the group.
 
+Saving a group preserves the order of unchanged rules relative to other groups. If the configuration lists A, B, A, saving A keeps the second A rule after B. The desktop and Merlin editors also preserve each matching rule’s enabled state and priority unless you explicitly change them.
+
 Link imports append to the selected group, ignoring remote group directives and skipping duplicates. They are one-time copies. Bind the group to the intended devices to activate it. Text and expanded previews are limited to 2 MiB and 32,768 rules. Large MRS files can pack multiple domains into one rule. The download timeout is 30 seconds. Update the Merlin plugin's backend and WebUI together.
 
 ## Example
