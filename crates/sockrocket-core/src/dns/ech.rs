@@ -4,10 +4,28 @@ use anyhow::{Context, Result, bail, ensure};
 use rustls::client::EchConfig;
 use std::collections::HashSet;
 
-pub(crate) async fn resolve_ech(name: &str) -> Result<EchConfig> {
-    let resolver = runtime::bootstrap_resolver(name)
-        .map(|(resolver, _)| resolver)
-        .unwrap_or_default();
+pub(crate) fn resolver_endpoint(url: &str) -> Result<super::DnsServer> {
+    ensure!(
+        url.starts_with("udp://") || url.starts_with("https://"),
+        "ECH lookup requires UDP DNS or HTTPS DNS"
+    );
+    crate::config::dns::endpoint(url, false, &runtime::bootstrap_servers())
+}
+
+pub(crate) async fn resolve_ech(name: &str, endpoint: Option<&str>) -> Result<EchConfig> {
+    let resolver = if let Some(url) = endpoint {
+        // An explicit resolver must not silently fall back to the system DNS.
+        super::DnsResolver::with_config(super::DnsConfig {
+            servers: vec![resolver_endpoint(url)?],
+            fallback: vec![],
+            reject_local_addresses: true,
+            ..Default::default()
+        })
+    } else {
+        runtime::bootstrap_resolver(name)
+            .map(|(resolver, _)| resolver)
+            .unwrap_or_default()
+    };
     let mut owner = name.to_owned();
     let mut seen = HashSet::new();
     for _ in 0..8 {

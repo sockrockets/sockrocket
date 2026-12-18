@@ -4,6 +4,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub(crate) const KEY: &str = "ss_tcp_plugin";
+pub(crate) const UOT_VERSION: &str = "ss_uot_version";
+
+pub(crate) fn save_uot(
+    extra: &mut HashMap<String, String>,
+    version: u8,
+    shadow_tls: bool,
+) -> Result<()> {
+    ensure!(!shadow_tls, "ShadowTLS only supports TCP");
+    ensure!(matches!(version, 1 | 2), "Invalid Shadowsocks UoT version");
+    extra.insert(UOT_VERSION.into(), version.to_string());
+    Ok(())
+}
+
+pub(crate) fn uot_version(extra: &HashMap<String, String>) -> Result<Option<u8>> {
+    match extra.get(UOT_VERSION).map(String::as_str) {
+        None => Ok(None),
+        Some("1") => Ok(Some(1)),
+        Some("2") => Ok(Some(2)),
+        _ => anyhow::bail!("Invalid Shadowsocks UoT version"),
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]

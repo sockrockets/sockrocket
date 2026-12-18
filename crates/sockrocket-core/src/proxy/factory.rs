@@ -140,6 +140,12 @@ fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> 
             )))
         }
         ProxyProtocol::VLess { uuid, flow, .. } => {
+            let encoding = super::vless::PacketEncoding::parse(
+                node.extra
+                    .get(super::vless::PACKET_ENCODING)
+                    .map(String::as_str),
+                flow.as_deref(),
+            )?;
             let mut out = match flow.as_deref().filter(|value| !value.is_empty()) {
                 Some(super::vision::FLOW) => VlessOutbound::new_vision(
                     &node.server,
@@ -147,18 +153,19 @@ fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> 
                     uuid,
                     node.transport.as_ref(),
                     warm_pool,
+                    ech,
                 )?,
                 Some(_) => anyhow::bail!("Unsupported VLESS flow"),
-                None if warm_pool => {
-                    VlessOutbound::new(&node.server, node.port, uuid, node.transport.as_ref())?
-                }
-                None => VlessOutbound::new_unwarmed(
+                None => VlessOutbound::build(
                     &node.server,
                     node.port,
                     uuid,
                     node.transport.as_ref(),
+                    warm_pool,
+                    ech,
                 )?,
             };
+            out.packet_encoding = encoding;
             if let Some(value) = node.extra.get(crate::config::v2ray::VLESS_ENCRYPTION) {
                 out.encryption = super::vless::encryption::parse_client_encryption(value)
                     .map_err(anyhow::Error::msg)?;
@@ -171,16 +178,14 @@ fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> 
         }
 
         ProxyProtocol::Trojan { password, .. } => {
-            let out = if warm_pool {
-                TrojanOutbound::new(&node.server, node.port, password, node.transport.as_ref())
-            } else {
-                TrojanOutbound::new_unwarmed(
-                    &node.server,
-                    node.port,
-                    password,
-                    node.transport.as_ref(),
-                )
-            };
+            let out = TrojanOutbound::build(
+                &node.server,
+                node.port,
+                password,
+                node.transport.as_ref(),
+                warm_pool,
+                ech,
+            );
             Ok(SharedOutbound(Arc::new(out)).with_retry(DEFAULT_RETRY_ATTEMPTS))
         }
 
@@ -190,6 +195,22 @@ fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> 
             shadow_tls,
             udp,
         } => {
+            anyhow::ensure!(
+                node.transport.as_ref().is_none_or(|t| {
+                    t.transport_type == crate::config::model::TransportType::Tcp
+                        && t.tls.is_none()
+                        && t.reality.is_none()
+                        && t.ws.is_none()
+                        && t.grpc.is_none()
+                        && t.xhttp.is_none()
+                }),
+                "SS requires a plugin for outer transports"
+            );
+            let uot = crate::config::ss_plugin::uot_version(&node.extra)?;
+            anyhow::ensure!(
+                uot.is_none() || shadow_tls.is_none(),
+                "ShadowTLS only supports TCP"
+            );
             let normalized_cipher = normalize_ss_cipher(cipher);
             let out = match shadow_tls {
                 Some(st) => {
@@ -220,6 +241,7 @@ fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> 
                     let mut out =
                         SsOutbound::new(&node.server, node.port, normalized_cipher, password)?
                             .with_udp(*udp);
+                    out.uot_version = uot;
                     out.plugin = crate::config::ss_plugin::Plugin::load(&node.extra)?;
                     Arc::new(out) as Arc<dyn Outbound>
                 }
@@ -285,6 +307,7 @@ fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> 
                     .get(crate::config::v2ray::TUIC_ZERO_RTT)
                     .is_some_and(|v| v == "true"),
             )?;
+            out.set_ech(ech);
             out.relay = *relay;
             if let Some(ms) = heartbeat_ms.filter(|ms| *ms > 0) {
                 anyhow::ensure!(

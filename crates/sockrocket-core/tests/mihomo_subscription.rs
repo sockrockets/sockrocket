@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use sockrocket_core::{
     AppConfig,
     config::{storage::write_nodes_and_subscriptions, subscription::parse_subscription_content},
-    create_outbound_unwarmed, node_fingerprint,
+    create_outbound_unwarmed, node_fingerprint, node_to_share_uri, parse_proxy_uri,
 };
 use std::{collections::BTreeSet, fs};
 
@@ -48,6 +48,15 @@ fn mihomo_subscription_loads_all_nine_protocols_after_save() -> Result<()> {
         assert_eq!(after.name, before.name);
         assert_eq!(node_fingerprint(after), node_fingerprint(before));
         create_outbound_unwarmed(after).with_context(|| after.name.clone())?;
+        let shared =
+            parse_proxy_uri(&node_to_share_uri(after)).with_context(|| after.name.clone())?;
+        assert_eq!(
+            node_fingerprint(&shared),
+            node_fingerprint(before),
+            "{}",
+            after.name
+        );
+        create_outbound_unwarmed(&shared).with_context(|| after.name.clone())?;
     }
     Ok(())
 }

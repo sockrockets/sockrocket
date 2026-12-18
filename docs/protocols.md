@@ -6,9 +6,9 @@ Sockrocket uses one native Rust core shared by the desktop client, CLI and Merli
 
 | Protocol | TCP | UDP | Notes |
 | --- | --- | --- | --- |
-| Shadowsocks | Yes | Yes | AEAD and SS2022; ShadowTLS wrapping is TCP only |
+| Shadowsocks | Yes | Yes | AEAD and SS2022. Native UDP or UDP-over-TCP v1/v2. ShadowTLS wrapping is TCP only |
 | VMess | Yes | Yes | AEAD and legacy alter IDs. Supports [gRPC](#grpc-over-http2). Native UDP has a per-packet size limit |
-| VLESS | Yes | Yes | Raw TCP, TLS, WebSocket, [gRPC](#grpc-over-http2), [XHTTP](#vless-over-xhttp) and REALITY. [Vision](#vless-vision) requires raw TCP with TLS 1.3 or REALITY |
+| VLESS | Yes | Yes | Raw TCP, TLS, WebSocket, [gRPC](#grpc-over-http2), [XHTTP](#vless-over-xhttp) and REALITY. UDP supports ordinary framing, XUDP and PacketAddr. [Vision](#vless-vision) requires raw TCP with TLS 1.3 or REALITY |
 | Trojan | Yes | Yes | TLS by default, including [gRPC](#grpc-over-http2). REALITY requires raw TCP |
 | TUIC v5 | Yes | Yes | Native QUIC datagrams, reliable QUIC streams, UDP-over-stream v1/v2 |
 | Hysteria2 | Yes | Yes | Native QUIC; certificate pinning, ALPN, bandwidth limits and Fast Open; Salamander, Gecko and UDP destination port hopping |
@@ -17,6 +17,13 @@ Sockrocket uses one native Rust core shared by the desktop client, CLI and Merli
 | WireGuard | Yes | Yes | Native userspace, up to 64 peers per node; UDP payload must fit tunnel MTU |
 
 UDP availability also depends on the node's `udp` option. Certificate verification is enabled by default. Choose the transport and security settings to match the server. For example, a VLESS node can use XHTTP with REALITY or gRPC with TLS.
+
+### Import and sharing
+
+- VLESS on sing-box uses XUDP when `packet_encoding` is omitted and ordinary UDP for an empty string. PacketAddr requires an IP destination. Sockrocket does not perform a local lookup to convert a domain for PacketAddr.
+- When Shadowsocks UDP-over-TCP is enabled without a version, Clash and SIP002 imports use v1 and sing-box uses v2. ShadowTLS cannot carry this mode.
+- AnyTLS, Hysteria2, VMess, VLESS, Trojan and TUIC v5 support X25519 ECH with a TLS server name. ECH uses native TLS 1.3 without browser fingerprint emulation and excludes REALITY. A failed lookup or ECH handshake stops the connection. Xray `echConfigList` and URI `ech` accept inline configuration or a DNS lookup using a query name, a UDP or HTTPS resolver, or both.
+- Sockrocket preserves ECH, VMess REALITY and UDP settings on share link round trips. Other clients may ignore extension fields. Clash `dialer-proxy` and WireGuard `detour` entries are skipped to avoid dialing without the required upstream. Partial refreshes can keep old entries, so check previously imported nodes against the original subscription.
 
 ## Known outbound parameter gaps
 

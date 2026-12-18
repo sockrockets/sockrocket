@@ -152,6 +152,14 @@ pub(crate) fn bootstrap_is_default() -> bool {
         })
         .unwrap_or(true)
 }
+pub(super) fn bootstrap_servers() -> Vec<SocketAddr> {
+    BOOTSTRAP
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|policy| policy.as_ref().map(|p| p.servers.clone()))
+        .unwrap_or_else(|| crate::config::dns::DnsSettings::default().bootstrap_servers)
+}
+
 pub(crate) fn bootstrap_resolver(host: &str) -> Option<(DnsResolver, bool)> {
     let policy = BOOTSTRAP.get()?.read().ok()?;
     let host = host.trim_end_matches('.').to_ascii_lowercase();

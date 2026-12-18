@@ -79,6 +79,8 @@ struct ClashProxy {
     // Shadowsocks fields
     #[serde(rename = "udp-over-tcp", default)]
     udp_over_tcp: bool,
+    #[serde(rename = "udp-over-tcp-version")]
+    udp_over_tcp_version: Option<u8>,
     cipher: Option<String>,
     #[serde(default, deserialize_with = "deserialize_scalar")]
     password: Option<String>,
@@ -89,6 +91,8 @@ struct ClashProxy {
     // VLESS fields
     flow: Option<String>,
     encryption: Option<String>,
+    #[serde(rename = "packet-encoding")]
+    packet_encoding: Option<String>,
     #[serde(rename = "ss-opts")]
     trojan_ss: Option<TrojanSsOpts>,
     // TLS
@@ -297,6 +301,14 @@ pub fn parse_clash_config(yaml_str: &str) -> Result<Vec<Node>> {
 }
 
 pub(super) fn parse_proxy_entry(mut value: serde_yaml::Value) -> Result<Node> {
+    // Check after YAML merge expansion and before the WG and Mieru parsers.
+    // A standalone node cannot safely ignore its required first hop.
+    anyhow::ensure!(
+        value
+            .get("dialer-proxy")
+            .is_none_or(|v| v.is_null() || v.as_str() == Some("")),
+        "Unsupported Clash dialer-proxy"
+    );
     match value.get("type").and_then(serde_yaml::Value::as_str) {
         Some(kind @ ("mieru" | "wireguard")) => {
             let ech = value
@@ -464,10 +476,6 @@ fn convert_clash_proxy(proxy: &ClashProxy) -> Result<Node> {
             udp: proxy.udp.unwrap_or(true),
         },
         "ss" => {
-            anyhow::ensure!(
-                !proxy.udp_over_tcp,
-                "Shadowsocks UDP over TCP is unsupported"
-            );
             let cipher = proxy.cipher.as_ref().context("SS missing cipher")?.clone();
             let password = proxy
                 .password
@@ -482,7 +490,7 @@ fn convert_clash_proxy(proxy: &ClashProxy) -> Result<Node> {
             ProxyProtocol::Shadowsocks {
                 cipher,
                 password,
-                udp,
+                udp: proxy.udp.unwrap_or(proxy.udp_over_tcp),
                 shadow_tls,
             }
         }
@@ -615,13 +623,21 @@ fn convert_clash_proxy(proxy: &ClashProxy) -> Result<Node> {
     }
     if matches!(protocol, ProxyProtocol::VLess { .. }) {
         super::v2ray::set_vless_encryption(&mut extra, proxy.encryption.as_deref())?;
+        crate::proxy::vless::set_packet_encoding(
+            &mut extra,
+            proxy.packet_encoding.as_deref(),
+            proxy.flow.as_deref(),
+        )?;
     }
     if proxy.proxy_type == "tuic" && proxy.reduce_rtt {
         extra.insert(super::v2ray::TUIC_ZERO_RTT.into(), "true".into());
     }
     if proxy.udp_only {
         anyhow::ensure!(
-            proxy.proxy_type == "trojan" && udp,
+            matches!(
+                protocol,
+                ProxyProtocol::Trojan { .. } | ProxyProtocol::Hysteria2 { .. }
+            ) && protocol.supports_udp(),
             "Invalid UDP-only restriction"
         );
         extra.insert(super::v2ray::UDP_ONLY.into(), "true".into());
@@ -677,6 +693,20 @@ fn convert_clash_proxy(proxy: &ClashProxy) -> Result<Node> {
         }
     }
     let mut transport = build_transport(proxy)?;
+    if let ProxyProtocol::Shadowsocks { shadow_tls, .. } = &protocol {
+        anyhow::ensure!(
+            transport.is_none(),
+            "SS requires a plugin for outer transports"
+        );
+        if proxy.udp_over_tcp {
+            // Mihomo defaults to legacy UoT. sing-box defaults to v2.
+            super::ss_plugin::save_uot(
+                &mut extra,
+                proxy.udp_over_tcp_version.unwrap_or(1),
+                shadow_tls.is_some(),
+            )?;
+        }
+    }
     if let Some(transport) = transport.as_mut() {
         apply_tls_requirements(proxy, transport)?;
     }
@@ -822,19 +852,10 @@ fn build_transport(proxy: &ClashProxy) -> Result<Option<TransportConfig>> {
     }
 
     let ws = if has_ws {
-        proxy.ws_opts.as_ref().map(|opts| {
-            let host = opts.headers.as_ref().and_then(|headers| {
-                headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-                    .map(|(_, value)| value.clone())
-            });
-            WsConfig {
-                path: opts.path.clone(),
-                host,
-                headers: opts.headers.clone(),
-            }
-        })
+        proxy
+            .ws_opts
+            .as_ref()
+            .map(|opts| WsConfig::from_headers(opts.path.clone(), None, opts.headers.clone()))
     } else {
         None
     };
@@ -947,7 +968,15 @@ proxies:
 "#;
         let nodes = parse_clash_config(yaml).unwrap();
         let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(names, ["SS2022", "Native", "Wrapped"]);
+        assert_eq!(names, ["SS2022", "Native", "UoT", "Wrapped"]);
+        assert_eq!(
+            super::super::ss_plugin::uot_version(&nodes[2].extra).unwrap(),
+            Some(2)
+        );
+        assert_ne!(
+            crate::node_fingerprint(&nodes[1]),
+            crate::node_fingerprint(&nodes[2])
+        );
         for node in &nodes {
             let ProxyProtocol::Shadowsocks {
                 cipher,
@@ -962,6 +991,50 @@ proxies:
             assert_eq!(password, "AAECAwQFBgcICQoLDA0ODw==");
             assert_eq!(shadow_tls.is_some(), node.name == "Wrapped");
             crate::create_outbound_unwarmed(node).unwrap();
+        }
+    }
+
+    #[test]
+    fn required_dialers_are_never_replaced_with_a_direct_connection() {
+        let nodes = parse_clash_config(r#"
+defaults: &hop {dialer-proxy: relay}
+proxies:
+  - {name: relay, type: ss, server: relay.invalid, port: 443, cipher: aes-128-gcm, password: test}
+  - {<<: *hop, name: via-relay, type: trojan, server: t.invalid, port: 443, password: test}
+  - {name: invalid, type: ss, server: s.invalid, port: 443, cipher: aes-128-gcm, password: test, dialer-proxy: 42}
+  - {<<: *hop, name: via-relay-mieru, type: mieru, server: m.invalid, port: 443, username: user, password: test}
+  - {name: standalone, type: trojan, server: t.invalid, port: 443, password: test, dialer-proxy: ""}
+"#).unwrap();
+        assert_eq!(
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            ["relay", "standalone"]
+        );
+    }
+
+    #[tokio::test]
+    async fn hy2_restricted_network_survives_clash_and_uri_export() {
+        for network in ["udp", "tcp"] {
+            let input = serde_json::json!({"type":"hysteria2","server":"server.invalid",
+                "server_port":443,"password":"test","network":network});
+            let node = crate::parse_singbox_outbound(&input.to_string())
+                .unwrap()
+                .unwrap();
+            let yaml = crate::export_clash_config(std::slice::from_ref(&node));
+            for restored in [
+                parse_clash_config(&yaml).unwrap().remove(0),
+                crate::parse_proxy_uri(&crate::node_to_share_uri(&node)).unwrap(),
+            ] {
+                assert_eq!(restored.protocol.supports_udp(), network == "udp");
+                assert_eq!(
+                    restored.extra.get(super::super::v2ray::UDP_ONLY),
+                    node.extra.get(super::super::v2ray::UDP_ONLY)
+                );
+                let outbound = crate::create_outbound_unwarmed(&restored).unwrap();
+                if network == "udp" {
+                    let error = outbound.connect("target.invalid", 80).await.err().unwrap();
+                    assert!(error.to_string().contains("UDP traffic only"));
+                }
+            }
         }
     }
 

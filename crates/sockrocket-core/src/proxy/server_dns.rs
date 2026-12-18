@@ -114,7 +114,9 @@ fn preserve_identity(node: &mut Node, original: &Node) {
                 host: None,
                 headers: None,
             });
-            ws.host.get_or_insert_with(|| original.server.clone());
+            if ws.effective_host().is_none() {
+                ws.host = Some(original.server.clone());
+            }
         }
     }
 }

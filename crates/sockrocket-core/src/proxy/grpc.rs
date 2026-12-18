@@ -23,9 +23,10 @@ pub(super) async fn connect(
 ) -> anyhow::Result<BoxProxyStream> {
     let method = if config.multi_mode { "TunMulti" } else { "Tun" };
     let path = format!("/{}/{method}", urlencoding::encode(&config.service_name));
+    let authority = super::transport::http_authority(config.authority.as_deref().unwrap_or(host));
     let uri = http::Uri::builder()
         .scheme(if secure { "https" } else { "http" })
-        .authority(config.authority.as_deref().unwrap_or(host))
+        .authority(authority.as_ref())
         .path_and_query(path)
         .build()?;
     let request = http::Request::post(uri)

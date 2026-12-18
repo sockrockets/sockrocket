@@ -17,9 +17,8 @@ mod policy_tests;
 mod wire_dedup_tests;
 pub(crate) use listener::serve_tcp_dns_client;
 pub use listener::{check_listener as check_dns_listener, probe_listener as probe_dns_listener};
-mod ech;
+pub(crate) mod ech;
 mod runtime;
-pub(crate) use ech::resolve_ech;
 mod upstream;
 pub use runtime::configure_bootstrap;
 pub(crate) use runtime::{

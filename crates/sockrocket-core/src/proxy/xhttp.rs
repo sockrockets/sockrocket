@@ -167,8 +167,9 @@ impl Factory {
                 .transport
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Missing XHTTP download transport"))?;
+            let ech = crate::config::ech::EchSource::from_node(node)?;
             let raw = Arc::new(
-                TlsConnFactory::from_transport(address, port, Some(transport), false)
+                TlsConnFactory::from_transport_ech(address, port, Some(transport), false, ech)
                     .without_xhttp(),
             );
             Some(Self::build(raw, address, port, transport, true)?)

@@ -28,34 +28,23 @@ impl TrojanOutbound {
         password: &str,
         transport: Option<&TransportConfig>,
     ) -> Self {
-        Self::build(server, port, password, transport, true)
+        Self::build(server, port, password, transport, true, None)
     }
 
-    /// Probe/latency variant: the connection pool never warms in the
-    /// background, so a one-shot latency test doesn't pre-connect a full
-    /// pool of TLS handshakes at the server.
-    pub(crate) fn new_unwarmed(
-        server: &str,
-        port: u16,
-        password: &str,
-        transport: Option<&TransportConfig>,
-    ) -> Self {
-        Self::build(server, port, password, transport, false)
-    }
-
-    fn build(
+    pub(super) fn build(
         server: &str,
         port: u16,
         password: &str,
         transport: Option<&TransportConfig>,
         warm_pool: bool,
+        ech: Option<crate::config::ech::EchSource>,
     ) -> Self {
         let hash = Sha224::digest(password.as_bytes());
         let password_hash = hex::encode(hash);
         // Trojan always uses TLS (force_tls = true); a ws transport adds the
         // WebSocket layer on top of TLS.
-        let factory = Arc::new(TlsConnFactory::from_transport(
-            server, port, transport, true,
+        let factory = Arc::new(TlsConnFactory::from_transport_ech(
+            server, port, transport, true, ech,
         ));
         let pool = if warm_pool {
             ConnPool::new(factory)

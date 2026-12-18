@@ -107,14 +107,10 @@ fn make_uri(secure: bool, authority: &str, path: &str, query: &[(String, String)
     } else {
         format!("{path}?{query}")
     };
-    let authority = if authority.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{authority}]")
-    } else {
-        authority.to_string()
-    };
+    let authority = crate::proxy::transport::http_authority(authority);
     Uri::builder()
         .scheme(if secure { "https" } else { "http" })
-        .authority(authority)
+        .authority(authority.as_ref())
         .path_and_query(target)
         .build()
         .map_err(|_| anyhow::anyhow!("Invalid XHTTP request target"))
