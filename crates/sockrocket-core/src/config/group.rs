@@ -411,6 +411,7 @@ mod tests {
 
     fn domain_rule(source: &str, target: &str, enabled: bool) -> RoutingRule {
         RoutingRule {
+            remote_id: None,
             source: source.to_string(),
             name: String::new(),
             group: String::new(),

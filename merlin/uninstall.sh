@@ -100,6 +100,7 @@ sleep 1
 # ── Cron ──────────────────────────────────────────────────────────────────────
 info "Removing cron jobs..."
 cru d SockrocketSubUpdate 2>/dev/null || true
+cru d SockrocketRuleUpdate 2>/dev/null || true
 cru d SockrocketWatchdog  2>/dev/null || true
 cru d SockrocketBoot      2>/dev/null || true
 

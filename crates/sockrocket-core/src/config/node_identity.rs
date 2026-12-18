@@ -67,6 +67,8 @@ pub(super) fn fingerprint(node: &Node) -> String {
     )
 }
 
+const RULE_TARGET_FIELDS: [&str; 3] = ["rules", "device_rule_groups", "remote_rules"];
+
 /// Upgrade only references, preserving unknown Merlin settings and node order.
 /// Ambiguous old identities retain the first node, exactly as the old lookup
 /// did. New identities can distinguish all variants after migration.
@@ -79,7 +81,7 @@ pub fn migrate_references(raw: &mut serde_yaml::Value) -> Result<bool, serde_yam
         .get(key("groups"))
         .and_then(serde_yaml::Value::as_sequence)
         .is_some_and(|v| !v.is_empty())
-        || ["rules", "device_rule_groups"].iter().any(|field| {
+        || RULE_TARGET_FIELDS.iter().any(|field| {
             map.get(key(field))
                 .and_then(serde_yaml::Value::as_sequence)
                 .is_some_and(|rules| {
@@ -152,7 +154,7 @@ pub fn remap_references(map: &mut serde_yaml::Mapping, members: &HashMap<String,
             }
         }
     }
-    for field in ["rules", "device_rule_groups"] {
+    for field in RULE_TARGET_FIELDS {
         if let Some(rules) = map
             .get_mut(key(field))
             .and_then(serde_yaml::Value::as_sequence_mut)

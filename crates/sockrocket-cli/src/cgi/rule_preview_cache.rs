@@ -1,4 +1,4 @@
-//! Short-lived private copies of large link previews, shared by CGI processes.
+//! Short-lived private copies of normalized previews, shared by CGI processes.
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use sockrocket_core::config::{rule_list::MAX_RULE_LIST_BYTES, storage::MutationGuard};
@@ -28,6 +28,29 @@ pub(super) fn store(text: &str) -> Option<String> {
         return None;
     }
     store_at(&root(), text).ok()
+}
+
+// Bind a saved URL to the actual download, default exit and destination group.
+// Only the digest, never the URL, goes into the preview file.
+const PREFIX: &str = "#remote:";
+const HEADER_LEN: usize = PREFIX.len() + 64 + 1;
+
+fn header(url: &str, target: &str, group: &str) -> String {
+    let mut digest = Sha256::new();
+    for value in [url, target, group] {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value);
+    }
+    format!("{PREFIX}{:x}\n", digest.finalize())
+}
+
+pub(super) fn store_remote(text: &str, url: &str, target: &str, group: &str) -> Option<String> {
+    if text.len() > MAX_RULE_LIST_BYTES {
+        return None;
+    }
+    let mut body = header(url, target, group);
+    body.push_str(text);
+    store_at(&root(), &body).ok()
 }
 
 fn store_at(dir: &Path, text: &str) -> Result<String> {
@@ -68,8 +91,28 @@ fn store_at(dir: &Path, text: &str) -> Result<String> {
     Ok(token)
 }
 
+#[cfg(test)]
 pub(super) fn load(token: &str) -> Result<String> {
-    load_at(&root(), token, SystemTime::now())
+    load_import(token, None)
+}
+
+pub(super) fn load_import(token: &str, remote: Option<(&str, &str, &str)>) -> Result<String> {
+    let mut body = load_at(&root(), token, SystemTime::now())?;
+    if let Some((url, target, group)) = remote {
+        ensure!(
+            body.starts_with(&header(url, target, group)),
+            "Preview source changed"
+        );
+    }
+    if body.starts_with(PREFIX) {
+        ensure!(
+            body.as_bytes().get(HEADER_LEN - 1) == Some(&b'\n'),
+            "Invalid preview"
+        );
+        body.drain(..HEADER_LEN);
+    }
+    ensure!(body.len() <= MAX_RULE_LIST_BYTES, "Invalid preview size");
+    Ok(body)
 }
 
 fn load_at(dir: &Path, token: &str, now: SystemTime) -> Result<String> {
@@ -87,7 +130,7 @@ fn load_at(dir: &Path, token: &str, now: SystemTime) -> Result<String> {
     let file = options.open(&path)?;
     let meta = file.metadata()?;
     if !meta.is_file()
-        || meta.len() > MAX_RULE_LIST_BYTES as u64
+        || meta.len() > (MAX_RULE_LIST_BYTES + HEADER_LEN) as u64
         || !now
             .duration_since(meta.modified()?)
             .is_ok_and(|age| age <= TTL)
@@ -96,10 +139,11 @@ fn load_at(dir: &Path, token: &str, now: SystemTime) -> Result<String> {
         anyhow::bail!("Preview expired or invalid");
     }
     let mut text = String::with_capacity(meta.len() as usize);
-    file.take(MAX_RULE_LIST_BYTES as u64 + 1)
+    file.take((MAX_RULE_LIST_BYTES + HEADER_LEN) as u64 + 1)
         .read_to_string(&mut text)?;
     ensure!(
-        text.len() <= MAX_RULE_LIST_BYTES && format!("{:x}", Sha256::digest(&text)) == token[32..],
+        text.len() <= MAX_RULE_LIST_BYTES + HEADER_LEN
+            && format!("{:x}", Sha256::digest(&text)) == token[32..],
         "Preview changed"
     );
     Ok(text)

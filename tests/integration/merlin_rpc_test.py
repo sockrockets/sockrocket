@@ -69,7 +69,8 @@ printf 'Content-Type: application/json\\nCache-Control: no-cache\\n\\n{"ok":true
         assert not (root/'runtime'/('rule-body-'+a)).exists()
 
     for action in ['add_rule','batch_add_rules','replace_rule_group','preview_rule_list','set_rule_group_enabled',
-                   'delete_rule_group','add_node','save_config']:
+                   'delete_rule_group','add_node','save_config','update_remote_rules',
+                   'set_remote_rule_auto_update','unlink_remote_rule']:
         run(action,a)
         assert not (root/'bodies'/action).exists(), 'missing firmware field must never dispatch a request that requires a body'
         assert '未收到' in json.loads(result.read_text())['msg']

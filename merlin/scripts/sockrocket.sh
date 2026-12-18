@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sockrocket proxy service control script for AsusWRT-Merlin
 #
-# Usage: sockrocket.sh {boot|start|stop|restart|reload|status|software-center-status|log|diagnose|update-subs|watchdog|api-start|api-stop|api-restart}
+# Usage: sockrocket.sh {boot|start|stop|restart|reload|status|software-center-status|log|diagnose|update-subs|update-remote-rules|watchdog|api-start|api-stop|api-restart}
 
 # Configuration, logs and crash artifacts are private by default. Firmware
 # dnsmasq inputs explicitly opt into 0644 at their write sites.
@@ -462,6 +462,8 @@ rotate_log() {
 setup_cron() {
     # Subscription auto-update daily at 04:00
     cru a SockrocketSubUpdate "0 4 * * * $SOCKROCKET_DIR/scripts/sockrocket.sh update-subs" 2>/dev/null || true
+    # Stagger remote rule downloads behind the node subscription job.
+    cru a SockrocketRuleUpdate "30 4 * * * $SOCKROCKET_DIR/scripts/sockrocket.sh update-remote-rules" 2>/dev/null || true
     # Slow safety net only — second-scale recovery is the in-process
     # supervisor + guard loop started by do_start.
     cru a SockrocketWatchdog "*/1 * * * * $SOCKROCKET_DIR/scripts/sockrocket.sh watchdog" 2>/dev/null || true
@@ -469,6 +471,7 @@ setup_cron() {
 
 remove_cron() {
     cru d SockrocketSubUpdate 2>/dev/null || true
+    cru d SockrocketRuleUpdate 2>/dev/null || true
     cru d SockrocketWatchdog  2>/dev/null || true
     cru d SockrocketBoot      2>/dev/null || true
 }
@@ -1614,6 +1617,22 @@ do_update_subs() {
     return 1
 }
 
+do_update_remote_rules() {
+    # A job already queued by cron may outlive a manual stop. CGI selects
+    # enabled links and applies changes without holding the lifecycle lock.
+    [ ! -f "$SOCKROCKET_DIR/stopped" ] || return 0
+    local response
+    # Keep diagnostics and the response out of logs: URLs can contain tokens.
+    if response=$(SOCKROCKET_LOCAL_RPC=1 REQUEST_METHOD=POST QUERY_STRING=action=update_remote_rules \
+        "$SOCKROCKET_BIN" cgi </dev/null 2>/dev/null); then
+        case "$response" in
+            *'"ok":true'*) ok "Remote rule check completed"; return 0 ;;
+        esac
+    fi
+    log_error "Remote rule update failed; check the WebUI for details"
+    return 1
+}
+
 # ── Diagnose ──────────────────────────────────────────────────────────────────
 cmd_diagnose() {
     echo "=== Sockrocket Diagnostic Report ==="
@@ -2640,6 +2659,9 @@ case "$1" in
     update-subs)
         do_update_subs
         ;;
+    update-remote-rules)
+        do_update_remote_rules
+        ;;
     watchdog) acquire_lock 5 && { do_watchdog; release_lock; } || log_warn "Watchdog: previous run still active, skipping" ;;
     ensure-tun)
         run_locked 5 ensure_tun
@@ -2698,7 +2720,7 @@ case "$1" in
         ;;
     diagnose)  cmd_diagnose ;;
     *)
-        echo "Usage: $0 {boot|start|stop|restart|reload|status|software-center-status|log|diagnose|update-subs|watchdog|api-start|api-stop|api-restart|ensure-tun|ensure-sshd|dns-on|dns-off|pin-dns|proxy-off|network-restore|refresh-nodes|ensure-nodes|refresh-rule-sources|reapply-policy|recover|firewall-restore|nat-restore|kill-half-dead}"
+        echo "Usage: $0 {boot|start|stop|restart|reload|status|software-center-status|log|diagnose|update-subs|update-remote-rules|watchdog|api-start|api-stop|api-restart|ensure-tun|ensure-sshd|dns-on|dns-off|pin-dns|proxy-off|network-restore|refresh-nodes|ensure-nodes|refresh-rule-sources|reapply-policy|recover|firewall-restore|nat-restore|kill-half-dead}"
         exit 1
         ;;
 esac

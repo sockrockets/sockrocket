@@ -181,6 +181,7 @@ mod tests {
     fn rule_mode_ruleset_prefers_custom_rules_when_present() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -191,6 +192,7 @@ mod tests {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -210,6 +212,7 @@ mod tests {
     fn rule_mode_priority_orders_before_list_index() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -220,6 +223,7 @@ mod tests {
                 priority: 1,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -237,6 +241,7 @@ mod tests {
     #[test]
     fn rule_mode_custom_without_final_keeps_china_domains() {
         let rules = vec![RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: String::new(),
@@ -257,6 +262,7 @@ mod tests {
     #[test]
     fn rule_mode_user_final_does_not_shadow_geoip_cn() {
         let rules = vec![RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: String::new(),
@@ -277,6 +283,7 @@ mod tests {
     fn rule_mode_user_can_still_force_proxy_a_cn_cidr() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -287,6 +294,7 @@ mod tests {
                 priority: 100,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -312,6 +320,7 @@ mod device_tests {
     use std::sync::Arc;
     fn rule(source: &str, typ: &str, pattern: &str, target: &str, priority: i32) -> RoutingRule {
         RoutingRule {
+            remote_id: None,
             source: normalize_rule_source(source).unwrap(),
             name: String::new(),
             group: String::new(),

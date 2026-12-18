@@ -170,6 +170,9 @@ with tempfile.TemporaryDirectory(prefix='sockrocket-install-') as directory:
         subprocess.run(register, env=hook_env, check=True)
         assert dns_hook.is_symlink()
         uninstall = Path('merlin/uninstall.sh').read_text()
+        cron_cleanup = uninstall[uninstall.index('cru d SockrocketSubUpdate'):uninstall.index('info "Removing startup hooks..."')]
+        removed = run('cru() { echo "$*"; }\n' + cron_cleanup).stdout.splitlines()
+        assert b'd SockrocketRuleUpdate' in removed
         dns_cleanup = uninstall[uninstall.index('dns_hook=/jffs/scripts/dnsmasq.postconf'):
                                 uninstall.index('ok "Hooks cleaned"')].replace('/jffs/scripts/dnsmasq.postconf', str(dns_hook))
         # BusyBox and GNU sed accept -i without an argument; BSD sed needs an empty suffix.

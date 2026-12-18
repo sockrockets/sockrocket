@@ -199,6 +199,7 @@ mod tests {
     #[test]
     fn connections_only_iterate_their_own_shared_group_members() {
         let rule = RoutingRule {
+            remote_id: None,
             source: String::new(),
             group: "video".into(),
             name: String::new(),

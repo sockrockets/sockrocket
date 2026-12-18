@@ -12,6 +12,10 @@ Transparent proxy integration for **AsusWRT-Merlin** routers.
 
 在软件中心安装对应型号的离线包后，导入订阅或节点，选择出口并启动。新安装使用规则模式时，「全局设备」已关联内网直连、GEO 直连和 CN 直连。未匹配流量通过「全局设备兜底」走当前选中的全局节点。切换节点后兜底自动跟随。需要例外时，可在「分流规则」中创建规则组或添加预设，再绑定到全局或具体设备。预设现有 20 组，覆盖 AI、视频、音乐、游戏、开发工具、国内网站与 Emby。支持按规则组从 HTTP(S) 链接读取规则、预览并追加。
 
+选中具名规则组，点击「添加规则 → 从链接导入」。粘贴可信的 HTTP(S) 直链，点击「读取并预览」后确认。默认保留链接，服务开启时每天按路由器本地时间 04:30 更新。也可选「保留链接，仅手动更新」或「仅导入一次，不保存链接」。修改预览内容后只能导入一次，如需保留链接请重新读取。
+
+在「本组远程规则」中，可以立即更新、切换每日更新开关或解除关联。更新只替换该链接导入的规则，远端已移除的条目会同步删除。更新失败或解除关联时保留现有规则。旧版未保存链接。重新导入会跳过组内重复条目，旧规则不会随链接更新。要让整份列表随链接更新，请导入新组并重新绑定设备。完整链接及其中的访问令牌保存在路由器配置中，分享配置或截图前请先遮盖。
+
 在「分流规则」中，可从链接导入 Clash 规则，也可在批量编辑框粘贴 YAML 的 `payload:`、`rules:` 或规则列表。建议只粘贴规则段，避免传输节点密钥。域名列表里的 `+.example.com` 包含根域和所有子域，`.example.com` 只匹配子域，`'*.example.com'` 只匹配一级子域。未指定出口或使用第三方策略名的条目沿用所选出口。请在预览中核对跳过的类型和数量，再确认导入并绑定设备。整组替换遇到跳过项会停止，保留原分组。[更多规则示例](../docs/routing.md#import-a-rule-list-into-a-merlin-rule-group)。
 
 完整域名、域名后缀和 IPv4 / IPv6 网段会自动建立前缀树索引。多台设备可共享同一规则组的索引。原有优先级和匹配顺序不变，导入后可以通过「检查分流」核对出口。详见[大批量规则匹配](../docs/routing.md#matching-large-rule-lists)。
@@ -191,8 +195,10 @@ CN hardware bypass remains enabled for other clients. Sources with device polici
 
 ```sh
 SR=/jffs/addons/sockrocket/scripts/sockrocket.sh
-$SR start|stop|restart|reload|status|log|update-subs|watchdog
+$SR start|stop|restart|reload|status|log|update-subs|update-remote-rules|watchdog
 ```
+
+While the service is running, `$SR update-remote-rules` refreshes all links set to update daily. Use **立即更新** in the WebUI for a single link.
 
 ## iptables helper
 

@@ -10,7 +10,7 @@ pub(super) fn rules_revision(map: &Mapping) -> String {
 }
 
 pub(super) fn revision_for_rules(map: &Mapping, rules: &[sockrocket_core::RoutingRule]) -> String {
-    let input = json!({"paused_device_sources":map.get("paused_device_sources"),"builtin_route":map.get("builtin_route"),"device_rule_groups":map.get("device_rule_groups"),"groups":map.get("groups"), "nodes":map.get("nodes"), "rules": rules,
+    let input = json!({"paused_device_sources":map.get("paused_device_sources"),"builtin_route":map.get("builtin_route"),"device_rule_groups":map.get("device_rule_groups"),"groups":map.get("groups"), "nodes":map.get("nodes"), "rules": rules, "remote_rules":map.get("remote_rules"),
         "mode": conf_str(map,"proxy_mode").unwrap_or_else(||"rule".into()).to_lowercase(),
         "active_node": conf_usize(map,"active_node"), "dns":map.get("dns"),"dns_direct_server":map.get("dns_direct_server"),"dns_direct_domains":map.get("dns_direct_domains"),"ipv6_mode":map.get("ipv6_mode")});
     format!(
