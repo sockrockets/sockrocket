@@ -91,12 +91,13 @@ pack_one() {
   local tarball="sockrocket-merlin-${platform}.tar.gz"
   # Local macOS packages must not include AppleDouble metadata or the build
   # user's account name in archive headers. GNU/BSD tar use different flags.
+  # Use the same gzip level on both build hosts without an intermediate tar file.
   if tar --version 2>/dev/null | grep -q bsdtar; then
     COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root \
-      -C "$work" -czf "$OUT_DIR/$tarball" sockrocket
+      -C "$work" -cf - sockrocket
   else
-    tar --owner=0 --group=0 --numeric-owner -C "$work" -czf "$OUT_DIR/$tarball" sockrocket
-  fi
+    tar --owner=0 --group=0 --numeric-owner -C "$work" -cf - sockrocket
+  fi | gzip -n -9 > "$OUT_DIR/$tarball"
   rm -rf "$work"
   echo "built $OUT_DIR/$tarball"
 }

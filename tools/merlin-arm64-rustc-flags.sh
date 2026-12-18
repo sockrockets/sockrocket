@@ -30,6 +30,9 @@ merlin_arm64_flags=(
   -C llvm-args=--inline-threshold=80
   # Share repeated AArch64 instruction sequences after inlining.
   -C llvm-args=--enable-machine-outliner=always
+  # Each helper typically adds 20 bytes of unwind data and an 8-byte index
+  # entry on ARM64 musl. Require enough code savings to cover both.
+  -C llvm-args=--outliner-benefit-threshold=36
   -C llvm-args=--addrsig
   -C link-arg=--icf=safe
   -C link-self-contained=yes
