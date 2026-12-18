@@ -54,6 +54,7 @@ pub struct TuicOutbound {
     sni: String,
     skip_cert_verify: bool,
     certificate_pin: Option<[u8; 32]>,
+    ech: Option<crate::config::ech::EchSource>,
     congestion: CongestionControl,
     pub(super) relay: TuicRelay,
     pub(super) heartbeat: std::time::Duration,
@@ -196,9 +197,13 @@ impl TuicOutbound {
         zero_rtt: bool,
     ) -> Result<Self> {
         let uuid = parse_uuid_bytes(uuid_str)?;
+        // Some saved TUIC links retain the URI brackets around IPv6 literals.
+        let server = server.trim_matches(['[', ']']);
         let sni = tls_config
             .and_then(|t| t.sni.as_deref())
+            .filter(|s| !s.is_empty())
             .unwrap_or(server)
+            .trim_matches(['[', ']'])
             .to_string();
         let skip_cert_verify = tls_config.map(|t| t.skip_cert_verify).unwrap_or(false);
         let mut alpn_candidates = tls_config
@@ -232,6 +237,7 @@ impl TuicOutbound {
             sni,
             skip_cert_verify,
             certificate_pin,
+            ech: None,
             congestion,
             relay: TuicRelay::Native,
             heartbeat: std::time::Duration::from_secs(10),
@@ -248,13 +254,45 @@ impl TuicOutbound {
         })
     }
 
-    /// QUIC client config for a given ALPN candidate. The config built in
-    /// `new()` already carries the first candidate's ALPN.
+    pub(super) fn set_ech(&mut self, ech: Option<crate::config::ech::EchSource>) {
+        if ech.is_some() {
+            self.configs.get_mut().unwrap().clear();
+            self.ech = ech;
+        }
+    }
+
+    // Prepare ECH once before racing IPs and ALPNs. Fixed configs retain the
+    // session cache, while DNS-discovered keys may change between connections.
+    async fn prepare_ech(&self, alpns: &[String]) -> Result<()> {
+        let Some(ech) = &self.ech else {
+            return Ok(());
+        };
+        if matches!(ech, crate::config::ech::EchSource::Inline(_))
+            && !self.configs.lock().unwrap().is_empty()
+        {
+            return Ok(());
+        }
+        let mut tls = ech
+            .tls_config(self.skip_cert_verify, self.certificate_pin, &[])
+            .await?;
+        tls.enable_early_data = self.zero_rtt;
+        let mut configs = std::collections::HashMap::new();
+        for alpn in alpns {
+            tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];
+            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls.clone())?;
+            configs.insert(alpn.clone(), quinn::ClientConfig::new(Arc::new(crypto)));
+        }
+        *self.configs.lock().unwrap() = configs;
+        Ok(())
+    }
+
+    /// QUIC client config for a given ALPN candidate.
     fn config_for_alpn(&self, alpn: &str) -> Result<quinn::ClientConfig> {
         let mut configs = self.configs.lock().unwrap();
         if let Some(config) = configs.get(alpn) {
             return Ok(config.clone());
         }
+        anyhow::ensure!(self.ech.is_none(), "Missing TUIC ECH configuration");
         let config = build_quic_client_config_with_early_data(
             self.skip_cert_verify,
             &[alpn.to_owned()],
@@ -341,6 +379,7 @@ impl TuicOutbound {
             }
         }
 
+        self.prepare_ech(&alpns).await?;
         // Happy-eyeballs over resolved addresses × ALPN candidates: the first
         // successful handshake wins. When a working ALPN is already remembered
         // only that one is raced across addresses; otherwise all candidates
@@ -624,27 +663,16 @@ impl Outbound for TuicOutbound {
         host: &str,
         port: u16,
     ) -> super::datagram::DatagramFuture<'_, super::datagram::BoxDatagram> {
+        if matches!(self.relay, TuicRelay::UotV1 | TuicRelay::UotV2) {
+            return super::stream_datagram::connect_uot(
+                self,
+                host,
+                port,
+                self.relay == TuicRelay::UotV1,
+            );
+        }
         let host = host.to_owned();
         Box::pin(async move {
-            if matches!(self.relay, TuicRelay::UotV1 | TuicRelay::UotV2) {
-                use super::stream_datagram::{Framing, StreamDatagram};
-                let mut address = super::anytls::socks_address(&host, port)?;
-                if self.relay == TuicRelay::UotV1 {
-                    address[0] = match address[0] {
-                        1 => 0,
-                        4 => 1,
-                        3 => 2,
-                        _ => unreachable!(),
-                    };
-                    let stream = self.connect("sp.udp-over-tcp.arpa", 0).await?;
-                    return Ok(StreamDatagram::boxed(stream, Framing::UotLegacy(address)));
-                }
-                let mut stream = self.connect("sp.v2.udp-over-tcp.arpa", 0).await?;
-                stream.write_u8(1).await?;
-                stream.write_all(&address).await?;
-                stream.flush().await?;
-                return Ok(StreamDatagram::boxed(stream, Framing::Length16));
-            }
             let connection = self.get_connection().await?;
             let mut hub = self.udp_hub.lock().await;
             if hub.as_ref().is_none_or(|hub| !hub.matches(&connection)) {
@@ -1067,6 +1095,79 @@ mod tests {
         let uuid = parse_uuid_bytes("550e8400-e29b-41d4-a716-446655440000").unwrap();
         assert_eq!(uuid[0], 0x55);
         assert_eq!(uuid[15], 0x00);
+    }
+
+    #[test]
+    fn bracketed_ipv6_and_empty_sni_use_a_bare_address() {
+        let tls = TlsConfig {
+            sni: Some(String::new()),
+            skip_cert_verify: false,
+            alpn: None,
+            fingerprint: None,
+        };
+        let outbound = TuicOutbound::new(
+            "[2001:db8::1]",
+            443,
+            "00000000-0000-0000-0000-000000000001",
+            "pass",
+            "cubic",
+            Some(&tls),
+        )
+        .unwrap();
+        assert_eq!(outbound.server, "2001:db8::1");
+        assert_eq!(outbound.sni, outbound.server);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_tuic_alpn_requires_prepared_ech_config() {
+        use super::super::hysteria2::session_tests::memory_endpoints_with_loss;
+        use std::time::Duration;
+        let mut outbound = TuicOutbound::new(
+            "private.example",
+            443,
+            "00000000-0000-0000-0000-000000000001",
+            "pass",
+            "cubic",
+            None,
+        )
+        .unwrap();
+        outbound.skip_cert_verify = true;
+        outbound.set_ech(Some(crate::config::ech::EchSource::Inline(
+            crate::config::ech::TEST_CONFIG.into(),
+        )));
+        assert!(outbound.build_client_config("tuic").is_err());
+        outbound
+            .prepare_ech(&outbound.alpn_candidates)
+            .await
+            .unwrap();
+        for alpn in ["tuic", "h3"] {
+            outbound.build_client_config(alpn).unwrap();
+        }
+        assert!(outbound.build_client_config("other").is_err());
+
+        // A peer that ignores ECH must see only the public name and must
+        // never complete this handshake, even with cert checks disabled.
+        let (server, client) = memory_endpoints_with_loss(Duration::from_millis(1), None, None);
+        let dial = client
+            .connect_with(
+                outbound.build_client_config("h3").unwrap(),
+                server.local_addr().unwrap(),
+                &outbound.sni,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut peer = server.accept().await.unwrap().accept().unwrap();
+            let handshake = peer
+                .handshake_data()
+                .await
+                .unwrap()
+                .downcast::<quinn::crypto::rustls::HandshakeData>()
+                .unwrap();
+            assert_eq!(handshake.server_name.as_deref(), Some("public.example"));
+            assert!(dial.await.is_err());
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

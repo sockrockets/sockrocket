@@ -798,6 +798,37 @@ pub struct WsConfig {
     pub headers: Option<HashMap<String, String>>,
 }
 
+impl WsConfig {
+    pub(crate) fn from_headers(
+        path: Option<String>,
+        host: Option<String>,
+        headers: Option<HashMap<String, String>>,
+    ) -> Self {
+        let mut ws = Self {
+            path,
+            host,
+            headers,
+        };
+        if ws.host.as_deref().is_none_or(str::is_empty) {
+            ws.host = ws.effective_host().map(str::to_owned);
+        }
+        ws
+    }
+
+    // Older saved nodes may have only the custom header. Both upgrade
+    // handshakes emit Host separately and skip the reserved header.
+    pub(crate) fn effective_host(&self) -> Option<&str> {
+        self.host.as_deref().filter(|v| !v.is_empty()).or_else(|| {
+            self.headers
+                .as_ref()?
+                .iter()
+                .filter(|(name, value)| name.eq_ignore_ascii_case("host") && !value.is_empty())
+                .min_by_key(|(name, _)| (name.as_str() != "Host", name.as_str()))
+                .map(|(_, value)| value.as_str())
+        })
+    }
+}
+
 /// XTLS Reality configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealityConfig {

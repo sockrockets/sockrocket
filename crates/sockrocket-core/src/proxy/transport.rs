@@ -92,6 +92,15 @@ pub(crate) fn tune_socket(stream: &TcpStream) {
     sock.set_tcp_keepalive(&keepalive).ok();
 }
 
+/// HTTP Host and :authority need brackets around an IPv6 literal, unlike TLS.
+pub(super) fn http_authority(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]").into()
+    } else {
+        host.into()
+    }
+}
+
 /// Format a `host:port` connect string, bracketing IPv6 literals.
 ///
 /// Node configs reach the outbounds in both forms — `url`-crate parsing keeps
@@ -1311,6 +1320,16 @@ impl TlsConnFactory {
         transport: Option<&TransportConfig>,
         force_tls: bool,
     ) -> Self {
+        Self::from_transport_ech(server, port, transport, force_tls, None)
+    }
+
+    pub(super) fn from_transport_ech(
+        server: &str,
+        port: u16,
+        transport: Option<&TransportConfig>,
+        force_tls: bool,
+        ech: Option<crate::config::ech::EchSource>,
+    ) -> Self {
         let (tls_config, resolved_tls) = resolve_transport_tls(transport, server);
         let ws = match transport {
             Some(t)
@@ -1357,6 +1376,22 @@ impl TlsConnFactory {
             transport.and_then(|t| t.reality.as_ref()),
             ws,
         );
+        // Set ECH before XHTTP clones this factory for its underlying connection.
+        // EchSource::from_node only accepts nodes with a TLS configuration.
+        if let Some(source) = ech {
+            let mut alpn = tls_config
+                .as_ref()
+                .and_then(|tls| tls.alpn.clone())
+                .unwrap_or_default();
+            if factory.ws.is_some() && alpn.is_empty() {
+                alpn.push("http/1.1".into());
+            }
+            factory.ech = Some((
+                source,
+                tls_config.as_ref().is_some_and(|tls| tls.skip_cert_verify),
+                alpn,
+            ));
+        }
         if let Some(t) = transport.filter(|t| t.transport_type == TransportType::Grpc) {
             factory.grpc = Some(t.grpc.clone().unwrap_or_default());
         }
@@ -1376,15 +1411,35 @@ impl TlsConnFactory {
         self.xhttp_error = None;
         self
     }
-    pub(super) async fn connect_vision(
-        &self,
-    ) -> Result<craft_tls::client::TlsStream<super::vision::RecordIo<TcpStream>>> {
+    pub(super) async fn connect_vision(&self) -> Result<super::vision::OuterTls<TcpStream>> {
         anyhow::ensure!(
             self.use_tls && self.ws.is_none() && self.xhttp.is_none(),
             "Vision requires native TLS or REALITY over TCP"
         );
         if let Some(error) = &self.reality_error {
             anyhow::bail!("REALITY configuration error: {error}");
+        }
+        if let Some((ech, insecure, alpn)) = &self.ech {
+            let stream = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, async {
+                let config = ech.tls_config(*insecure, None, alpn).await?;
+                let name = ServerName::try_from(self.sni.clone())?;
+                let tcp = connect_server_tcp(
+                    &format_host_port(&self.server, self.port),
+                    DEFAULT_CONNECT_TIMEOUT,
+                )
+                .await?;
+                let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+                    .connect(name, super::vision::RecordIo::new(tcp))
+                    .await?;
+                anyhow::ensure!(
+                    stream.get_ref().1.ech_status() == rustls::client::EchStatus::Accepted,
+                    "Server did not accept ECH"
+                );
+                Ok::<_, anyhow::Error>(stream)
+            })
+            .await
+            .context("Vision ECH handshake timed out")??;
+            return Ok(tokio_util::either::Either::Right(stream));
         }
         let classic = self.reality_classic_connector.is_some()
             && server_needs_classic_reality(&self.server, self.port);
@@ -1414,7 +1469,7 @@ impl TlsConnFactory {
                     == Some(craft_tls::rustls::ProtocolVersion::TLSv1_3),
                 "Vision requires outer TLS 1.3"
             );
-            Ok::<_, anyhow::Error>(stream)
+            Ok::<_, anyhow::Error>(tokio_util::either::Either::Left(stream))
         };
         match connect(connector.clone()).await {
             Err(error)
@@ -1439,7 +1494,9 @@ impl TlsConnFactory {
     ) -> Self {
         let sni = tls_config
             .and_then(|c| c.sni.as_deref())
+            .filter(|name| !name.is_empty())
             .unwrap_or(server)
+            .trim_matches(['[', ']'])
             .to_string();
         // WebSocket runs over HTTP/1.1: unless the user pinned an ALPN list,
         // stop the browser fingerprint from offering h2 — an h2-negotiating
@@ -1895,6 +1952,21 @@ mod tests {
     }
 
     #[test]
+    fn http_authority_brackets_only_bare_ipv6() {
+        for (host, expected) in [
+            ("2001:db8::1", "[2001:db8::1]"),
+            ("[::1]:8443", "[::1]:8443"),
+            ("[::1]", "[::1]"),
+            ("example.org:8443", "example.org:8443"),
+            ("127.0.0.1", "127.0.0.1"),
+        ] {
+            let authority = http_authority(host);
+            assert_eq!(authority, expected);
+            assert!(authority.parse::<http::uri::Authority>().is_ok());
+        }
+    }
+
+    #[test]
     fn format_host_port_brackets_ipv6() {
         // Bare IPv6 literal (VMess JSON `add` field form).
         assert_eq!(format_host_port("2001:db8::1", 443), "[2001:db8::1]:443");
@@ -1907,6 +1979,38 @@ mod tests {
             format_host_port("node.example.com", 443),
             "node.example.com:443"
         );
+    }
+
+    #[tokio::test]
+    async fn ech_factory_preserves_transport_alpn_and_certificate_policy() {
+        for (params, expected) in [
+            ("type=tcp&flow=xtls-rprx-vision&alpn=h2", "h2"),
+            ("type=ws", "http/1.1"),
+            ("type=httpupgrade", "http/1.1"),
+            ("type=grpc", "h2"),
+            ("type=xhttp", "h2"),
+            ("type=xhttp&alpn=h3", "h3"),
+        ] {
+            let node = crate::parse_vless_uri(&format!(
+                "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443?security=tls&sni=private.example&allowInsecure=1&{params}"
+            )).unwrap();
+            let source =
+                crate::config::ech::EchSource::Inline(crate::config::ech::TEST_CONFIG.into());
+            let factory = TlsConnFactory::from_transport_ech(
+                &node.server,
+                node.port,
+                node.transport.as_ref(),
+                false,
+                Some(source),
+            );
+            assert!(factory.xhttp_error.is_none(), "{params}");
+            let (source, insecure, alpn) = factory.ech.unwrap();
+            assert!(insecure);
+            assert_eq!(alpn, [expected]);
+            let tls = source.tls_config(insecure, None, &alpn).await.unwrap();
+            assert_eq!(tls.alpn_protocols, [expected.as_bytes()]);
+            assert_eq!(factory.sni, "private.example");
+        }
     }
 
     #[test]

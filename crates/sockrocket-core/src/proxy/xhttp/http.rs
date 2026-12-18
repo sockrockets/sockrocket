@@ -260,7 +260,11 @@ impl Client {
                     .fingerprint
                     .as_deref()
                     .is_some_and(crate::proxy::quic_fingerprint::is_chrome);
-                let config = if chrome {
+                let config = if let Some((ech, insecure, alpn)) = &raw.ech {
+                    let client = ech.tls_config(*insecure, None, alpn).await?;
+                    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client)?;
+                    quinn::ClientConfig::new(Arc::new(crypto))
+                } else if chrome {
                     crate::proxy::quic_fingerprint::client_config(
                         tls.skip_cert_verify,
                         &["h3".into()],
@@ -321,7 +325,13 @@ impl Client {
                     endpoint.set_default_client_config(cfg);
                     if let Ok(Ok(connection)) = tokio::time::timeout(
                         TIMEOUT,
-                        endpoint.connect(address, tls.sni.as_deref().unwrap_or(server))?,
+                        endpoint.connect(
+                            address,
+                            tls.sni
+                                .as_deref()
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or(server),
+                        )?,
                     )
                     .await
                     {

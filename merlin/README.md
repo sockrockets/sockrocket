@@ -24,7 +24,11 @@ Transparent proxy integration for **AsusWRT-Merlin** routers.
 
 VLESS 支持 [XHTTP](../docs/protocols.md#vless-over-xhttp)，可使用 VLESS 分享链接或 Clash 配置导入。VMess、VLESS 和 Trojan 支持 [gRPC](../docs/protocols.md#grpc-over-http2)，请核对服务名和 `Tun` / `TunMulti` 模式。VLESS Vision 不能与这两种传输叠加。
 
-AnyTLS、Hysteria2 和 VMess TLS 节点支持 X25519 ECH，可读取内置 ECHConfigList 或通过已配置的引导 DNS 查询 HTTPS 记录。Shadowrocket 的 `[Proxy]` 节点可使用 `ech=true`、查询域名或 Base64 配置。启用 ECH 时使用原生 TLS 1.3 握手；获取配置或协商失败会终止连接。如果服务商为入口域名指定了专用 DNS，请保留包含解析器定义的原始配置。先导入了纯节点文件时，再导入完整的 sing-box JSON 可为匹配的本地节点补齐 DNS，保留节点名称和分组。
+AnyTLS、Hysteria2、VMess、VLESS、Trojan 和 TUIC v5 支持 X25519 ECH。可读取内置 ECHConfigList，也可用引导 DNS 查询 HTTPS 记录。Xray 的 `echConfigList` 和分享链接的 `ech` 还可指定专用解析器，例如 `keys.example+https://1.1.1.1/dns-query`。Shadowrocket 的 `[Proxy]` 节点可使用 `ech=true`、查询域名或 Base64 配置。启用 ECH 时使用原生 TLS 1.3 握手，不模拟浏览器指纹，也不与 REALITY 组合。获取配置或协商失败会终止连接。如果服务商为入口域名指定了专用 DNS，请保留包含解析器定义的原始配置。先导入了纯节点文件时，再导入完整的 sing-box JSON 可为匹配的本地节点补齐 DNS，保留节点名称和分组。
+
+VLESS 支持普通 UDP、XUDP 和 PacketAddr。PacketAddr 只接受 IP 目标，不会在本地解析目标域名。Shadowsocks 支持 UDP-over-TCP v1/v2，不能与仅支持 TCP 的 ShadowTLS 组合。
+
+导入时会跳过依赖 Clash `dialer-proxy` 或 sing-box WireGuard `detour` 的节点，以免绕过前置代理。部分刷新会保留未匹配的旧节点。以前导入过这类配置时，请对照原始订阅核查旧节点。
 
 在「高级配置」导入 Sockrocket YAML 后，请核对内容再点「校验并保存」。保存整份配置或导入节点时，支持 gzip 的浏览器会自动压缩大文件，无需手动打包。UTF-8 原文和编码后的请求各限 8 MiB。浏览器不支持压缩时，YAML 原文需小于约 6 MiB。上传中断时页面会自动重试当前分片，最多两次。若提示「保存结果未确认」，请先保留草稿并重新加载核对，避免重复重启服务。
 

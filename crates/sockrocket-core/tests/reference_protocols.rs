@@ -41,7 +41,16 @@ async fn check(kind: &str, option: Option<&str>, mihomo: bool) -> Result<()> {
     match kind {
         "mieru" => {}
         "shadowsocks" => {
-            let method = option.unwrap_or("aes-128-gcm");
+            let method = match option {
+                Some("uot_v1" | "uot_v2") => {
+                    // A native SS UDP fallback must not satisfy this test.
+                    server["network"] = json!("tcp");
+                    let version = if option == Some("uot_v1") { 1 } else { 2 };
+                    client["udp_over_tcp"] = json!({"enabled":true, "version":version});
+                    "aes-128-gcm"
+                }
+                other => other.unwrap_or("aes-128-gcm"),
+            };
             let key = match method {
                 "2022-blake3-aes-128-gcm" => STANDARD.encode([0xfb; 16]),
                 "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => {
@@ -368,6 +377,8 @@ reference!(
     Some("none+alter4")
 );
 reference!(reference_ss_tcp_udp, "shadowsocks", None);
+reference!(reference_ss_uot_v1, "shadowsocks", Some("uot_v1"));
+reference!(reference_ss_uot_v2, "shadowsocks", Some("uot_v2"));
 reference!(
     reference_ss2022_aes128_tcp_udp,
     "shadowsocks",

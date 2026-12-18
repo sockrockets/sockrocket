@@ -193,6 +193,14 @@ pub(crate) fn from_singbox(v: &Value) -> Result<Node> {
     singbox_entry(v, v)
 }
 fn singbox_entry(v: &Value, peer: &Value) -> Result<Node> {
+    // WireGuard binds its own UDP socket. Never dial the peer directly when
+    // the endpoint requires an upstream outbound.
+    ensure!(
+        [v, peer]
+            .iter()
+            .all(|item| item.get("detour").is_none_or(|d| d.as_str() == Some(""))),
+        "WireGuard outbound detours are unsupported"
+    );
     let config = WireguardConfig {
         private_key: required(v, &["private_key"])?,
         public_key: required(peer, &["public_key", "peer_public_key"])?,
@@ -511,6 +519,15 @@ pub fn parse_profile(text: &str) -> Result<Node> {
                 "Unsupported WireGuard profile field; hooks and host routing directives are never executed"
             ),
         };
+        // wg-quick permits both repeated lines and comma-separated lists.
+        // Join within the current section before applying the usual checks.
+        if matches!(key, "Address" | "DNS" | "AllowedIPs")
+            && let Some(Value::String(list)) = map.get_mut(target)
+        {
+            list.push(',');
+            list.push_str(value);
+            continue;
+        }
         ensure!(
             map.insert(target.into(), json!(value)).is_none(),
             "Duplicate WireGuard profile field"
@@ -632,6 +649,84 @@ mod tests {
         let mut invalid = value;
         invalid["mtu"] = json!(-1);
         assert!(from_singbox(&invalid).is_err());
+    }
+
+    #[test]
+    fn profile_appends_lists_per_section_and_rejects_duplicate_scalars() {
+        let profile = format!(
+            "[Interface]
+PrivateKey = {}
+Address = 192.0.2.2/32
+Address = 2001:db8::2/128
+DNS = 192.0.2.53, 192.0.2.54
+DNS = 2001:db8::53 # second family
+MTU = 1380
+[Peer]
+PublicKey = {}
+AllowedIPs = 192.0.2.0/24
+AllowedIPs = 2001:db8::/64
+Endpoint = [2001:db8::1]:51820
+[Peer]
+PublicKey = {}
+AllowedIPs = 198.51.100.0/24
+AllowedIPs = 2001:db8:1::/64
+Endpoint = second.example.invalid:51820",
+            STANDARD.encode([11; 32]),
+            STANDARD.encode([22; 32]),
+            STANDARD.encode([33; 32]),
+        );
+        let node = parse_profile(&profile).unwrap();
+        assert_eq!(node.server, "2001:db8::1");
+        let ProxyProtocol::Wireguard { config } = node.protocol else {
+            unreachable!()
+        };
+        assert_eq!(config.local_addresses, ["192.0.2.2/32", "2001:db8::2/128"]);
+        assert_eq!(
+            serde_json::to_value(&config.dns).unwrap(),
+            json!(["192.0.2.53", "192.0.2.54", "2001:db8::53"])
+        );
+        assert_eq!(config.allowed_ips, ["192.0.2.0/24", "2001:db8::/64"]);
+        assert_eq!(
+            config.additional_peers[0].allowed_ips,
+            ["198.51.100.0/24", "2001:db8:1::/64"]
+        );
+        for (field, invalid) in [
+            ("MTU = 1380", "MTU = 1380\nMTU = 1280"),
+            (
+                "Endpoint =",
+                "Endpoint = first.example.invalid:51820\nEndpoint =",
+            ),
+            ("2001:db8::2/128", "192.0.2.3/32"),
+            ("2001:db8::53", "not-an-ip"),
+            ("2001:db8:1::/64", "invalid"),
+        ] {
+            assert!(parse_profile(&profile.replace(field, invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn singbox_wireguard_never_dials_directly_in_place_of_a_detour() {
+        let mut wg = json!({
+            "type":"wireguard","tag":"exit","private_key":STANDARD.encode([11;32]),
+            "address":["192.0.2.2/32"],"detour":"",
+            "peers":[{"public_key":STANDARD.encode([22;32]),"address":"vpn.example.invalid","port":51820}]
+        });
+        assert!(from_singbox(&wg).is_ok());
+        wg["peers"][0]["detour"] = json!("hop");
+        assert!(from_singbox(&wg).is_err());
+        wg["peers"][0].as_object_mut().unwrap().remove("detour");
+        wg["detour"] = json!(false);
+        assert!(from_singbox(&wg).is_err());
+        wg["detour"] = json!("hop");
+        assert!(crate::parse_singbox_outbound(&wg.to_string()).is_err());
+        let doc = json!({
+            "outbounds":[{"type":"shadowsocks","tag":"hop","method":"aes-128-gcm",
+                "password":"sample","server":"relay.example.invalid","server_port":443}],
+            "endpoints":[wg]
+        });
+        let nodes = crate::parse_singbox_config(&doc.to_string()).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "hop");
     }
 
     #[test]

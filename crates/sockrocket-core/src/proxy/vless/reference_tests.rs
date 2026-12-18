@@ -99,7 +99,7 @@ async fn reference_vision(warm: bool) {
         reality: None,
     };
     let outbound =
-        VlessOutbound::new_vision("127.0.0.1", port, id, Some(&transport), warm).unwrap();
+        VlessOutbound::new_vision("127.0.0.1", port, id, Some(&transport), warm, None).unwrap();
     if warm {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while outbound.vision.as_ref().unwrap().len().await != 2 {

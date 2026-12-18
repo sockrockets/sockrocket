@@ -45,6 +45,14 @@ target/aarch64-unknown-linux-musl/release/sockrocket-cli.symbols
 
 本地和 Actions 的正式包使用 Rust 1.99.1，采用工作区 release 的 O3、fat LTO、单个代码生成单元和 panic 展开。Actions 通过 `bash tools/build-merlin-cross.sh <target>` 构建。ARM64 CI 复用本地构建脚本，由 Zig 0.16.0 编译 C 依赖，最终使用 `rust-lld` 链接，内联阈值为 80，链接器可安全合并相同节。ARM64 的 CLI 管理代码、下载与 DoH 使用的 reqwest、YAML 和日志过滤表达式的解析依赖均使用 `opt-level="z"`，核心转发和协议 crate 仍使用 O3。依赖源码路径在编译时映射为包名和文件名。剥离符号前先校验分配器，剥离后的 ARM64 CLI 上限为 11,100,000 字节。变更这些参数时，应对比剥离后的文件大小和实际转发吞吐。ARMv7 沿用原有 cross 构建。
 
+## ARM64 体积与性能复核
+
+LLVM 会把重复的 ARM64 指令抽成共享函数。在当前工具链中，每个小函数通常会在 `.eh_frame` 和 `.eh_frame_hdr` 中分别增加 20 和 8 字节。构建脚本用 `--outliner-benefit-threshold=36` 过滤节省空间过少的候选，保留异常展开和转发路径的 O3 优化。
+
+以 v0.1.28 为基线，本地剥离后的 CLI 从 11,053,320 降到 10,651,624 字节。把阈值继续升到 44 仅多省 256 字节，`.text` 却再增大 41,408 字节，因此选用 36。安装包在构建机上使用 `gzip -n -9`，路由器仍按原流程解压。
+
+升级编译器后，用相同源码和工具链分别构建基线与候选版本。用 `wc -c` 比较剥离后的完整文件，用 `llvm-size -A` 检查指令和异常展开表的变化。交替测试上下行转发和大规则集查询，再用相同路由器、节点和配置复核实际吞吐。
+
 ## 分配器验收与来源记录
 
 可手工重跑构建脚本中的检查：

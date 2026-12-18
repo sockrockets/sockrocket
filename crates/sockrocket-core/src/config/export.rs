@@ -319,6 +319,14 @@ fn node_to_clash_mapping(node: &Node, name: &str) -> Option<Mapping> {
             // mihomo defaults `udp` to true for most protocols; always write
             // it explicitly so importing clients see the intended value.
             put(&mut m, "udp", Value::Bool(*udp));
+            if let Ok(Some(version)) = super::ss_plugin::uot_version(&node.extra) {
+                put(&mut m, "udp-over-tcp", Value::Bool(true));
+                put(
+                    &mut m,
+                    "udp-over-tcp-version",
+                    Value::Number(version.into()),
+                );
+            }
             if let Ok(Some(plugin)) = super::ss_plugin::Plugin::load(&node.extra) {
                 put(&mut m, "plugin", s(plugin.name()));
                 m.insert(
@@ -361,6 +369,9 @@ fn node_to_clash_mapping(node: &Node, name: &str) -> Option<Mapping> {
             apply_ws_and_tls(&mut m, node, "servername");
         }
         ProxyProtocol::VLess { uuid, flow, udp } => {
+            if let Some(value) = node.extra.get(crate::proxy::vless::PACKET_ENCODING) {
+                put(&mut m, "packet-encoding", s(value));
+            }
             if let Some(value) = node.extra.get(super::v2ray::VLESS_ENCRYPTION) {
                 put(&mut m, "encryption", s(value));
             }
@@ -418,13 +429,6 @@ fn node_to_clash_mapping(node: &Node, name: &str) -> Option<Mapping> {
             }
         }
         ProxyProtocol::Trojan { password, udp } => {
-            if node
-                .extra
-                .get(super::v2ray::UDP_ONLY)
-                .is_some_and(|v| v == "true")
-            {
-                put(&mut m, "sockrocket-udp-only", Value::Bool(true));
-            }
             put(&mut m, "password", s(password));
             // mihomo defaults `udp` to true for most protocols; always write
             // it explicitly so importing clients see the intended value.
@@ -499,11 +503,21 @@ fn node_to_clash_mapping(node: &Node, name: &str) -> Option<Mapping> {
         }
     }
 
+    if node
+        .extra
+        .get(super::v2ray::UDP_ONLY)
+        .is_some_and(|v| v == "true")
+    {
+        put(&mut m, "sockrocket-udp-only", Value::Bool(true));
+    }
     if node.extra.contains_key(super::ech::KEY) {
         use super::ech::EchSource;
         let ech = match EchSource::from_node(node).ok()?? {
             EchSource::Inline(config) => serde_json::json!({"enable":true, "config":config}),
             EchSource::Dns(name) => serde_json::json!({"enable":true, "query-server-name":name}),
+            EchSource::DnsAt { name, resolver } => serde_json::json!({
+                "enable": true, "query-server-name": name, "sockrocket-query-server": resolver
+            }),
         };
         put(&mut m, "ech-opts", serde_yaml::to_value(ech).ok()?);
     }
@@ -556,8 +570,9 @@ fn apply_ws_and_tls(m: &mut Mapping, node: &Node, sni_key: &str) {
             // part of the connection contract. `wsc.host` wins for the Host
             // key if both are set.
             let mut headers = wsc.headers.clone().unwrap_or_default();
-            if let Some(host) = &wsc.host {
-                headers.insert("Host".to_string(), host.clone());
+            headers.retain(|name, _| !name.eq_ignore_ascii_case("host"));
+            if let Some(host) = wsc.effective_host() {
+                headers.insert("Host".to_string(), host.to_owned());
             }
             if !headers.is_empty() {
                 let mut hm = Mapping::new();

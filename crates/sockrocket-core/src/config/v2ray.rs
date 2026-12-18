@@ -4,6 +4,7 @@ use base64::engine::general_purpose;
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use super::ech::{self, EchSource};
 use super::model::*;
 
 /// V2Ray JSON outbound config (simplified)
@@ -50,6 +51,10 @@ struct V2RayTlsSettings {
     fingerprint: Option<String>,
     #[serde(rename = "allowInsecure", default)]
     allow_insecure: bool,
+    #[serde(rename = "echConfigList")]
+    ech_config_list: Option<serde_json::Value>,
+    #[serde(rename = "echSockopt")]
+    ech_sockopt: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +102,26 @@ struct VMessShareLink {
     tls: Option<String>,
     sni: Option<String>,
     alpn: Option<String>,
+    #[serde(alias = "fingerprint")]
+    fp: Option<String>,
+    #[serde(alias = "publicKey")]
+    pbk: Option<String>,
+    #[serde(alias = "shortId")]
+    sid: Option<String>,
+    #[serde(alias = "echConfigList")]
+    ech: Option<String>,
+    #[serde(default, rename = "allowInsecure")]
+    allow_insecure: serde_json::Value,
+    #[serde(default)]
+    udp: serde_json::Value,
+}
+
+fn vmess_flag(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(v) => matches!(v.as_str(), "1" | "true"),
+        other => other.as_u64() == Some(1),
+    }
 }
 
 fn default_v() -> String {
@@ -146,6 +171,57 @@ pub(crate) fn vmess_framing_options(
     }
 }
 
+fn with_ech(mut node: Node, config: Option<&str>) -> Result<Node> {
+    if let Some(config) = config.filter(|v| !v.is_empty()) {
+        ech::attach_xray(&mut node, config)?;
+    }
+    Ok(node)
+}
+
+// Share links use form encoding except that ECH's resolver separator and
+// Base64 alphabet may contain a literal '+'. Decode its raw value once.
+fn share_query_pairs(url: &url::Url) -> impl Iterator<Item = (String, String)> + '_ {
+    url.query()
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
+            let value = if key == "ech" && pair.contains('+') {
+                urlencoding::decode(pair.split_once('=')?.1).unwrap_or(value)
+            } else {
+                value
+            };
+            Some((key.into_owned(), value.into_owned()))
+        })
+}
+
+fn application_udp(
+    params: &HashMap<String, String>,
+    udp_only: Option<&mut HashMap<String, String>>,
+) -> Result<bool> {
+    match params.get("network").map(String::as_str) {
+        None => Ok(true),
+        Some("tcp") => Ok(false),
+        Some("udp") => {
+            udp_only
+                .context("Unsupported UDP-only node")?
+                .insert(UDP_ONLY.into(), "true".into());
+            Ok(true)
+        }
+        _ => anyhow::bail!("Invalid application network"),
+    }
+}
+
+fn parse_alpn(value: &str) -> Option<Vec<String>> {
+    let values: Vec<_> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!values.is_empty()).then_some(values)
+}
+
 /// Parse a vmess:// share link
 pub fn parse_vmess_uri(uri: &str) -> Result<Node> {
     let encoded = uri.strip_prefix("vmess://").context("Not a vmess:// URI")?;
@@ -180,32 +256,32 @@ pub fn parse_vmess_uri(uri: &str) -> Result<Node> {
         .map(super::model::decode_display_name)
         .unwrap_or_else(|| format!("VMess-{}", link.add));
 
-    let has_tls = link.tls.as_deref() == Some("tls");
     let network = link.net.as_deref().unwrap_or("tcp");
 
     anyhow::ensure!(
         matches!(network, "tcp" | "ws" | "grpc" | "httpupgrade"),
         "Unsupported VMess URI transport; configuration was not downgraded"
     );
-    let transport = build_vmess_transport(network, has_tls, &link);
+    let transport = build_vmess_transport(network, &link)?;
 
     let mut extra = HashMap::new();
     vmess_framing_options(&mut extra, link.global_padding, link.authenticated_length);
-    Ok(Node {
+    let node = Node {
         name,
-        server: link.add,
+        server: link.add.trim_matches(['[', ']']).to_owned(),
         port,
         protocol: ProxyProtocol::VMess {
             uuid: link.id,
             alter_id,
             cipher: link.scy,
-            udp: false,
+            udp: vmess_flag(&link.udp),
         },
         transport,
         latency_ms: None,
         tags: vec![],
         extra,
-    })
+    };
+    with_ech(node, link.ech.as_deref())
 }
 
 /// Parse a vless:// share link
@@ -219,35 +295,51 @@ pub fn parse_vless_uri(uri: &str) -> Result<Node> {
     let server = parsed
         .host_str()
         .context("Missing server host")?
+        .trim_matches(['[', ']'])
         .to_string();
     let port = parsed.port().unwrap_or(443);
     let name =
         decode_fragment_name(parsed.fragment()).unwrap_or_else(|| format!("VLESS-{}", server));
 
-    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let params: HashMap<String, String> = share_query_pairs(&parsed).collect();
 
     let mut extra = HashMap::new();
     set_vless_encryption(&mut extra, params.get("encryption").map(String::as_str))?;
-    let flow = params.get("flow").cloned();
+    let flow = params.get("flow").filter(|s| !s.is_empty()).cloned();
+    crate::proxy::vless::set_packet_encoding(
+        &mut extra,
+        params
+            .get("packetEncoding")
+            .or_else(|| params.get("packet-encoding"))
+            .or_else(|| params.get("packet_encoding"))
+            .map(String::as_str),
+        flow.as_deref(),
+    )?;
     let security = params.get("security").map(|s| s.as_str()).unwrap_or("none");
-    let transport_type_str = params.get("type").map(|s| s.as_str()).unwrap_or("tcp");
+    // Several VLESS providers use network as an alias for the transport.
+    let transport_type_str = params
+        .get("type")
+        .or_else(|| params.get("network"))
+        .map(String::as_str)
+        .unwrap_or("tcp");
 
     let transport = build_uri_transport(security, transport_type_str, &params)?;
 
-    Ok(Node {
+    let node = Node {
         name,
         server,
         port,
         protocol: ProxyProtocol::VLess {
             uuid,
             flow,
-            udp: true,
+            udp: !matches!(params.get("udp").map(String::as_str), Some("0" | "false")),
         },
         transport,
         latency_ms: None,
         tags: vec![],
         extra,
-    })
+    };
+    with_ech(node, params.get("ech").map(String::as_str))
 }
 
 pub use super::ss_uri::parse_ss_uri;
@@ -299,6 +391,7 @@ pub(crate) fn validate_hysteria2_profile(tls: Option<&TlsConfig>) -> Result<()> 
 fn import_tls_pin(
     params: &HashMap<String, String>,
     extra: &mut HashMap<String, String>,
+    key: &str,
 ) -> Result<()> {
     let mut selected = None;
     for key in ["pcs", "pinSHA256"] {
@@ -312,10 +405,7 @@ fn import_tls_pin(
         }
     }
     if let Some(pin) = selected {
-        extra.insert(
-            TLS_CERT_PIN.into(),
-            pin.iter().map(|b| format!("{b:02x}")).collect(),
-        );
+        extra.insert(key.into(), pin.iter().map(|b| format!("{b:02x}")).collect());
     }
     if let Some(security) = params.get("security") {
         anyhow::ensure!(security == "tls", "This protocol requires TLS security");
@@ -355,12 +445,13 @@ pub fn parse_tuic_uri(uri: &str) -> Result<Node> {
     let server = parsed
         .host_str()
         .context("Missing server host")?
+        .trim_matches(['[', ']'])
         .to_string();
     let port = parsed.port().unwrap_or(443);
     let name =
         decode_fragment_name(parsed.fragment()).unwrap_or_else(|| format!("TUIC-{}", server));
 
-    let query_pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+    let query_pairs: Vec<(String, String)> = share_query_pairs(&parsed).collect();
     let params: HashMap<String, String> = query_pairs.iter().cloned().collect();
     let congestion_control = params
         .get("congestion_control")
@@ -369,7 +460,7 @@ pub fn parse_tuic_uri(uri: &str) -> Result<Node> {
     let skip_cert_verify = query_truthy(&params, "insecure")
         || query_truthy(&params, "allow_insecure")
         || query_truthy(&params, "allowInsecure");
-    let sni = params.get("sni").cloned();
+    let sni = params.get("sni").filter(|s| !s.is_empty()).cloned();
     let alpn: Vec<String> = collect_alpn_values(&query_pairs)
         .iter()
         .flat_map(|value| value.split(','))
@@ -381,15 +472,9 @@ pub fn parse_tuic_uri(uri: &str) -> Result<Node> {
     if query_truthy(&params, "zero_rtt_handshake") {
         extra.insert(TUIC_ZERO_RTT.into(), "true".into());
     }
-    if let Some(pin) = params.get("pcs") {
-        let bytes = parse_tuic_certificate_pin(pin)?;
-        extra.insert(
-            TUIC_CERT_PIN.to_string(),
-            bytes.iter().map(|b| format!("{b:02x}")).collect(),
-        );
-    }
+    import_tls_pin(&params, &mut extra, TUIC_CERT_PIN)?;
 
-    Ok(Node {
+    let node = Node {
         name,
         server,
         port,
@@ -415,7 +500,7 @@ pub fn parse_tuic_uri(uri: &str) -> Result<Node> {
                     None
                 },
             )?,
-            udp: true,
+            udp: application_udp(&params, None)?,
         },
         transport: Some(TransportConfig {
             grpc: None,
@@ -433,7 +518,8 @@ pub fn parse_tuic_uri(uri: &str) -> Result<Node> {
         latency_ms: None,
         tags: vec![],
         extra,
-    })
+    };
+    with_ech(node, params.get("ech").map(String::as_str))
 }
 
 /// Parse a trojan:// share link
@@ -451,12 +537,13 @@ pub fn parse_trojan_uri(uri: &str) -> Result<Node> {
     let server = parsed
         .host_str()
         .context("Missing server host")?
+        .trim_matches(['[', ']'])
         .to_string();
     let port = parsed.port().unwrap_or(443);
     let name =
         decode_fragment_name(parsed.fragment()).unwrap_or_else(|| format!("Trojan-{}", server));
 
-    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let params: HashMap<String, String> = share_query_pairs(&parsed).collect();
     let security = params.get("security").map(|s| s.as_str()).unwrap_or("tls");
     let transport_type_str = params.get("type").map(|s| s.as_str()).unwrap_or("tcp");
     anyhow::ensure!(
@@ -466,16 +553,8 @@ pub fn parse_trojan_uri(uri: &str) -> Result<Node> {
     let transport = build_uri_transport(security, transport_type_str, &params)?;
 
     let mut extra = HashMap::new();
-    let udp = match params.get("network").map(String::as_str) {
-        None => true,
-        Some("tcp") => false,
-        Some("udp") => {
-            extra.insert(UDP_ONLY.into(), "true".into());
-            true
-        }
-        _ => anyhow::bail!("Invalid Trojan application network"),
-    };
-    Ok(Node {
+    let udp = application_udp(&params, Some(&mut extra))?;
+    let node = Node {
         name,
         server,
         port,
@@ -484,7 +563,8 @@ pub fn parse_trojan_uri(uri: &str) -> Result<Node> {
         latency_ms: None,
         tags: vec![],
         extra,
-    })
+    };
+    with_ech(node, params.get("ech").map(String::as_str))
 }
 
 /// Parse any supported proxy URI
@@ -581,8 +661,8 @@ pub fn parse_hysteria2_uri(uri: &str) -> Result<Node> {
         .map_err(|_| anyhow::anyhow!("Invalid Hysteria2 authentication encoding"))?
         .into_owned();
     let mut params = HashMap::new();
-    for (key, value) in parsed.query_pairs() {
-        let key = match key.as_ref() {
+    for (key, value) in share_query_pairs(&parsed) {
+        let key = match key.as_str() {
             // v2rayN's Gecko settings and hopping/rate aliases used by other clients.
             "minPacketSize" => "min-packet-size",
             "maxPacketSize" => "max-packet-size",
@@ -601,7 +681,7 @@ pub fn parse_hysteria2_uri(uri: &str) -> Result<Node> {
                 .context("Invalid Hysteria2 hop interval in seconds")?;
             ("hop_interval_ms", ms.to_string())
         } else {
-            (key, value.into_owned())
+            (key, value)
         };
         anyhow::ensure!(
             params.insert(key.to_owned(), value).is_none(),
@@ -646,6 +726,8 @@ pub fn hysteria2_node(
                 "sni"
                     | "insecure"
                     | "allowInsecure"
+                    | "ech"
+                    | "network"
                     | "pinSHA256"
                     | "pcs"
                     | "security"
@@ -709,7 +791,7 @@ pub fn hysteria2_node(
     } else {
         port
     };
-    import_tls_pin(params, &mut extra)?;
+    import_tls_pin(params, &mut extra, TLS_CERT_PIN)?;
     // Browser profile and certificate pin are separate settings. Chrome uses
     // the versioned QUIC profile; other recognized hints retain an explicit
     // compatibility note until their own QUIC profiles are implemented.
@@ -758,7 +840,7 @@ pub fn hysteria2_node(
             "Chrome QUIC fingerprint requires ALPN h3"
         );
     }
-    Ok(Node {
+    let node = Node {
         name,
         server,
         port,
@@ -776,7 +858,7 @@ pub fn hysteria2_node(
                     .transpose()?,
             )?,
             password,
-            udp: true,
+            udp: application_udp(params, Some(&mut extra))?,
         },
         transport: Some(TransportConfig {
             grpc: None,
@@ -800,7 +882,8 @@ pub fn hysteria2_node(
         latency_ms: None,
         tags: vec![],
         extra,
-    })
+    };
+    with_ech(node, params.get("ech").map(String::as_str))
 }
 
 fn parse_mierus_uri(uri: &str) -> Result<Node> {
@@ -896,11 +979,9 @@ pub fn parse_anytls_uri(uri: &str) -> Result<Node> {
     let port = parsed.port().unwrap_or(443);
     anyhow::ensure!(port != 0, "Invalid AnyTLS port");
     let mut params = HashMap::new();
-    for (key, value) in parsed.query_pairs() {
+    for (key, value) in share_query_pairs(&parsed) {
         anyhow::ensure!(
-            params
-                .insert(key.into_owned(), value.into_owned())
-                .is_none(),
+            params.insert(key, value).is_none(),
             "Duplicate AnyTLS URI option"
         );
     }
@@ -916,6 +997,8 @@ pub fn parse_anytls_uri(uri: &str) -> Result<Node> {
                     | "fp"
                     | "security"
                     | "pcs"
+                    | "ech"
+                    | "network"
                     | "pinSHA256"
                     | "idle_session_check_interval_ms"
                     | "idle_session_timeout_ms"
@@ -926,8 +1009,8 @@ pub fn parse_anytls_uri(uri: &str) -> Result<Node> {
         );
     }
     let mut extra = HashMap::new();
-    import_tls_pin(&params, &mut extra)?;
-    Ok(Node {
+    import_tls_pin(&params, &mut extra, TLS_CERT_PIN)?;
+    let node = Node {
         name: decode_fragment_name(parsed.fragment()).unwrap_or_else(|| "AnyTLS".into()),
         server,
         port,
@@ -954,20 +1037,22 @@ pub fn parse_anytls_uri(uri: &str) -> Result<Node> {
                     .unwrap_or(false),
             }
             .checked()?,
-            udp: true,
+            udp: application_udp(&params, None)?,
         },
         transport: Some(TransportConfig {
             grpc: None,
             xhttp: None,
             transport_type: TransportType::Tls,
             tls: Some(TlsConfig {
-                sni: params.get("peer").or_else(|| params.get("sni")).cloned(),
+                sni: params
+                    .get("peer")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| params.get("sni").filter(|v| !v.is_empty()))
+                    .cloned(),
                 skip_cert_verify: query_truthy(&params, "insecure")
                     || query_truthy(&params, "allowInsecure"),
-                alpn: params
-                    .get("alpn")
-                    .map(|v| v.split(',').map(str::to_owned).collect()),
-                fingerprint: params.get("fp").cloned(),
+                alpn: params.get("alpn").and_then(|v| parse_alpn(v)),
+                fingerprint: params.get("fp").filter(|v| !v.is_empty()).cloned(),
             }),
             ws: None,
             reality: None,
@@ -975,7 +1060,8 @@ pub fn parse_anytls_uri(uri: &str) -> Result<Node> {
         latency_ms: None,
         tags: vec![],
         extra,
-    })
+    };
+    with_ech(node, params.get("ech").map(String::as_str))
 }
 
 fn decode_fragment_name(fragment: Option<&str>) -> Option<String> {
@@ -1076,7 +1162,7 @@ fn convert_v2ray_outbound(outbound: &V2RayOutbound) -> Result<Option<Node>> {
             || outbound.protocol == "vless",
         "XHTTP is currently supported only for VLESS"
     );
-    match outbound.protocol.as_str() {
+    let node = match outbound.protocol.as_str() {
         "wireguard" => {
             super::wireguard::from_xray(&outbound.settings, outbound.tag.as_deref()).map(Some)
         }
@@ -1152,7 +1238,14 @@ fn convert_v2ray_outbound(outbound: &V2RayOutbound) -> Result<Option<Node>> {
             let flow = user
                 .get("flow")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let packet_encoding = user
+                .get("packetEncoding")
+                .or_else(|| outbound.settings.get("packetEncoding"))
+                .map(|v| v.as_str().context("Invalid VLESS packetEncoding"))
+                .transpose()?;
+            crate::proxy::vless::set_packet_encoding(&mut extra, packet_encoding, flow.as_deref())?;
 
             let name = outbound
                 .tag
@@ -1240,6 +1333,16 @@ fn convert_v2ray_outbound(outbound: &V2RayOutbound) -> Result<Option<Node>> {
             }))
         }
         "shadowsocks" => {
+            anyhow::ensure!(
+                outbound.stream_settings.as_ref().is_none_or(|s| matches!(
+                    s.network.as_deref(),
+                    None | Some("tcp" | "raw" | "")
+                ) && matches!(
+                    s.security.as_deref(),
+                    None | Some("none" | "")
+                )),
+                "Unsupported Shadowsocks stream settings"
+            );
             let servers = xray_endpoint(&outbound.settings, "servers")?;
             let server = servers
                 .get("address")
@@ -1285,7 +1388,25 @@ fn convert_v2ray_outbound(outbound: &V2RayOutbound) -> Result<Option<Node>> {
             tracing::debug!("Unsupported V2Ray protocol: {}", other);
             Ok(None)
         }
+    }?;
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    let tls = outbound
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.tls_settings.as_ref());
+    if let Some(sockopt) = tls.and_then(|t| t.ech_sockopt.as_ref()) {
+        anyhow::ensure!(
+            sockopt.as_object().is_some_and(|m| m.is_empty()),
+            "Unsupported ECH socket options"
+        );
     }
+    let ech = tls
+        .and_then(|t| t.ech_config_list.as_ref())
+        .map(|value| value.as_str().context("Invalid Xray echConfigList"))
+        .transpose()?;
+    with_ech(node, ech).map(Some)
 }
 
 fn build_v2ray_transport(ss: &V2RayStreamSettings) -> Result<Option<TransportConfig>> {
@@ -1340,8 +1461,8 @@ fn build_v2ray_transport(ss: &V2RayStreamSettings) -> Result<Option<TransportCon
             reality: Some(RealityConfig {
                 public_key: rs.public_key.clone().unwrap_or_default(),
                 short_id: rs.short_id.clone().unwrap_or_default(),
-                sni: rs.server_name.clone(),
-                client_fingerprint: rs.fingerprint.clone(),
+                sni: rs.server_name.clone().filter(|v| !v.is_empty()),
+                client_fingerprint: rs.fingerprint.clone().filter(|v| !v.is_empty()),
                 skip_cert_verify: false,
             }),
         }));
@@ -1349,14 +1470,26 @@ fn build_v2ray_transport(ss: &V2RayStreamSettings) -> Result<Option<TransportCon
 
     let tls = if security == "tls" {
         Some(TlsConfig {
-            sni: ss.tls_settings.as_ref().and_then(|t| t.server_name.clone()),
+            sni: ss
+                .tls_settings
+                .as_ref()
+                .and_then(|t| t.server_name.clone())
+                .filter(|v| !v.is_empty()),
             skip_cert_verify: ss
                 .tls_settings
                 .as_ref()
                 .map(|t| t.allow_insecure)
                 .unwrap_or(false),
-            alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()),
-            fingerprint: ss.tls_settings.as_ref().and_then(|t| t.fingerprint.clone()),
+            alpn: ss
+                .tls_settings
+                .as_ref()
+                .filter(|t| !t.alpn.is_empty())
+                .map(|t| t.alpn.clone()),
+            fingerprint: ss
+                .tls_settings
+                .as_ref()
+                .and_then(|t| t.fingerprint.clone())
+                .filter(|v| !v.is_empty()),
         })
     } else {
         None
@@ -1379,12 +1512,7 @@ fn build_v2ray_transport(ss: &V2RayStreamSettings) -> Result<Option<TransportCon
             &ss.ws_settings
         };
         settings.as_ref().map(|w| {
-            let host = w.host.clone().or_else(|| w.headers.get("Host").cloned());
-            WsConfig {
-                path: w.path.clone(),
-                host,
-                headers: Some(w.headers.clone()),
-            }
+            WsConfig::from_headers(w.path.clone(), w.host.clone(), Some(w.headers.clone()))
         })
     } else {
         None
@@ -1409,39 +1537,56 @@ fn build_v2ray_transport(ss: &V2RayStreamSettings) -> Result<Option<TransportCon
     }))
 }
 
-fn build_vmess_transport(
-    network: &str,
-    has_tls: bool,
-    link: &VMessShareLink,
-) -> Option<TransportConfig> {
-    if !has_tls && network == "tcp" {
-        return None;
+fn build_vmess_transport(network: &str, link: &VMessShareLink) -> Result<Option<TransportConfig>> {
+    let security = link.tls.as_deref().unwrap_or("");
+    let host = link.host.as_ref().filter(|v| !v.is_empty()).cloned();
+    let sni = link.sni.as_ref().filter(|v| !v.is_empty()).cloned();
+    let fingerprint = link.fp.as_ref().filter(|v| !v.is_empty()).cloned();
+    let skip_cert_verify = vmess_flag(&link.allow_insecure);
+    if security == "reality" {
+        anyhow::ensure!(network == "tcp", "VMess REALITY requires TCP");
+        return Ok(Some(TransportConfig {
+            transport_type: TransportType::Reality,
+            reality: Some(RealityConfig {
+                public_key: link
+                    .pbk
+                    .clone()
+                    .filter(|k| !k.is_empty())
+                    .context("Missing REALITY public key")?,
+                short_id: link.sid.clone().unwrap_or_default(),
+                sni,
+                client_fingerprint: fingerprint,
+                skip_cert_verify,
+            }),
+            tls: None,
+            grpc: None,
+            xhttp: None,
+            ws: None,
+        }));
     }
+    anyhow::ensure!(
+        matches!(security, "" | "none" | "tls") && link.pbk.as_ref().is_none_or(String::is_empty),
+        "Unsupported or inconsistent VMess security"
+    );
+    let has_tls = security == "tls";
+    if !has_tls && network == "tcp" {
+        return Ok(None);
+    }
+    let tls = has_tls.then(|| TlsConfig {
+        sni: sni.or_else(|| {
+            let authority = host.as_deref()?.parse::<http::uri::Authority>().ok()?;
+            Some(authority.host().trim_matches(['[', ']']).to_owned())
+        }),
+        skip_cert_verify,
+        alpn: link.alpn.as_deref().and_then(parse_alpn),
+        fingerprint,
+    });
 
-    let tls = if has_tls {
-        Some(TlsConfig {
-            sni: link.sni.clone().or_else(|| link.host.clone()),
-            skip_cert_verify: false,
-            alpn: link
-                .alpn
-                .as_ref()
-                .map(|a| a.split(',').map(|s| s.trim().to_string()).collect()),
-            fingerprint: None,
-        })
-    } else {
-        None
-    };
-
-    let ws = if matches!(network, "ws" | "httpupgrade") {
-        Some(WsConfig {
-            path: link.path.clone(),
-            host: link.host.clone(),
-            headers: None,
-        })
-    } else {
-        None
-    };
-
+    let ws = matches!(network, "ws" | "httpupgrade").then(|| WsConfig {
+        path: link.path.clone().filter(|p| !p.is_empty()),
+        host: host.clone(),
+        headers: None,
+    });
     let transport_type = match network {
         "ws" => TransportType::WebSocket,
         "httpupgrade" => TransportType::HttpUpgrade,
@@ -1449,19 +1594,18 @@ fn build_vmess_transport(
         _ if has_tls => TransportType::Tls,
         _ => TransportType::Tcp,
     };
-
-    Some(TransportConfig {
+    Ok(Some(TransportConfig {
         grpc: (network == "grpc").then(|| GrpcConfig {
             service_name: link.path.clone().unwrap_or_default(),
             multi_mode: link.header_type.as_deref() == Some("multi"),
-            authority: link.host.clone(),
+            authority: host,
         }),
         xhttp: None,
         transport_type,
         tls,
         ws,
         reality: None,
-    })
+    }))
 }
 
 fn build_uri_transport(
@@ -1508,8 +1652,8 @@ fn build_uri_transport(
             reality: Some(RealityConfig {
                 public_key: params.get("pbk").cloned().unwrap_or_default(),
                 short_id: params.get("sid").cloned().unwrap_or_default(),
-                sni: params.get("sni").cloned(),
-                client_fingerprint: params.get("fp").cloned(),
+                sni: params.get("sni").filter(|s| !s.is_empty()).cloned(),
+                client_fingerprint: params.get("fp").filter(|v| !v.is_empty()).cloned(),
                 skip_cert_verify: params
                     .get("allowInsecure")
                     .map(|v| v == "1")
@@ -1520,15 +1664,13 @@ fn build_uri_transport(
 
     let tls = if security == "tls" {
         Some(TlsConfig {
-            sni: params.get("sni").cloned(),
+            sni: params.get("sni").filter(|s| !s.is_empty()).cloned(),
             skip_cert_verify: params
                 .get("allowInsecure")
                 .map(|v| v == "1")
                 .unwrap_or(false),
-            alpn: params
-                .get("alpn")
-                .map(|a| a.split(',').map(|s| s.to_string()).collect()),
-            fingerprint: params.get("fp").cloned(),
+            alpn: params.get("alpn").and_then(|v| parse_alpn(v)),
+            fingerprint: params.get("fp").filter(|v| !v.is_empty()).cloned(),
         })
     } else {
         None
@@ -1537,7 +1679,7 @@ fn build_uri_transport(
     let ws = if matches!(transport_type_str, "ws" | "httpupgrade") {
         Some(WsConfig {
             path: params.get("path").cloned(),
-            host: params.get("host").cloned(),
+            host: params.get("host").filter(|v| !v.is_empty()).cloned(),
             headers: None,
         })
     } else {
@@ -1576,7 +1718,7 @@ fn build_uri_transport(
         grpc: (transport_type_str == "grpc").then(|| GrpcConfig {
             service_name: params.get("serviceName").cloned().unwrap_or_default(),
             multi_mode: params.get("mode").is_some_and(|v| v == "multi"),
-            authority: params.get("authority").cloned(),
+            authority: params.get("authority").filter(|v| !v.is_empty()).cloned(),
         }),
         xhttp,
         transport_type,
@@ -1588,13 +1730,43 @@ fn build_uri_transport(
 
 /// Encode a Node back to its share URI (best-effort, simplified transport params).
 pub fn node_to_share_uri(node: &Node) -> String {
-    if node.extra.contains_key(super::ech::KEY) {
-        return String::new();
-    }
+    let ech = match EchSource::from_node(node) {
+        Ok(Some(EchSource::Inline(value) | EchSource::Dns(value))) => Some(value),
+        Ok(Some(EchSource::DnsAt { name, resolver })) => Some(format!("{name}+{resolver}")),
+        Ok(None) => None,
+        Err(_) => return String::new(), // Never share invalid ECH settings as ordinary TLS.
+    };
     let name_enc = urlencoding::encode(&node.name);
-
     let mut qparams: Vec<String> = Vec::new();
-    if let Some(ref tc) = node.transport {
+    if matches!(
+        node.protocol,
+        ProxyProtocol::VLess { .. }
+            | ProxyProtocol::Trojan { .. }
+            | ProxyProtocol::Hysteria2 { .. }
+            | ProxyProtocol::Tuic { .. }
+            | ProxyProtocol::AnyTls { .. }
+    ) {
+        if let Some(value) = &ech {
+            qparams.push(format!("ech={}", urlencoding::encode(value)));
+        }
+        if node.extra.get(UDP_ONLY).is_some_and(|v| v == "true") {
+            qparams.push("network=udp".into());
+        } else if !node.protocol.supports_udp() {
+            qparams.push(
+                if matches!(node.protocol, ProxyProtocol::VLess { .. }) {
+                    "udp=0"
+                } else {
+                    "network=tcp"
+                }
+                .into(),
+            );
+        }
+    }
+    if matches!(
+        node.protocol,
+        ProxyProtocol::VLess { .. } | ProxyProtocol::Trojan { .. }
+    ) && let Some(ref tc) = node.transport
+    {
         use TransportType::*;
         let net = match tc.transport_type {
             Tcp => "tcp",
@@ -1620,21 +1792,12 @@ pub fn node_to_share_uri(node: &Node) -> String {
             }
         }
 
-        let security = if tc.reality.is_some() {
+        let security = if tc.reality.is_some() || tc.transport_type == Reality {
             "reality"
+        } else if tc.tls.is_some() || tc.transport_type == Tls {
+            "tls"
         } else {
-            match tc.transport_type {
-                Tls | WebSocket => "tls",
-                Reality => "reality",
-                Quic => "quic",
-                _ => {
-                    if tc.tls.is_some() {
-                        "tls"
-                    } else {
-                        "none"
-                    }
-                }
-            }
+            "none"
         };
         qparams.push(format!("security={}", security));
 
@@ -1644,6 +1807,14 @@ pub fn node_to_share_uri(node: &Node) -> String {
             }
             if tls.skip_cert_verify {
                 qparams.push("allowInsecure=1".to_string());
+            }
+            if let Some(fp) = &tls.fingerprint {
+                qparams.push(format!("fp={}", urlencoding::encode(fp)));
+            }
+            if let Some(alpn) = &tls.alpn
+                && !alpn.is_empty()
+            {
+                qparams.push(format!("alpn={}", urlencoding::encode(&alpn.join(","))));
             }
         }
         if let Some(xhttp) = &tc.xhttp {
@@ -1655,9 +1826,6 @@ pub fn node_to_share_uri(node: &Node) -> String {
                 if let Some(value) = value {
                     qparams.push(format!("{key}={}", urlencoding::encode(value)));
                 }
-            }
-            if let Some(alpn) = tc.tls.as_ref().and_then(|t| t.alpn.as_ref()) {
-                qparams.push(format!("alpn={}", urlencoding::encode(&alpn.join(","))));
             }
             let mut options = xhttp.options.clone();
             if let Some(serde_json::Value::Object(extra)) = options.remove("extra") {
@@ -1677,7 +1845,7 @@ pub fn node_to_share_uri(node: &Node) -> String {
             if let Some(ref path) = ws.path {
                 qparams.push(format!("path={}", urlencoding::encode(path)));
             }
-            if let Some(ref host) = ws.host {
+            if let Some(host) = ws.effective_host() {
                 qparams.push(format!("host={}", urlencoding::encode(host)));
             }
         }
@@ -1714,7 +1882,7 @@ pub fn node_to_share_uri(node: &Node) -> String {
         }
         ProxyProtocol::Wireguard { config } => super::wireguard::share_uri(node, config),
         ProxyProtocol::AnyTls { password, pool, .. } => {
-            let mut params = Vec::new();
+            let mut params = qparams;
             if let Some(ms) = pool.check_interval_ms {
                 params.push(format!("idle_session_check_interval_ms={ms}"));
             }
@@ -1764,35 +1932,17 @@ pub fn node_to_share_uri(node: &Node) -> String {
             cipher,
             ..
         } => {
-            let (net, tls_str, host_val, path_val) = if let Some(ref tc) = node.transport {
-                let n = match tc.transport_type {
-                    TransportType::WebSocket => "ws",
-                    TransportType::HttpUpgrade => "httpupgrade",
-                    TransportType::Grpc => "grpc",
-                    TransportType::Quic => "quic",
-                    _ => "tcp",
-                };
-                let t = if tc.tls.is_some() { "tls" } else { "" };
-                let h = tc
-                    .ws
-                    .as_ref()
-                    .and_then(|w| w.host.clone())
-                    .unwrap_or_default();
-                let p = tc
-                    .ws
-                    .as_ref()
-                    .and_then(|w| w.path.clone())
-                    .unwrap_or_default();
-                (n, t, h, p)
-            } else {
-                ("tcp", "", String::new(), String::new())
+            let transport = node.transport.as_ref();
+            let net = match transport.map(|tc| &tc.transport_type) {
+                Some(TransportType::WebSocket) => "ws",
+                Some(TransportType::HttpUpgrade) => "httpupgrade",
+                Some(TransportType::Grpc) => "grpc",
+                None | Some(TransportType::Tcp | TransportType::Tls | TransportType::Reality) => {
+                    "tcp"
+                }
+                _ => return String::new(),
             };
-            let sni = node
-                .transport
-                .as_ref()
-                .and_then(|tc| tc.tls.as_ref())
-                .and_then(|t| t.sni.clone())
-                .unwrap_or_default();
+            let ws = transport.and_then(|t| t.ws.as_ref());
             let mut json = serde_json::json!({
                 "v": "2",
                 "ps": node.name,
@@ -1803,11 +1953,34 @@ pub fn node_to_share_uri(node: &Node) -> String {
                 "scy": cipher,
                 "net": net,
                 "type": "none",
-                "host": host_val,
-                "path": path_val,
-                "tls": tls_str,
-                "sni": sni,
+                "host": ws.and_then(WsConfig::effective_host).unwrap_or_default(),
+                "path": ws.and_then(|w| w.path.as_deref()).unwrap_or_default(),
+                "tls": "",
+                "udp": node.protocol.supports_udp(),
             });
+            if let Some(reality) = transport.and_then(|t| t.reality.as_ref()) {
+                json["tls"] = "reality".into();
+                json["sni"] = reality.sni.clone().unwrap_or_default().into();
+                json["pbk"] = reality.public_key.clone().into();
+                json["sid"] = reality.short_id.clone().into();
+                json["fp"] = reality
+                    .client_fingerprint
+                    .clone()
+                    .unwrap_or_default()
+                    .into();
+                json["allowInsecure"] = reality.skip_cert_verify.into();
+            } else if let Some(tls) = transport.and_then(|t| t.tls.as_ref()) {
+                json["tls"] = "tls".into();
+                json["sni"] = tls.sni.clone().unwrap_or_default().into();
+                json["fp"] = tls.fingerprint.clone().unwrap_or_default().into();
+                if let Some(alpn) = &tls.alpn {
+                    json["alpn"] = alpn.join(",").into();
+                }
+                json["allowInsecure"] = tls.skip_cert_verify.into();
+                if let Some(value) = ech {
+                    json["ech"] = value.into();
+                }
+            }
             if let Some(grpc) = node.transport.as_ref().and_then(|t| t.grpc.as_ref()) {
                 json["path"] = grpc.service_name.clone().into();
                 json["type"] = if grpc.multi_mode { "multi" } else { "gun" }.into();
@@ -1830,8 +2003,11 @@ pub fn node_to_share_uri(node: &Node) -> String {
             if let Some(value) = node.extra.get(VLESS_ENCRYPTION) {
                 qparams.push(format!("encryption={}", urlencoding::encode(value)));
             }
+            if let Some(encoding) = node.extra.get(crate::proxy::vless::PACKET_ENCODING) {
+                qparams.push(format!("packetEncoding={}", urlencoding::encode(encoding)));
+            }
             if let Some(f) = flow {
-                qparams.push(format!("flow={}", f));
+                qparams.push(format!("flow={}", urlencoding::encode(f)));
             }
             let qs = if qparams.is_empty() {
                 String::new()
@@ -1839,8 +2015,11 @@ pub fn node_to_share_uri(node: &Node) -> String {
                 format!("?{}", qparams.join("&"))
             };
             format!(
-                "vless://{}@{}:{}{}#{}",
-                uuid, node.server, node.port, qs, name_enc
+                "vless://{}@{}{}#{}",
+                uuid,
+                crate::proxy::transport::format_host_port(&node.server, node.port),
+                qs,
+                name_enc
             )
         }
         ProxyProtocol::Tuic {
@@ -1863,7 +2042,14 @@ pub fn node_to_share_uri(node: &Node) -> String {
                 .and_then(|tc| tc.tls.as_ref())
                 .map(|t| t.skip_cert_verify)
                 .unwrap_or(false);
-            let mut extra = format!("?congestion_control={}", congestion_control);
+            let mut extra = format!(
+                "?congestion_control={}",
+                urlencoding::encode(congestion_control)
+            );
+            for param in qparams {
+                extra.push('&');
+                extra.push_str(&param);
+            }
             if node.extra.get(TUIC_ZERO_RTT).is_some_and(|v| v == "true") {
                 extra.push_str("&zero_rtt_handshake=1");
             }
@@ -1909,12 +2095,7 @@ pub fn node_to_share_uri(node: &Node) -> String {
                 name_enc
             )
         }
-        ProxyProtocol::Trojan { password, udp } => {
-            if node.extra.get(UDP_ONLY).is_some_and(|v| v == "true") {
-                qparams.push("network=udp".into());
-            } else if !udp {
-                qparams.push("network=tcp".into());
-            }
+        ProxyProtocol::Trojan { password, .. } => {
             let qs = if qparams.is_empty() {
                 String::new()
             } else {
@@ -1941,7 +2122,7 @@ pub fn node_to_share_uri(node: &Node) -> String {
                 .and_then(|tc| tc.tls.as_ref())
                 .map(|t| t.skip_cert_verify)
                 .unwrap_or(false);
-            let mut extra_params = Vec::new();
+            let mut extra_params = qparams;
             if let Some(o) = obfs {
                 extra_params.push(format!("obfs={}", o.kind));
                 extra_params.push(format!(
@@ -2007,6 +2188,195 @@ pub fn node_to_share_uri(node: &Node) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn vmess_link(settings: serde_json::Value) -> String {
+        format!(
+            "vmess://{}",
+            general_purpose::STANDARD.encode(settings.to_string())
+        )
+    }
+
+    #[test]
+    fn ech_share_lists_preserve_all_six_protocols() {
+        for source in [
+            ech::TEST_CONFIG,
+            "key.example.invalid",
+            "key.example.invalid+https://1.1.1.1/dns-query",
+        ] {
+            let encoded = urlencoding::encode(source);
+            let nodes = [
+                format!("hy2://sample@proxy.example.invalid?ech={encoded}"),
+                format!("anytls://sample@proxy.example.invalid?ech={encoded}"),
+                format!("tuic://{TEST_ID}:sample@proxy.example.invalid?ech={encoded}"),
+                format!("vless://{TEST_ID}@proxy.example.invalid?security=tls&fp=chrome&alpn=h2&ech={encoded}"),
+                format!("trojan://sample@proxy.example.invalid?security=tls&fp=chrome&alpn=h2&ech={encoded}"),
+                vmess_link(serde_json::json!({"add":"proxy.example.invalid","id":TEST_ID,"port":443,
+                    "tls":"tls","ech":source,"alpn":"h2,http/1.1","fp":"chrome","udp":true})),
+            ].map(|link| parse_proxy_uri(&link).unwrap());
+            let restored =
+                crate::parse_subscription_content(&crate::export_v2ray_base64(&nodes), "base64")
+                    .unwrap();
+            assert_eq!(restored.len(), nodes.len());
+            for (before, after) in nodes.iter().zip(restored) {
+                assert!(before.extra.contains_key(ech::KEY));
+                assert_eq!(
+                    crate::node_fingerprint(before),
+                    crate::node_fingerprint(&after),
+                    "{}",
+                    before.protocol.name()
+                );
+            }
+        }
+        assert!(
+            parse_vless_uri(&format!(
+                "vless://{TEST_ID}@proxy.example.invalid?security=none&ech=key.example.invalid"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_vless_uri(&format!(
+                "vless://{TEST_ID}@proxy.example.invalid?security=tls&ech=malformed"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ech_literal_and_encoded_plus_are_equivalent_only_for_ech() {
+        for source in [
+            ech::TEST_CONFIG,
+            "keys.example.invalid+https://1.1.1.1/dns-query",
+        ] {
+            let prefix = format!(
+                "vless://{TEST_ID}@proxy.example.invalid?security=tls&type=ws&path=/foo+bar&ech="
+            );
+            let literal = parse_vless_uri(&format!("{prefix}{source}")).unwrap();
+            let escaped =
+                parse_vless_uri(&format!("{prefix}{}", urlencoding::encode(source))).unwrap();
+            assert_eq!(literal.extra[ech::KEY], escaped.extra[ech::KEY]);
+            assert_eq!(
+                literal.transport.unwrap().ws.unwrap().path.as_deref(),
+                Some("/foo bar")
+            );
+        }
+    }
+
+    #[test]
+    fn xray_import_keeps_ech_and_host_and_skips_unsupported_ss_wrapping() {
+        let vless = serde_json::json!({
+            "protocol":"vless", "settings":{"id":TEST_ID,"address":"proxy.example.invalid","port":443, "packetEncoding":"xudp"},
+            "streamSettings":{"security":"tls","network":"ws","wsSettings":{"headers":{"host":"cdn.example.invalid"}},
+            "tlsSettings":{"serverName":"private.example.invalid","echConfigList":ech::TEST_CONFIG}}
+        });
+        let ss = serde_json::json!({"protocol":"shadowsocks","settings":{
+            "address":"proxy.example.invalid","port":443,"method":"aes-128-gcm","password":"sample"}});
+        let mut wrapped = ss.clone();
+        wrapped["streamSettings"] = serde_json::json!({"network":"ws","security":"tls"});
+        let mut broken = vless.clone();
+        broken["streamSettings"]["tlsSettings"]["echConfigList"] = "malformed".into();
+        let mut array = vless.clone();
+        array["streamSettings"]["tlsSettings"]["echConfigList"] =
+            serde_json::json!([ech::TEST_CONFIG]);
+        let mut object = vless.clone();
+        object["streamSettings"]["tlsSettings"]["echConfigList"] = serde_json::json!({});
+        let input = serde_json::json!({"outbounds":[array,vless,wrapped,broken,object,ss]});
+        let nodes = parse_v2ray_config(&input.to_string()).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].extra.contains_key(ech::KEY));
+        assert_eq!(nodes[0].extra[crate::proxy::vless::PACKET_ENCODING], "xudp");
+        assert_eq!(
+            nodes[0]
+                .transport
+                .as_ref()
+                .unwrap()
+                .ws
+                .as_ref()
+                .unwrap()
+                .effective_host(),
+            Some("cdn.example.invalid")
+        );
+        assert!(matches!(
+            nodes[1].protocol,
+            ProxyProtocol::Shadowsocks { .. }
+        ));
+    }
+
+    #[test]
+    fn vmess_share_preserves_reality_and_ignores_empty_optional_fields() {
+        let mut v = serde_json::json!({"add":"server.example.invalid","port":443,"id":TEST_ID,
+            "net":"ws","tls":"tls","host":"","sni":"","alpn":"","fp":"chrome","udp":"1"});
+        let node = parse_vmess_uri(&vmess_link(v.clone())).unwrap();
+        let restored = parse_vmess_uri(&node_to_share_uri(&node)).unwrap();
+        let tc = restored.transport.as_ref().unwrap();
+        let tls = tc.tls.as_ref().unwrap();
+        assert!(tls.sni.is_none() && tls.alpn.is_none() && tc.ws.as_ref().unwrap().host.is_none());
+        assert_eq!(tls.fingerprint.as_deref(), Some("chrome"));
+        assert!(restored.protocol.supports_udp());
+
+        v["net"] = "tcp".into();
+        v["tls"] = "reality".into();
+        v["sni"] = "test.example.invalid".into();
+        v["sid"] = "abcd".into();
+        assert!(parse_vmess_uri(&vmess_link(v.clone())).is_err());
+        v["pbk"] = "E27YYTzCqcRhtjR1KPPolrL0MWMOXBFMBBaU5Bak7j0".into();
+        let node = parse_vmess_uri(&vmess_link(v)).unwrap();
+        let restored = parse_vmess_uri(&node_to_share_uri(&node)).unwrap();
+        assert!(restored.transport.as_ref().unwrap().reality.is_some());
+        assert_eq!(
+            crate::node_fingerprint(&node),
+            crate::node_fingerprint(&restored)
+        );
+    }
+
+    #[test]
+    fn vless_plain_ws_and_ipv6_roundtrip_without_changing_udp_or_security() {
+        for encoding in ["xudp", "packetaddr"] {
+            let link = format!(
+                "vless://{TEST_ID}@[2001:db8::1]:80?network=ws&security=none&packetEncoding={encoding}&udp=0"
+            );
+            let node = parse_vless_uri(&link).unwrap();
+            assert_eq!(node.server, "2001:db8::1");
+            let transport = node.transport.as_ref().unwrap();
+            assert!(transport.tls.is_none());
+            assert_eq!(transport.transport_type, TransportType::WebSocket);
+            assert!(!node.protocol.supports_udp());
+            assert_eq!(node.extra[crate::proxy::vless::PACKET_ENCODING], encoding);
+            let restored = parse_vless_uri(&node_to_share_uri(&node)).unwrap();
+            assert_eq!(
+                crate::node_fingerprint(&node),
+                crate::node_fingerprint(&restored)
+            );
+        }
+    }
+
+    #[test]
+    fn tuic_ipv6_and_pin_alias_survive_share() {
+        let pin = "ab".repeat(32);
+        let link =
+            format!("tuic://{TEST_ID}:sample@[2001:db8::1]:443?sni=&network=tcp&pinSHA256={pin}");
+        let node = parse_tuic_uri(&link).unwrap();
+        assert_eq!(node.server, "2001:db8::1");
+        assert!(!node.protocol.supports_udp());
+        assert!(
+            node.transport
+                .as_ref()
+                .unwrap()
+                .tls
+                .as_ref()
+                .unwrap()
+                .sni
+                .is_none()
+        );
+        assert_eq!(node.extra[TUIC_CERT_PIN], pin);
+        let restored = parse_tuic_uri(&node_to_share_uri(&node)).unwrap();
+        assert_eq!(
+            crate::node_fingerprint(&node),
+            crate::node_fingerprint(&restored)
+        );
+        assert!(parse_tuic_uri(&format!("{link}&pcs={}", "cd".repeat(32))).is_err());
+    }
 
     #[test]
     fn hysteria_and_anytls_parameters_survive_share_yaml_clash_and_dedup() {

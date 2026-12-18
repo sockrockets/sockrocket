@@ -15,9 +15,40 @@ pub(super) enum Framing {
     Length16,
     UotLegacy(Vec<u8>),
     Xudp(Vec<u8>),
+    PacketAddr(Vec<u8>),
     Trojan(Vec<u8>),
     NativeChunks(usize),
 }
+
+/// Shared by TUIC and Shadowsocks. V1 prefixes every packet with an address;
+/// v2 connects once using the SOCKS address and sends length-prefixed data.
+pub(super) fn connect_uot<'a>(
+    outbound: &'a dyn super::connector::Outbound,
+    host: &str,
+    port: u16,
+    legacy: bool,
+) -> DatagramFuture<'a, BoxDatagram> {
+    let address = super::anytls::socks_address(host.trim_matches(['[', ']']), port);
+    Box::pin(async move {
+        let mut address = address?;
+        if legacy {
+            address[0] = match address[0] {
+                1 => 0,
+                4 => 1,
+                3 => 2,
+                _ => unreachable!(),
+            };
+            let stream = outbound.connect("sp.udp-over-tcp.arpa", 0).await?;
+            return Ok(StreamDatagram::boxed(stream, Framing::UotLegacy(address)));
+        }
+        let mut stream = outbound.connect("sp.v2.udp-over-tcp.arpa", 0).await?;
+        stream.write_u8(1).await?;
+        stream.write_all(&address).await?;
+        stream.flush().await?;
+        Ok(StreamDatagram::boxed(stream, Framing::Length16))
+    })
+}
+
 pub(super) struct StreamDatagram {
     writer: Mutex<WriteHalf<BoxProxyStream>>,
     received: Mutex<mpsc::Receiver<Result<Vec<u8>>>>,
@@ -67,6 +98,13 @@ impl Datagram for StreamDatagram {
                 )
                 .into());
             }
+            if let Framing::PacketAddr(address) = &self.framing
+                && packet.len() + address.len() > usize::from(u16::MAX)
+            {
+                return Err(
+                    super::datagram::PacketRejected("PacketAddr datagram too large").into(),
+                );
+            }
             let mut writer = self.writer.lock().await;
             ensure!(
                 !self.poisoned.swap(true, Ordering::SeqCst),
@@ -74,6 +112,12 @@ impl Datagram for StreamDatagram {
             );
             match &self.framing {
                 Framing::Length16 => writer.write_u16(packet.len() as u16).await?,
+                Framing::PacketAddr(address) => {
+                    writer
+                        .write_u16((address.len() + packet.len()) as u16)
+                        .await?;
+                    writer.write_all(address).await?;
+                }
                 Framing::Xudp(address) => {
                     writer.write_u16((5 + address.len()) as u16).await?;
                     let status = if self.request_started.swap(true, Ordering::SeqCst) {
@@ -144,6 +188,20 @@ async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R, frame: &Framing) -> R
                 "XUDP session closed or invalid status"
             );
             ensure!(header[2] != 3, "XUDP session ended");
+            // KeepAlive metadata and optional padding belong to the mux,
+            // not to the UDP association. Reuse the bounded header buffer.
+            if header[2] == 4 {
+                if header[3] & 1 != 0 {
+                    let mut remaining = reader.read_u16().await? as usize;
+                    while remaining != 0 {
+                        let n = remaining.min(storage.len());
+                        reader.read_exact(&mut storage[..n]).await?;
+                        remaining -= n;
+                    }
+                }
+                tokio::task::yield_now().await;
+                continue;
+            }
             if size > 4 {
                 ensure!(size >= 8 && header[4] == 2, "Invalid XUDP address");
                 let address = &header[5..];
@@ -175,7 +233,23 @@ async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R, frame: &Framing) -> R
         packet.truncate(size);
         return Ok(packet);
     }
-    let len = reader.read_u16().await? as usize;
+    let mut len = reader.read_u16().await? as usize;
+    if let Framing::PacketAddr(expected) = frame {
+        // This association represents one connected target. Validate its
+        // address tag, IP bytes and port before handing data to the caller.
+        let mut address = [0; 19];
+        ensure!(
+            expected.len() <= address.len() && len >= expected.len(),
+            "Invalid PacketAddr frame length"
+        );
+        let source = &mut address[..expected.len()];
+        reader.read_exact(source).await?;
+        ensure!(
+            source == expected.as_slice(),
+            "Unexpected PacketAddr source"
+        );
+        len -= expected.len();
+    }
     if matches!(frame, Framing::Trojan(_)) {
         let mut crlf = [0; 2];
         reader.read_exact(&mut crlf).await?;
@@ -188,6 +262,27 @@ async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R, frame: &Framing) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn xudp_skips_keepalive_metadata_and_padding_before_next_datagram() {
+        let framing = Framing::Xudp(vec![0, 53, 1, 127, 0, 0, 1]);
+        let mut wire = vec![0, 5, 0, 0, 4, 0, 0xaa];
+        wire.extend([0, 6, 0, 0, 4, 1, 0xbb, 0xcc, 0xff, 0xff]);
+        wire.resize(wire.len() + usize::from(u16::MAX), 0x55);
+        wire.extend([0, 4, 0, 0, 4, 1, 0, 0]);
+        wire.extend([0, 4, 0, 0, 2, 1, 0, 2, 1, 2]);
+        let mut reader = wire.as_slice();
+        assert_eq!(read_packet(&mut reader, &framing).await.unwrap(), [1, 2]);
+        assert!(reader.is_empty());
+
+        for invalid in [
+            &[0, 4, 0, 0, 4, 1, 0, 2, 0xff][..],
+            &[0, 4, 0, 0, 4, 2, 0, 4, 0, 0, 2, 1, 0, 0],
+        ] {
+            assert!(read_packet(&mut &invalid[..], &framing).await.is_err());
+        }
+    }
+
     #[tokio::test]
     async fn xudp_preserves_payload_and_rejects_invalid_control_headers() {
         let framing = Framing::Xudp(vec![0, 53, 1, 127, 0, 0, 1]);

@@ -35,6 +35,17 @@ struct ProfileRoute {
     default_domain_resolver: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum SingBoxUot {
+    Flag(bool),
+    Options {
+        #[serde(default)]
+        enabled: bool,
+        version: Option<u8>,
+    },
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct SingBoxOutbound {
@@ -51,11 +62,13 @@ struct SingBoxOutbound {
     uuid: Option<String>,
     password: Option<String>,
     method: Option<String>, // SS cipher
+    udp_over_tcp: Option<SingBoxUot>,
     plugin: Option<String>,
     plugin_opts: Option<String>,
     detour: Option<String>,
     encryption: Option<String>,
     flow: Option<String>, // VLESS
+    packet_encoding: Option<String>,
 
     #[serde(default)]
     global_padding: bool,
@@ -617,6 +630,23 @@ fn convert_singbox_outbound(
     }
     let transport = build_singbox_transport(ob)?;
     let mut extra = HashMap::new();
+    if let ProxyProtocol::Shadowsocks { shadow_tls, .. } = &protocol {
+        anyhow::ensure!(
+            transport.is_none(),
+            "SS requires a plugin for outer transports"
+        );
+        let version = match &ob.udp_over_tcp {
+            Some(SingBoxUot::Flag(true)) => Some(2),
+            Some(SingBoxUot::Options {
+                enabled: true,
+                version,
+            }) => Some(version.unwrap_or(2)),
+            _ => None,
+        };
+        if let Some(version) = version {
+            super::ss_plugin::save_uot(&mut extra, version, shadow_tls.is_some())?;
+        }
+    }
     if matches!(protocol, ProxyProtocol::Shadowsocks { .. })
         && let Some(name) = ob.plugin.as_deref().filter(|v| !v.is_empty())
     {
@@ -633,6 +663,16 @@ fn convert_singbox_outbound(
     }
     if matches!(protocol, ProxyProtocol::VLess { .. }) {
         super::v2ray::set_vless_encryption(&mut extra, ob.encryption.as_deref())?;
+        // An omitted packet_encoding selects XUDP in sing-box, whereas
+        // an explicitly empty string selects ordinary VLESS UDP.
+        let default_xudp = udp && ob.flow.as_deref().unwrap_or_default().is_empty();
+        crate::proxy::vless::set_packet_encoding(
+            &mut extra,
+            ob.packet_encoding
+                .as_deref()
+                .or(default_xudp.then_some("xudp")),
+            ob.flow.as_deref(),
+        )?;
     }
     if ob.outbound_type == "tuic" && ob.zero_rtt_handshake {
         extra.insert(super::v2ray::TUIC_ZERO_RTT.into(), "true".into());
@@ -820,14 +860,9 @@ fn build_singbox_transport(ob: &SingBoxOutbound) -> Result<Option<TransportConfi
     };
 
     let ws = if has_ws {
-        ob.transport.as_ref().map(|t| WsConfig {
-            path: t.path.clone(),
-            host: t
-                .host
-                .clone()
-                .or_else(|| t.headers.as_ref().and_then(|h| h.get("Host").cloned())),
-            headers: t.headers.clone(),
-        })
+        ob.transport
+            .as_ref()
+            .map(|t| WsConfig::from_headers(t.path.clone(), t.host.clone(), t.headers.clone()))
     } else {
         None
     };

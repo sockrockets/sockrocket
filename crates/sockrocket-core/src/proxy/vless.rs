@@ -12,9 +12,86 @@ use crate::config::model::TransportConfig;
 
 use super::connector::{BoxProxyStream, Outbound};
 use super::pool::ConnPool;
+use super::stream_datagram::Framing;
 use super::transport::TlsConnFactory;
 
-type VisionTlsStream = craft_tls::client::TlsStream<super::vision::RecordIo<tokio::net::TcpStream>>;
+pub(crate) const PACKET_ENCODING: &str = "vless_packet_encoding";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PacketEncoding {
+    Raw,
+    Xudp,
+    PacketAddr,
+}
+
+impl PacketEncoding {
+    pub(super) fn parse(value: Option<&str>, flow: Option<&str>) -> Result<Self> {
+        match value.unwrap_or_default() {
+            "" | "none" | "raw" => Ok(Self::Raw),
+            "xudp" => Ok(Self::Xudp),
+            "packetaddr" if flow == Some(super::vision::FLOW) => {
+                bail!("VLESS Vision requires XUDP")
+            }
+            "packetaddr" => Ok(Self::PacketAddr),
+            _ => bail!("Unsupported VLESS UDP packet encoding"),
+        }
+    }
+
+    fn request(self, uuid: &[u8; 16], host: &str, port: u16) -> Result<(Vec<u8>, Framing)> {
+        // VLESS command 3 omits the address. XUDP carries it in each frame.
+        if self == Self::Xudp {
+            let mut header = build_vless_request(uuid, host, port)?;
+            header[18] = 3;
+            let address = header.split_off(19);
+            return Ok((header, Framing::Xudp(address)));
+        }
+        let (mut header, framing) = if self == Self::PacketAddr {
+            // PacketAddr accepts IPs only. Do not resolve a tunneled hostname
+            // via local DNS merely to obtain a wire address.
+            let mut address = Vec::with_capacity(19);
+            match host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| {
+                    super::connector::UdpUnsupported::new("PacketAddr requires an IP destination")
+                })? {
+                std::net::IpAddr::V4(ip) => {
+                    address.push(1);
+                    address.extend_from_slice(&ip.octets());
+                }
+                std::net::IpAddr::V6(ip) => {
+                    address.push(2);
+                    address.extend_from_slice(&ip.octets());
+                }
+            }
+            address.extend_from_slice(&port.to_be_bytes());
+            (
+                build_vless_request(uuid, "sp.packet-addr.v2fly.arpa", 0)?,
+                Framing::PacketAddr(address),
+            )
+        } else {
+            (build_vless_request(uuid, host, port)?, Framing::Length16)
+        };
+        header[18] = 2;
+        Ok((header, framing))
+    }
+}
+
+pub(crate) fn set_packet_encoding(
+    extra: &mut std::collections::HashMap<String, String>,
+    value: Option<&str>,
+    flow: Option<&str>,
+) -> Result<()> {
+    let encoding = match PacketEncoding::parse(value, flow)? {
+        PacketEncoding::Raw => return Ok(()),
+        PacketEncoding::Xudp => "xudp",
+        PacketEncoding::PacketAddr => "packetaddr",
+    };
+    extra.insert(PACKET_ENCODING.into(), encoding.into());
+    Ok(())
+}
+
+type VisionTlsStream = super::vision::OuterTls<tokio::net::TcpStream>;
 
 struct VisionFactory(Arc<TlsConnFactory>);
 
@@ -32,6 +109,7 @@ pub struct VlessOutbound {
     uuid: [u8; 16],
     pool: ConnPool,
     pub(super) encryption: Option<encryption::ClientInstance>,
+    pub(super) packet_encoding: PacketEncoding,
     vision: Option<ConnPool<VisionTlsStream>>,
 }
 
@@ -53,19 +131,20 @@ impl VlessOutbound {
         uuid_str: &str,
         transport: Option<&TransportConfig>,
     ) -> Result<Self> {
-        Self::build(server, port, uuid_str, transport, true)
+        Self::build(server, port, uuid_str, transport, true, None)
     }
 
     /// Probe/latency variant: the connection pool never warms in the
     /// background, so a one-shot latency test doesn't pre-connect a full
     /// pool of TLS handshakes at the server.
+    #[cfg(test)]
     pub(crate) fn new_unwarmed(
         server: &str,
         port: u16,
         uuid_str: &str,
         transport: Option<&TransportConfig>,
     ) -> Result<Self> {
-        Self::build(server, port, uuid_str, transport, false)
+        Self::build(server, port, uuid_str, transport, false, None)
     }
 
     pub(crate) fn new_vision(
@@ -74,6 +153,7 @@ impl VlessOutbound {
         uuid_str: &str,
         transport: Option<&TransportConfig>,
         warm_pool: bool,
+        ech: Option<crate::config::ech::EchSource>,
     ) -> Result<Self> {
         use crate::config::model::TransportType;
         let transport =
@@ -86,11 +166,12 @@ impl VlessOutbound {
                 && (transport.reality.is_some() || transport.tls.is_some()),
             "Vision requires native TLS or REALITY over TCP"
         );
-        let factory = Arc::new(TlsConnFactory::from_transport(
+        let factory = Arc::new(TlsConnFactory::from_transport_ech(
             server,
             port,
             Some(transport),
             true,
+            ech,
         ));
         Ok(Self {
             server: server.into(),
@@ -98,6 +179,7 @@ impl VlessOutbound {
             uuid: *uuid::Uuid::parse_str(uuid_str)?.as_bytes(),
             pool: ConnPool::lazy(factory.clone()),
             encryption: None,
+            packet_encoding: PacketEncoding::Xudp,
             vision: Some(if warm_pool {
                 // Keep the concrete TLS stream: Vision later needs raw TCP access.
                 // Share the global warm budget with ordinary transport pools.
@@ -109,17 +191,18 @@ impl VlessOutbound {
         })
     }
 
-    fn build(
+    pub(super) fn build(
         server: &str,
         port: u16,
         uuid_str: &str,
         transport: Option<&TransportConfig>,
         warm_pool: bool,
+        ech: Option<crate::config::ech::EchSource>,
     ) -> Result<Self> {
         let uuid = uuid::Uuid::parse_str(uuid_str)?;
 
-        let factory = Arc::new(TlsConnFactory::from_transport(
-            server, port, transport, false,
+        let factory = Arc::new(TlsConnFactory::from_transport_ech(
+            server, port, transport, false, ech,
         ));
         let is_xhttp = transport
             .is_some_and(|t| t.transport_type == crate::config::model::TransportType::Xhttp);
@@ -140,6 +223,7 @@ impl VlessOutbound {
             uuid: *uuid.as_bytes(),
             pool,
             encryption: None,
+            packet_encoding: PacketEncoding::Raw,
             vision: None,
         })
     }
@@ -218,14 +302,13 @@ impl Outbound for VlessOutbound {
                     super::stream_datagram::Framing::Xudp(address),
                 ));
             }
+            let (header, framing) = self.packet_encoding.request(&self.uuid, &host, port)?;
             let mut stream = self.open_stream().await?;
-            let mut header = build_vless_request(&self.uuid, &host, port)?;
-            header[18] = 2;
             stream.write_all(&header).await?;
             stream.flush().await?;
             Ok(super::stream_datagram::StreamDatagram::boxed(
                 Box::new(VlessStream::new(stream)),
-                super::stream_datagram::Framing::Length16,
+                framing,
             ))
         })
     }
@@ -416,6 +499,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000000",
             Some(&transport),
             false,
+            None,
         )
         .unwrap();
         assert!(
@@ -459,6 +543,108 @@ mod tests {
             assert_eq!(&reply[..len], packet);
         }
         task.await.unwrap();
+    }
+
+    #[test]
+    fn vless_packet_encoding_survives_import_identity_and_exports() {
+        use crate::{
+            export_clash_config, node_fingerprint, node_to_share_uri, parse_clash_config,
+            parse_singbox_outbound, parse_vless_uri,
+        };
+        let mut outbound = serde_json::json!({"type":"vless","server":"vpn.example.invalid","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001"});
+        let parse =
+            |v: &serde_json::Value| parse_singbox_outbound(&v.to_string()).unwrap().unwrap();
+        let xudp = parse(&outbound);
+        assert_eq!(xudp.extra[PACKET_ENCODING], "xudp");
+        outbound["packet_encoding"] = "".into();
+        let raw = parse(&outbound);
+        assert!(!raw.extra.contains_key(PACKET_ENCODING));
+        let mut ids = std::collections::HashSet::new();
+        assert!(ids.insert(node_fingerprint(&raw)));
+        for kind in ["xudp", "packetaddr"] {
+            outbound["packet_encoding"] = kind.into();
+            let node = parse(&outbound);
+            assert!(ids.insert(node_fingerprint(&node)));
+            let native: crate::Node =
+                serde_yaml::from_str(&serde_yaml::to_string(&node).unwrap()).unwrap();
+            let clash = export_clash_config(std::slice::from_ref(&node));
+            assert!(clash.contains(&format!("packet-encoding: {kind}")));
+            let imported = parse_clash_config(&clash).unwrap().remove(0);
+            let shared = parse_vless_uri(&node_to_share_uri(&node)).unwrap();
+            for restored in [&native, &imported, &shared] {
+                assert_eq!(restored.extra[PACKET_ENCODING], kind);
+                assert_eq!(node_fingerprint(restored), node_fingerprint(&node));
+            }
+        }
+        outbound["packet_encoding"] = "unknown".into();
+        assert!(parse_singbox_outbound(&outbound.to_string()).is_err());
+        assert!(
+            PacketEncoding::parse(Some("packetaddr"), Some(super::super::vision::FLOW)).is_err()
+        );
+    }
+
+    #[test]
+    fn vless_packet_encoding_selects_udp_or_mux_command() {
+        let id = [0x21; 16];
+        let (raw, framing) = PacketEncoding::Raw.request(&id, "192.0.2.1", 53).unwrap();
+        assert_eq!(&raw[17..], &[0, 2, 0, 53, 1, 192, 0, 2, 1]);
+        assert!(matches!(framing, Framing::Length16));
+        let (mux, framing) = PacketEncoding::Xudp
+            .request(&id, "example.org", 443)
+            .unwrap();
+        assert_eq!(&mux[17..], &[0, 3]);
+        let Framing::Xudp(target) = framing else {
+            panic!("expected XUDP")
+        };
+        assert_eq!(&target[..], b"\x01\xbb\x02\x0bexample.org");
+        let Err(error) = PacketEncoding::PacketAddr.request(&id, "example.org", 53) else {
+            panic!("PacketAddr must not accept a domain target");
+        };
+        assert!(super::super::connector::udp_unsupported(&error));
+    }
+
+    #[tokio::test]
+    async fn vless_packetaddr_preserves_boundaries_and_rejects_unexpected_peers() {
+        use super::super::stream_datagram::StreamDatagram;
+        for (host, addr) in [
+            ("192.0.2.1", vec![1, 192, 0, 2, 1, 0x01, 0xbb]),
+            (
+                "2001:db8::1",
+                vec![
+                    2, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x01, 0xbb,
+                ],
+            ),
+        ] {
+            let (header, framing) = PacketEncoding::PacketAddr
+                .request(&[1; 16], host, 443)
+                .unwrap();
+            assert_eq!(
+                &header[17..],
+                b"\x00\x02\x00\x00\x02\x19sp.packet-addr.v2fly.arpa"
+            );
+            let (stream, mut peer) = tokio::io::duplex(128);
+            let client = StreamDatagram::boxed(Box::new(stream), framing);
+            let mut buf = [0; 32];
+            // An oversized frame must leave the association usable.
+            assert!(client.send(&vec![0; 65535]).await.is_err());
+            for body in [b"hello".as_slice(), b""] {
+                client.send(body).await.unwrap();
+                let len = peer.read_u16().await.unwrap() as usize;
+                assert_eq!(len, addr.len() + body.len());
+                peer.read_exact(&mut buf[..len]).await.unwrap();
+                assert_eq!(&buf[..addr.len()], &addr);
+                assert_eq!(&buf[addr.len()..len], body);
+                peer.write_u16(len as u16).await.unwrap();
+                peer.write_all(&buf[..len]).await.unwrap();
+                let n = client.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], body);
+            }
+            let mut wrong = addr;
+            *wrong.last_mut().unwrap() += 1;
+            peer.write_u16(wrong.len() as u16).await.unwrap();
+            peer.write_all(&wrong).await.unwrap();
+            assert!(client.recv(&mut buf).await.is_err());
+        }
     }
 
     #[test]

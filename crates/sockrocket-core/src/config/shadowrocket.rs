@@ -102,6 +102,14 @@ fn parse_entry(line: &str) -> Result<Node> {
                 proxy["ech-opts"] = options;
             }
             (_, "alpn") => proxy["alpn"] = json!(value.split('|').collect::<Vec<_>>()),
+            ("ss", "obfs") if matches!(value, "http" | "tls") => {
+                proxy["plugin"] = json!("obfs");
+                proxy["plugin-opts"]["mode"] = json!(value);
+            }
+            ("ss", "obfs-host") if !value.is_empty() => {
+                proxy["plugin-opts"]["host"] = json!(value);
+            }
+            ("ss", "obfs-host") => {}
             ("vless" | "vmess" | "trojan", "obfs") if value == "websocket" || value == "ws" => {
                 proxy["network"] = json!("ws")
             }
@@ -139,6 +147,10 @@ fn parse_entry(line: &str) -> Result<Node> {
         proxy.get("ws-opts").is_none() || proxy["network"] == "ws",
         "WebSocket options require WebSocket transport"
     );
+    ensure!(
+        proxy.get("plugin-opts").is_none() || proxy["plugin"] == "obfs",
+        "Shadowsocks obfs-host requires HTTP or TLS obfs"
+    );
     clash::parse_proxy_entry(serde_yaml::to_value(proxy)?)
 }
 
@@ -162,6 +174,26 @@ mod tests {
             crate::config::ech::EchSource::from_node(&nodes[1]).unwrap(),
             Some(crate::config::ech::EchSource::Inline(_))
         ));
+    }
+
+    #[test]
+    fn shadowsocks_simple_obfs_maps_to_native_tcp_plugin() {
+        let nodes = parse(
+            r#"[Proxy]
+tls = ss, a.invalid, 443, method=aes-128-gcm, password=test, obfs=tls, obfs-host=cover.invalid
+http = shadowsocks, b.invalid, 80, method=aes-128-gcm, password=test, obfs-host=cover.invalid, obfs=http
+invalid = ss, c.invalid, 80, method=aes-128-gcm, password=test, obfs-host=missing-mode.invalid
+"#,
+        );
+        assert_eq!(nodes.len(), 2);
+        for node in nodes {
+            let plugin = crate::config::ss_plugin::Plugin::load(&node.extra)
+                .unwrap()
+                .unwrap();
+            assert_eq!(plugin.mode, node.name);
+            assert_eq!(plugin.host, "cover.invalid");
+            crate::create_outbound_unwarmed(&node).unwrap();
+        }
     }
 
     #[test]

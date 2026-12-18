@@ -219,8 +219,15 @@ fn server_hello(bytes: &[u8]) -> Option<bool> {
     Some(false)
 }
 
+// REALITY uses craftls; ECH uses rustls. Both must stop at the same
+// record boundary and drain decrypted data before switching to raw TCP.
+pub(super) type OuterTls<T> = tokio_util::either::Either<
+    craft_tls::client::TlsStream<RecordIo<T>>,
+    tokio_rustls::client::TlsStream<RecordIo<T>>,
+>;
+
 pub(super) struct VisionStream<T> {
-    tls: craft_tls::client::TlsStream<RecordIo<T>>,
+    tls: OuterTls<T>,
     uuid: [u8; 16],
     response: Vec<u8>,
     response_left: Option<usize>,
@@ -243,7 +250,7 @@ pub(super) struct VisionStream<T> {
     failed: bool,
 }
 impl<T: AsyncRead + AsyncWrite + Unpin> VisionStream<T> {
-    pub fn new(tls: craft_tls::client::TlsStream<RecordIo<T>>, uuid: [u8; 16]) -> Self {
+    pub fn new(tls: OuterTls<T>, uuid: [u8; 16]) -> Self {
         Self {
             tls,
             uuid,
@@ -266,6 +273,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> VisionStream<T> {
             outbound: Records::default(),
             writes: 0,
             failed: false,
+        }
+    }
+    fn record_io(&mut self) -> &mut RecordIo<T> {
+        match &mut self.tls {
+            OuterTls::Left(tls) => tls.get_mut().0,
+            OuterTls::Right(tls) => tls.get_mut().0,
         }
     }
     fn drain_wire(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -326,7 +339,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> VisionStream<T> {
             self.ready.extend_from_slice(&rest);
             drop(rest);
             if command == 2 {
-                if !self.tls.get_ref().0.at_boundary() {
+                if !self.record_io().at_boundary() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Vision direct transition inside outer TLS record",
@@ -394,7 +407,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionStream<T> {
                     use std::io::Read;
                     let mut bytes = [0; CHUNK];
                     let n = buf.remaining().min(CHUNK);
-                    match this.tls.get_mut().1.reader().read(&mut bytes[..n]) {
+                    let buffered = match &mut this.tls {
+                        OuterTls::Left(tls) => tls.get_mut().1.reader().read(&mut bytes[..n]),
+                        OuterTls::Right(tls) => tls.get_mut().1.reader().read(&mut bytes[..n]),
+                    };
+                    match buffered {
                         Ok(n) if n > 0 => {
                             buf.put_slice(&bytes[..n]);
                             return Poll::Ready(Ok(()));
@@ -404,7 +421,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionStream<T> {
                         }
                         _ => {}
                     }
-                    return Pin::new(&mut this.tls.get_mut().0.io).poll_read(cx, buf);
+                    return Pin::new(&mut this.record_io().io).poll_read(cx, buf);
                 }
                 let before = this.encoded.len();
                 if this.decode()? {
@@ -458,7 +475,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<T> {
         }
         std::task::ready!(this.drain_wire(cx))?;
         if this.raw_write {
-            return Pin::new(&mut this.tls.get_mut().0.io).poll_write(cx, buf);
+            return Pin::new(&mut this.record_io().io).poll_write(cx, buf);
         }
         if !this.writing_padding {
             return Pin::new(&mut this.tls).poll_write(cx, buf);
@@ -502,7 +519,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<T> {
         let this = self.get_mut();
         std::task::ready!(this.drain_wire(cx))?;
         if this.raw_write {
-            Pin::new(&mut this.tls.get_mut().0.io).poll_flush(cx)
+            Pin::new(&mut this.record_io().io).poll_flush(cx)
         } else {
             Pin::new(&mut this.tls).poll_flush(cx)
         }
@@ -514,7 +531,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<T> {
             if !this.raw_write {
                 std::task::ready!(Pin::new(&mut this.tls).poll_flush(cx))?;
             }
-            Pin::new(&mut this.tls.get_mut().0.io).poll_shutdown(cx)
+            Pin::new(&mut this.record_io().io).poll_shutdown(cx)
         } else {
             Pin::new(&mut this.tls).poll_shutdown(cx)
         }
@@ -555,7 +572,9 @@ mod tests {
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const ID: [u8; 16] = [7; 16];
-    async fn pair() -> (
+    async fn pair(
+        use_rustls: bool,
+    ) -> (
         VisionStream<tokio::io::DuplexStream>,
         tokio_rustls::server::TlsStream<tokio::io::DuplexStream>,
     ) {
@@ -575,21 +594,27 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
         let (client, server) = tokio::io::duplex(64);
         let task = tokio::spawn(async move { acceptor.accept(server).await.unwrap() });
-        let config = crate::config::model::TlsConfig {
-            sni: Some("localhost".into()),
-            skip_cert_verify: true,
-            alpn: None,
-            fingerprint: None,
+        let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let io = RecordIo::new(client);
+        let tls = if use_rustls {
+            let config = super::super::quic_conn::verified_client(
+                rustls::ClientConfig::builder(),
+                true,
+                None,
+            );
+            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+            OuterTls::Right(connector.connect(name, io).await.unwrap())
+        } else {
+            let config = crate::config::model::TlsConfig {
+                sni: Some("localhost".into()),
+                skip_cert_verify: true,
+                alpn: None,
+                fingerprint: None,
+            };
+            let connector = super::super::transport::build_tls_connector(Some(&config));
+            OuterTls::Left(connector.connect(name, io).await.unwrap())
         };
-        let connector = super::super::transport::build_tls_connector(Some(&config));
-        let client = connector
-            .connect(
-                rustls_pki_types::ServerName::try_from("localhost").unwrap(),
-                RecordIo::new(client),
-            )
-            .await
-            .unwrap();
-        (VisionStream::new(client, ID), task.await.unwrap())
+        (VisionStream::new(tls, ID), task.await.unwrap())
     }
     fn frame(id: bool, command: u8, content: &[u8], padding: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -606,7 +631,7 @@ mod tests {
     #[tokio::test]
     async fn fragmented_padding_multiple_blocks_and_end_keep_all_payload() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (mut client, mut server) = pair().await;
+            let (mut client, mut server) = pair(false).await;
             let writer = tokio::spawn(async move {
                 server.write_all(&[0, 2, 0, 0]).await.unwrap();
                 for byte in frame(true, 0, b"first", 31) {
@@ -630,36 +655,38 @@ mod tests {
     }
     #[tokio::test]
     async fn direct_marker_preserves_decrypted_tail_and_coalesced_raw_tls_records() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (mut client, mut server) = pair().await;
-            let writer = tokio::spawn(async move {
-                let mut wire = vec![0, 0];
-                wire.extend(frame(true, 2, b"before", 3));
-                wire.extend(b"tail");
-                server.write_all(&wire).await.unwrap();
-                server.flush().await.unwrap();
-                server
-                    .get_mut()
-                    .0
-                    .write_all(&[23, 3, 3, 0, 3, 9, 8, 7])
-                    .await
-                    .unwrap();
-                server.get_mut().0.flush().await.unwrap();
-            });
-            let mut bytes = [0; 18];
-            client.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes[..10], b"beforetail");
-            assert_eq!(&bytes[10..], &[23, 3, 3, 0, 3, 9, 8, 7]);
-            assert!(client.raw_read);
-            writer.await.unwrap();
-        })
-        .await
-        .unwrap();
+        for use_rustls in [false, true] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (mut client, mut server) = pair(use_rustls).await;
+                let writer = tokio::spawn(async move {
+                    let mut wire = vec![0, 0];
+                    wire.extend(frame(true, 2, b"before", 3));
+                    wire.extend(b"tail");
+                    server.write_all(&wire).await.unwrap();
+                    server.flush().await.unwrap();
+                    server
+                        .get_mut()
+                        .0
+                        .write_all(&[23, 3, 3, 0, 3, 9, 8, 7])
+                        .await
+                        .unwrap();
+                    server.get_mut().0.flush().await.unwrap();
+                });
+                let mut bytes = [0; 18];
+                client.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes[..10], b"beforetail");
+                assert_eq!(&bytes[10..], &[23, 3, 3, 0, 3, 9, 8, 7]);
+                assert!(client.raw_read);
+                writer.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
     #[tokio::test]
     async fn fragmented_application_record_after_tls13_uses_direct_mode() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (mut client, mut server) = pair().await;
+            let (mut client, mut server) = pair(false).await;
             // Start after the inbound ServerHello detector confirmed TLS 1.3.
             client.inbound.enabled = true;
             let record = [23, 3, 3, 0, 5, 1, 2, 3, 4, 5];
@@ -701,7 +728,7 @@ mod tests {
             frame(true, 9, b"bad", 0),
             frame(true, 0, b"truncated", 9)[..23].to_vec(),
         ] {
-            let (mut client, mut server) = pair().await;
+            let (mut client, mut server) = pair(false).await;
             let writer = tokio::spawn(async move {
                 server.write_all(&[0, 0]).await.unwrap();
                 server.write_all(&invalid).await.unwrap();
@@ -735,7 +762,7 @@ mod tests {
     #[tokio::test]
     async fn raw_downlink_half_close_flushes_pending_encrypted_uplink() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (mut client, mut server) = pair().await;
+            let (mut client, mut server) = pair(false).await;
             client.raw_read = true;
             client.write_all(&[7; 4096]).await.unwrap();
             let reader = tokio::spawn(async move {
@@ -750,7 +777,10 @@ mod tests {
                 server.read_exact(&mut vec![0; padding]).await.unwrap();
             });
             client.shutdown().await.unwrap();
-            assert!(!client.tls.get_ref().1.wants_write());
+            let OuterTls::Left(tls) = &client.tls else {
+                unreachable!()
+            };
+            assert!(!tls.get_ref().1.wants_write());
             reader.await.unwrap();
         })
         .await

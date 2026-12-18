@@ -191,7 +191,7 @@ pub fn refreshed_node_index(
 }
 
 /// Return changed fingerprints so persisted and live selections can follow a
-/// subscription that changes the resolver policy for an existing endpoint.
+/// subscription that changes DNS policy or gains a newly recognized UDP setting.
 pub fn refresh_with_dns_migrations(
     config: &mut AppConfig,
     refreshed: Vec<(String, Vec<Node>)>,
@@ -332,10 +332,32 @@ pub fn file_dns_matches(saved: &[Node], incoming: &[Node]) -> HashMap<String, Fi
 }
 
 fn dns_migrations(old: &[Node], refreshed: &[(String, Vec<Node>)]) -> HashMap<String, String> {
+    use super::ss_plugin::UOT_VERSION;
+    use crate::proxy::vless::PACKET_ENCODING;
+
+    // Skip re-hashing the subscription once its UDP settings are already stored.
+    let legacy_ss = old.iter().any(|node| {
+        matches!(node.protocol, ProxyProtocol::Shadowsocks { .. })
+            && !node.extra.contains_key(UOT_VERSION)
+    });
+    let legacy_vless = old.iter().any(|node| {
+        matches!(node.protocol, ProxyProtocol::VLess { .. })
+            && !node.extra.contains_key(PACKET_ENCODING)
+    });
+    let new_udp_setting = |node: &Node| {
+        let key = match node.protocol {
+            ProxyProtocol::Shadowsocks { .. } if legacy_ss => UOT_VERSION,
+            ProxyProtocol::VLess { .. } if legacy_vless => PACKET_ENCODING,
+            _ => return None,
+        };
+        node.extra.contains_key(key).then_some(key)
+    };
     if !old
         .iter()
-        .chain(refreshed.iter().flat_map(|(_, nodes)| nodes))
         .any(|node| node.extra.contains_key(super::server_dns::KEY))
+        && !refreshed.iter().flat_map(|(_, nodes)| nodes).any(|node| {
+            node.extra.contains_key(super::server_dns::KEY) || new_udp_setting(node).is_some()
+        })
     {
         return HashMap::new();
     }
@@ -345,6 +367,17 @@ fn dns_migrations(old: &[Node], refreshed: &[(String, Vec<Node>)]) -> HashMap<St
         let endpoints = fresh_by_source.entry(url).or_default();
         for node in nodes {
             let (endpoint, id) = dns_fingerprints(node);
+            // Earlier readers ignored these options. Index only the new side
+            // under the former identity, so two explicit modes stay distinct.
+            if let Some(key) = new_udp_setting(node) {
+                let mut legacy = node.clone();
+                legacy.extra.remove(key);
+                legacy.extra.remove(super::server_dns::KEY);
+                endpoints
+                    .entry(node_fingerprint(&legacy))
+                    .or_default()
+                    .insert(id.clone());
+            }
             endpoints.entry(endpoint).or_default().insert(id);
         }
     }
@@ -1318,6 +1351,118 @@ mod provenance_review {
             vec![(url.into(), vec![new, original])]
         ));
         assert_eq!(config.active_node, Some(1));
+    }
+
+    fn legacy_udp_nodes() -> [(Node, &'static str, &'static str); 2] {
+        let mut ss = node();
+        ss.protocol = ProxyProtocol::Shadowsocks {
+            cipher: "aes-256-gcm".into(),
+            password: "test-only".into(),
+            udp: true,
+            shadow_tls: None,
+        };
+        let mut vless = node();
+        vless.protocol = ProxyProtocol::VLess {
+            uuid: "00000000-0000-0000-0000-000000000001".into(),
+            flow: None,
+            udp: true,
+        };
+        [
+            (ss, super::super::ss_plugin::UOT_VERSION, "2"),
+            (vless, crate::proxy::vless::PACKET_ENCODING, "xudp"),
+        ]
+    }
+
+    #[test]
+    fn udp_refresh_migrates_legacy_group_selection_and_direct_rule() {
+        let url = "https://example.org/a";
+        for (mut old, key, value) in legacy_udp_nodes() {
+            let mut fresh = old.clone();
+            fresh.name = "renamed".into();
+            fresh.extra.insert(key.into(), value.into());
+            tag_subscription_nodes(std::slice::from_mut(&mut old), url);
+            let old_id = node_fingerprint(&old);
+            let new_id = node_fingerprint(&fresh);
+            assert_ne!(old_id, new_id);
+            let mut config = AppConfig {
+                subscriptions: vec![source(url)],
+                nodes: vec![old],
+                active_node: Some(0),
+                groups: vec![ProxyGroupConfig {
+                    name: "selected".into(),
+                    gtype: GroupType::Select,
+                    members: vec![old_id.clone()],
+                    current: Some(old_id.clone()),
+                }],
+                rules: vec![RoutingRule {
+                    remote_id: None,
+                    name: String::new(),
+                    source: String::new(),
+                    group: String::new(),
+                    rule_type: "domain".into(),
+                    pattern: "test.invalid".into(),
+                    target: format!("node:{}", node_public_id(&old_id)),
+                    enabled: true,
+                    priority: 0,
+                }],
+                ..Default::default()
+            };
+            let migrations =
+                refresh_with_dns_migrations(&mut config, vec![(url.into(), vec![fresh])]).unwrap();
+            assert_eq!(migrations[&old_id], new_id);
+            assert_eq!(config.active_node, Some(0));
+            assert_eq!(config.groups[0].members, [new_id.as_str()]);
+            assert_eq!(config.groups[0].current.as_deref(), Some(new_id.as_str()));
+            assert_eq!(
+                config.rules[0].target,
+                format!("node:{}", node_public_id(&new_id))
+            );
+        }
+    }
+
+    #[test]
+    fn udp_refresh_aliases_require_unique_same_source_and_do_not_affect_manual_import() {
+        let url = "https://example.org/a";
+        for (mut old, key, value) in legacy_udp_nodes() {
+            let mut fresh = old.clone();
+            fresh.extra.insert(key.into(), value.into());
+            fresh
+                .extra
+                .insert(super::super::server_dns::KEY.into(), "new".into());
+            let mut other = fresh.clone();
+            other.extra.insert(
+                key.into(),
+                if value == "2" { "1" } else { "packetaddr" }.into(),
+            );
+            assert!(
+                file_dns_matches(std::slice::from_ref(&old), std::slice::from_ref(&fresh))
+                    .is_empty()
+            );
+
+            tag_subscription_nodes(std::slice::from_mut(&mut old), url);
+            let saved = std::slice::from_ref(&old);
+            let single = vec![fresh.clone()];
+            assert!(
+                dns_migrations(saved, &[("https://example.org/b".into(), single.clone())])
+                    .is_empty()
+            );
+            assert!(dns_migrations(saved, &[(url.into(), vec![fresh.clone(), other])]).is_empty());
+            assert_eq!(
+                dns_migrations(saved, &[(url.into(), single)])[&node_fingerprint(&old)],
+                node_fingerprint(&fresh)
+            );
+
+            old.extra.insert(MANUAL_KEY.into(), "true".into());
+            let mut config = AppConfig {
+                subscriptions: vec![source(url)],
+                nodes: vec![old],
+                ..Default::default()
+            };
+            let migrations =
+                refresh_with_dns_migrations(&mut config, vec![(url.into(), vec![fresh])]).unwrap();
+            assert!(migrations.is_empty());
+            assert_eq!(config.nodes.len(), 2);
+        }
     }
 
     #[test]

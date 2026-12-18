@@ -97,7 +97,7 @@ fn build_handshake_request(
     req.push_str(path);
     req.push_str(" HTTP/1.1\r\n");
     req.push_str("Host: ");
-    req.push_str(host);
+    req.push_str(&super::transport::http_authority(host));
     req.push_str("\r\n");
     req.push_str("Upgrade: websocket\r\n");
     req.push_str("Connection: Upgrade\r\n");
@@ -790,7 +790,8 @@ pub async fn connect_ws(
     default_host: &str,
     config: &WsConfig,
 ) -> Result<BoxProxyStream> {
-    let host = config.host.as_deref().unwrap_or(default_host);
+    let host = config.effective_host().unwrap_or(default_host);
+    ensure!(!host.contains(['\r', '\n']), "Invalid WebSocket Host");
     let path = normalize_path(config.path.as_deref());
 
     let (request, key) = build_handshake_request(host, &path, config.headers.as_ref());
@@ -831,8 +832,9 @@ pub(super) async fn connect_http_upgrade(
     use hyper_util::rt::TokioIo;
     let path = normalize_path(config.path.as_deref());
     let uri: hyper::http::uri::PathAndQuery = path.parse()?;
+    let host = super::transport::http_authority(config.effective_host().unwrap_or(server));
     let mut request = Request::get(uri.as_str())
-        .header(header::HOST, config.host.as_deref().unwrap_or(server))
+        .header(header::HOST, host.as_ref())
         .header(header::UPGRADE, "websocket")
         .header(header::CONNECTION, "Upgrade");
     if let Some(headers) = &config.headers {
@@ -1176,6 +1178,31 @@ mod tests {
         assert!(request.starts_with("GET /ray HTTP/1.1\r\n"));
         assert!(request.contains("Host: cdn.example.com\r\n"));
         assert!(request.contains("X-Token: t0k3n"), "got: {:?}", request);
+    }
+
+    #[tokio::test]
+    async fn mixed_case_host_survives_import_export_and_handshake() {
+        let input = serde_json::json!({
+            "type":"trojan", "server":"origin.invalid", "server_port":443, "password":"test",
+            "tls":{"enabled":true},
+            "transport":{"type":"ws","path":"/chat","headers":{"hOsT":"front.invalid:8443","X-Test":"yes"}}
+        });
+        let node = crate::parse_singbox_outbound(&input.to_string())
+            .unwrap()
+            .unwrap();
+        let yaml = crate::export_clash_config(std::slice::from_ref(&node));
+        let restored = crate::parse_clash_config(&yaml).unwrap().remove(0);
+        for node in [node, restored] {
+            let mut config = node.transport.unwrap().ws.unwrap();
+            assert_eq!(config.host.as_deref(), Some("front.invalid:8443"));
+            assert_eq!(config.headers.as_ref().unwrap().len(), 2);
+            // Simulate a saved node from a version that missed mixed-case Host.
+            config.host = None;
+            let (_, _, request) = handshake_pair(config).await;
+            assert!(request.contains("Host: front.invalid:8443\r\n"));
+            assert_eq!(request.to_ascii_lowercase().matches("\r\nhost:").count(), 1);
+            assert!(request.lines().any(|line| line == "X-Test: yes"));
+        }
     }
 
     #[tokio::test]

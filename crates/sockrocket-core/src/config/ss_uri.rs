@@ -128,8 +128,27 @@ pub fn parse_ss_uri(uri: &str) -> Result<Node> {
         .to_owned();
     let mut shadow_tls = None;
     let mut extra = HashMap::new();
+    let mut udp = None;
+    let mut uot = None;
+    let mut uot_version = None;
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if key == "plugin" {
+        if matches!(key.as_ref(), "udp" | "udp-over-tcp" | "uot") {
+            let flag = match value.as_ref() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => anyhow::bail!("Invalid SS UDP flag"),
+            };
+            let slot = if key == "udp" { &mut udp } else { &mut uot };
+            ensure!(
+                slot.replace(flag).is_none_or(|prev| prev == flag),
+                "Conflicting SS UDP flags"
+            );
+        } else if key == "udp-over-tcp-version" {
+            ensure!(
+                uot_version.replace(value.parse::<u8>()?).is_none(),
+                "Duplicate SS UoT version"
+            );
+        } else if key == "plugin" {
             ensure!(
                 shadow_tls.is_none() && extra.is_empty(),
                 "Duplicate SS plugin"
@@ -143,6 +162,9 @@ pub fn parse_ss_uri(uri: &str) -> Result<Node> {
             }
         }
     }
+    if uot == Some(true) {
+        super::ss_plugin::save_uot(&mut extra, uot_version.unwrap_or(1), shadow_tls.is_some())?;
+    }
     Ok(Node {
         name: label
             .map(super::model::decode_display_name)
@@ -152,7 +174,7 @@ pub fn parse_ss_uri(uri: &str) -> Result<Node> {
         protocol: ProxyProtocol::Shadowsocks {
             cipher,
             password,
-            udp: true,
+            udp: udp.unwrap_or(true),
             shadow_tls,
         },
         transport: None,
@@ -236,6 +258,20 @@ pub(super) fn share_uri(
         uri.push_str("/?plugin=");
         uri.push_str(&urlencoding::encode(&encoded));
     }
+    if matches!(
+        &node.protocol,
+        ProxyProtocol::Shadowsocks { udp: false, .. }
+    ) {
+        uri.push_str(if uri.contains('?') {
+            "&udp=0"
+        } else {
+            "/?udp=0"
+        });
+    }
+    if let Ok(Some(version)) = super::ss_plugin::uot_version(&node.extra) {
+        uri.push_str(if uri.contains('?') { "&" } else { "/?" });
+        uri.push_str(&format!("udp-over-tcp=true&udp-over-tcp-version={version}"));
+    }
     uri.push('#');
     uri.push_str(name);
     uri
@@ -291,6 +327,90 @@ mod tests {
                 let external = ServerConfig::from_url(&node_to_share_uri(&node)).unwrap();
                 assert_eq!(external.password(), password);
             }
+        }
+    }
+
+    #[test]
+    fn uot_versions_survive_import_storage_and_export() {
+        use crate::config::ss_plugin::uot_version;
+        use serde_json::json;
+        let mut out = json!({
+            "type":"shadowsocks", "server":"ss.example.invalid", "server_port":8388,
+            "method":"aes-128-gcm", "password":"test"
+        });
+        for (setting, version) in [
+            (json!(true), Some(2)),
+            (json!({"enabled":true}), Some(2)),
+            (json!({"enabled":true,"version":1}), Some(1)),
+            (json!({"enabled":true,"version":2}), Some(2)),
+            (json!(false), None),
+            (json!({"enabled":false,"version":2}), None),
+        ] {
+            out["udp_over_tcp"] = setting;
+            let node = crate::parse_singbox_outbound(&out.to_string())
+                .unwrap()
+                .unwrap();
+            assert_eq!(uot_version(&node.extra).unwrap(), version);
+            let native: Node =
+                serde_yaml::from_str(&serde_yaml::to_string(&node).unwrap()).unwrap();
+            let yaml = crate::export_clash_config(std::slice::from_ref(&node));
+            let clash = crate::parse_clash_config(&yaml).unwrap().remove(0);
+            let shared = parse_ss_uri(&node_to_share_uri(&node)).unwrap();
+            for roundtrip in [native, clash, shared] {
+                assert_eq!(
+                    crate::node_fingerprint(&roundtrip),
+                    crate::node_fingerprint(&node)
+                );
+                crate::create_outbound_unwarmed(&roundtrip).unwrap();
+            }
+        }
+        for invalid in [
+            json!({"enabled":true,"version":3}),
+            json!("true"),
+            json!({"enabled":"yes"}),
+        ] {
+            out["udp_over_tcp"] = invalid;
+            assert!(crate::parse_singbox_outbound(&out.to_string()).is_err());
+        }
+        out["udp_over_tcp"] = json!(false);
+        out["tls"] = json!({"enabled":true});
+        assert!(crate::parse_singbox_outbound(&out.to_string()).is_err());
+    }
+
+    #[test]
+    fn uot_clash_defaults_to_v1_and_keeps_udp_policy_with_plugins() {
+        let nodes = crate::parse_clash_config(r#"
+proxies:
+  - &base {name: ss, type: ss, server: server.invalid, port: 443, cipher: aes-128-gcm, password: test, udp-over-tcp: true}
+  - {<<: *base, name: paused, udp: false, plugin: obfs, plugin-opts: {mode: http, host: cover.invalid}}
+  - {<<: *base, name: invalid, udp-over-tcp-version: 3}
+  - {<<: *base, name: conflict, plugin: shadow-tls, plugin-opts: {version: 3, host: tls.invalid, password: wrapper}}
+  - {<<: *base, name: bad-transport, tls: true, network: ws}
+"#).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].protocol.supports_udp());
+        assert!(!nodes[1].protocol.supports_udp());
+        for node in &nodes {
+            let uri = node_to_share_uri(node);
+            let restored = parse_ss_uri(&uri).unwrap();
+            assert_eq!(
+                crate::config::ss_plugin::uot_version(&restored.extra).unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                crate::node_fingerprint(&restored),
+                crate::node_fingerprint(node)
+            );
+        }
+        for bad in [
+            "udp-over-tcp=true&udp-over-tcp-version=7",
+            "uot=1&udp-over-tcp=false",
+            "udp=invalid",
+            "uot=1&plugin=shadow-tls%3Bhost%3Dfoo%3Bpassword%3Dbar",
+        ] {
+            assert!(
+                parse_ss_uri(&format!("ss://aes-128-gcm:test@example.invalid:443/?{bad}")).is_err()
+            );
         }
     }
 

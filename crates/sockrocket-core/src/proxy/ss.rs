@@ -18,6 +18,7 @@ use super::connector::{BoxProxyStream, Outbound};
 pub struct SsOutbound {
     server_config: ServerConfig,
     udp_enabled: bool,
+    pub(super) uot_version: Option<u8>,
     pub(super) plugin: Option<Plugin>,
     endpoint: (String, u16),
     context: shadowsocks::context::SharedContext,
@@ -43,6 +44,7 @@ impl SsOutbound {
         Ok(Self {
             server_config,
             udp_enabled: true,
+            uot_version: None,
             plugin: None,
             endpoint: (server.into(), port),
             context,
@@ -155,6 +157,11 @@ impl Outbound for SsOutbound {
         host: &str,
         port: u16,
     ) -> super::datagram::DatagramFuture<'_, super::datagram::BoxDatagram> {
+        if self.udp_enabled
+            && let Some(version) = self.uot_version
+        {
+            return super::stream_datagram::connect_uot(self, host, port, version == 1);
+        }
         let address = target_address(host, port);
         Box::pin(async move {
             if !self.udp_enabled {
@@ -299,6 +306,65 @@ pub fn normalize_ss_cipher(cipher: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn uot_versions_send_their_own_magic_address_and_packet_framing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct TestStream {
+            magic: &'static str,
+            client: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
+        }
+        impl Outbound for TestStream {
+            fn name(&self) -> &str {
+                "test"
+            }
+            fn connect(
+                &self,
+                host: &str,
+                port: u16,
+            ) -> Pin<Box<dyn Future<Output = Result<BoxProxyStream>> + Send + '_>> {
+                assert_eq!((host, port), (self.magic, 0));
+                let client = self.client.lock().unwrap().take().unwrap();
+                Box::pin(async move { Ok(Box::new(client) as BoxProxyStream) })
+            }
+        }
+        for legacy in [true, false] {
+            let (client, mut peer) = tokio::io::duplex(128);
+            let outbound = TestStream {
+                magic: if legacy {
+                    "sp.udp-over-tcp.arpa"
+                } else {
+                    "sp.v2.udp-over-tcp.arpa"
+                },
+                client: std::sync::Mutex::new(Some(client)),
+            };
+            let flow =
+                super::super::stream_datagram::connect_uot(&outbound, "192.0.2.1", 53, legacy)
+                    .await
+                    .unwrap();
+            if !legacy {
+                let mut header = [0; 8];
+                peer.read_exact(&mut header).await.unwrap();
+                assert_eq!(header, [1, 1, 192, 0, 2, 1, 0, 53]);
+            }
+            for data in [b"first".as_slice(), b"second"] {
+                flow.send(data).await.unwrap();
+                let mut expected = Vec::new();
+                if legacy {
+                    expected.extend([0, 192, 0, 2, 1, 0, 53]);
+                }
+                expected.extend((data.len() as u16).to_be_bytes());
+                expected.extend(data);
+                let mut wire = vec![0; expected.len()];
+                peer.read_exact(&mut wire).await.unwrap();
+                assert_eq!(wire, expected);
+                peer.write_all(&wire).await.unwrap();
+                let mut reply = [0; 32];
+                let n = flow.recv(&mut reply).await.unwrap();
+                assert_eq!(&reply[..n], data);
+            }
+        }
+    }
 
     #[test]
     fn replay_window_rejects_duplicates_and_accepts_reordered_packets() {
