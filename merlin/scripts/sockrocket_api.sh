@@ -161,7 +161,7 @@ valid_staged_body() {
 }
 if [ -n "$staged" ]; then ENCODING=base64; fi
 case "$ACTION" in
-    add_rule|batch_add_rules|replace_rule_group|preview_rule_list|set_rule_group_enabled|delete_rule_group|add_node|import_nodes|save_config) requires_body=true ;;
+    add_rule|batch_add_rules|replace_rule_group|preview_rule_list|update_remote_rules|set_remote_rule_auto_update|unlink_remote_rule|set_rule_group_enabled|delete_rule_group|add_node|import_nodes|save_config) requires_body=true ;;
     *) requires_body=false ;;
 esac
 if [ -n "$staged" ] && ! valid_staged_body "$@"; then

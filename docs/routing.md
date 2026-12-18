@@ -85,7 +85,7 @@ A new AI preset group starts enabled. Bind it to **全局设备** or to the inte
 
 ## Import a rule list into a Merlin rule group
 
-Select a named rule group and choose **从链接添加**. Paste an HTTP(S) link to a UTF-8 list or a Mihomo domain or IP MRS file. Choose the import exit and select **读取规则**. Review the normalized lines and skipped counts before you confirm. To paste a Clash YAML document instead, use the bulk editor and select **预览规则**. The router receives the pasted text, so prefer copying just the rules section.
+Select a named rule group and choose **添加规则 → 从链接导入**. Paste a trusted HTTP(S) link to a UTF-8 list or a Mihomo domain or IP MRS file. Choose the exit and [update mode](#update-remote-rules), then select **读取并预览**. Review the normalized lines and skipped counts before you confirm. To paste a Clash YAML document instead, use the bulk editor and select **预览规则**. The router receives the pasted text, so prefer copying just the rules section.
 
 The importer reads a provider's `payload`, the top-level `rules` in a profile, or a YAML list. Other profile settings and proxies are excluded from the preview and saved rules. For example:
 
@@ -110,11 +110,19 @@ Sockrocket uses `DOMAIN-PATTERN` in the editor and exports to preserve label mat
 - IP rules include IPv4, IPv6, `IP-CIDR6` and `GEOIP,PRIVATE`. The parser accepts `no-resolve` on IP rules. DNS resolution follows Sockrocket's existing policy. A port list such as `DST-PORT,80/443/8000-8010,DIRECT` becomes three rules.
 - Previews of links, pasted YAML and uppercase Clash CSV lists count skipped selectors such as `GEOSITE`, `RULE-SET`, `PROCESS-NAME`, logical expressions, source modifiers and `MATCH`. Configure device bindings and fallback exits separately. A malformed rule or a list with no usable rules stops the import. Replacing a whole group also stops if the preview would skip any entry. Group edits and native CSV with SOURCE or rule names use strict validation.
 
-Each rule group keeps its own copy of a rule. Within a group, a duplicate has the same client source, match type and pattern. An exact domain and a domain suffix are distinct, even inside an MRS set. Bulk paste skips existing matches by default. Choosing **替换** updates only matching members in that group. Reimporting an unchanged batch skips the save and reload. When saving a whole group with overlapping entries, enabled rules take precedence over disabled ones. Higher priority wins, with the first entry winning ties. Non-overlapping members of a domain set stay in the group.
+Each rule group keeps its own copy of a rule. Within a group, a duplicate has the same client source, match type and pattern. An exact domain and a domain suffix are distinct, even inside an MRS set. Bulk paste skips existing matches by default. Choosing **替换** updates only matching members in that group. Pasting an unchanged batch skips the save and reload. When saving a whole group with overlapping entries, enabled rules take precedence over disabled ones. Higher priority wins, with the first entry winning ties. Non-overlapping members of a domain set stay in the group.
 
 Saving a group preserves the order of unchanged rules relative to other groups. If the configuration lists A, B, A, saving A keeps the second A rule after B. The desktop and Merlin editors also preserve each matching rule’s enabled state and priority unless you explicitly change them.
 
-Link imports append to the selected group, ignoring remote group directives and skipping duplicates. They are one-time copies. Bind the group to the intended devices to activate it. Text and expanded previews are limited to 2 MiB and 32,768 rules. Large MRS files can pack multiple domains into one rule. The download timeout is 30 seconds. Update the Merlin plugin's backend and WebUI together.
+Link imports append to the selected group, ignoring remote group directives and skipping duplicates. Bind the group to the intended devices to activate it. Text and expanded previews are limited to 2 MiB and 32,768 rules. Large MRS files can pack multiple domains into one rule. The download timeout is 30 seconds. Update the Merlin plugin's backend and WebUI together.
+
+### Update remote rules
+
+By default, Merlin saves the link when you confirm the import. While the service is enabled, the router checks it daily at **04:30 local time**. Under **更新方式**, choose **保留链接，仅手动更新** to save the link without scheduling updates, or **仅导入一次，不保存链接** for a one-time copy. Editing the preview makes the import a one-time copy. Read the link again to save it.
+
+Open **本组远程规则** to refresh one link with **立即更新**, turn daily updates on or off, or view the URL. A successful refresh replaces only that link's rules in this group, removing entries dropped by the provider. Manual rules and other links' rules stay in place. A failed refresh leaves the previous rules intact. **解除关联** removes the link and keeps its rules as local entries.
+
+Older versions did not save links. Reimporting a URL skips existing rules, which stay local. To keep the entire list in sync, import it into a new group and bind your devices to that group. The router stores the full URL in its configuration. Redact any access tokens before sharing a configuration file or screenshot.
 
 ## Example
 

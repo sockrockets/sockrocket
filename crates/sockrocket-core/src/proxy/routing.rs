@@ -557,6 +557,7 @@ mod device_ingress_tests {
         let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = target.local_addr().unwrap();
         let scoped = RoutingRule {
+            remote_id: None,
             source: "127.0.0.1/32".into(),
             name: String::new(),
             group: String::new(),

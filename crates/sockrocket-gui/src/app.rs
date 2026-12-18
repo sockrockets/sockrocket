@@ -32,9 +32,10 @@ actions!(
     ]
 );
 use sockrocket_core::config::dedup::refreshed_node_index;
+use sockrocket_core::config::group::is_proxy_target;
 use sockrocket_core::config::model::{
-    AppConfig, GroupType, HealthCheckConfig, Node, ProxyGroupConfig, ProxyProtocol, RoutingRule,
-    Subscription, TransportConfig, TransportType,
+    AppConfig, GroupType, HealthCheckConfig, Node, ProxyGroupConfig, ProxyProtocol, RemoteRuleList,
+    RoutingRule, Subscription, TransportConfig, TransportType,
 };
 use sockrocket_core::config::rule_groups::save_rule_group_edits;
 use sockrocket_core::config::storage::{SubscriptionRefreshSnapshot, node_catalog_identity};
@@ -163,6 +164,8 @@ pub struct AppState {
     // Rules management
     pub(crate) rules: Vec<RoutingRule>,
     router_rules: Vec<(usize, RoutingRule)>,
+    // Only Merlin downloads these lists. Preserve their ownership in shared configs.
+    remote_rules: Vec<RemoteRuleList>,
     explicit_group_bindings: bool,
     builtin_route: sockrocket_core::config::model::BuiltinRoute,
     paused_device_sources: sockrocket_core::config::model::PausedDeviceSources,
@@ -798,6 +801,7 @@ impl AppState {
             builtin_route: persisted.builtin_route,
             paused_device_sources: persisted.paused_device_sources.clone(),
             device_rule_groups: persisted.device_rule_groups.clone(),
+            remote_rules: persisted.remote_rules.clone(),
             rule_group_input,
             rule_pattern_input,
             rule_priority_input,
@@ -1310,6 +1314,7 @@ impl AppState {
             .iter()
             .chain(self.router_rules.iter().map(|(_, r)| r))
             .any(|r| r.target == target)
+            || self.remote_rules.iter().any(|list| list.target == target)
             || self
                 .device_rule_groups
                 .iter()
@@ -1356,6 +1361,7 @@ impl AppState {
                 .iter_mut()
                 .chain(self.router_rules.iter_mut().map(|(_, r)| r))
                 .map(|r| &mut r.target)
+                .chain(self.remote_rules.iter_mut().map(|list| &mut list.target))
                 .chain(
                     self.device_rule_groups
                         .iter_mut()
@@ -3717,6 +3723,7 @@ impl AppState {
             builtin_route: self.builtin_route,
             paused_device_sources: self.paused_device_sources.clone(),
             device_rule_groups: self.device_rule_groups.clone(),
+            remote_rules: self.remote_rules.clone(),
             auto_connect: self.proxy_running,
             tun_was_enabled: self.tun_enabled,
             health_check: self.health_check.clone(),
@@ -3867,6 +3874,7 @@ impl AppState {
                         this.paused_device_sources = config.paused_device_sources;
                         this.listeners = config.listeners;
                         this.device_rule_groups = config.device_rule_groups;
+                        this.remote_rules = config.remote_rules;
                         (this.rules, this.router_rules) =
                             sockrocket_gui::desktop_rules::split(config.rules);
                         if catalog_changed && previous.is_some() {
@@ -4136,6 +4144,7 @@ impl AppState {
                 self.paused_device_sources = new_config.paused_device_sources.clone();
                 self.listeners.clone_from(&new_config.listeners);
                 self.device_rule_groups = new_config.device_rule_groups.clone();
+                self.remote_rules.clone_from(&new_config.remote_rules);
                 self.dns = new_config.dns.clone();
                 self.ipv6_mode = new_config.ipv6_mode;
                 self.tun_mtu = new_config.tun_mtu;
@@ -4726,8 +4735,18 @@ impl AppState {
                 self.editing_rule_index = Some(edit_idx);
                 return;
             }
-            if edit_idx < self.rules.len() {
-                self.rules[edit_idx] = new_rule;
+            if let Some(old) = self.rules.get_mut(edit_idx) {
+                // Saving an unchanged form must not detach a remote rule.
+                if old.group == new_rule.group
+                    && old.rule_type == new_rule.rule_type
+                    && old.pattern == new_rule.pattern
+                    && old.target == new_rule.target
+                    && old.enabled == new_rule.enabled
+                    && old.priority == new_rule.priority
+                {
+                    new_rule.remote_id = old.remote_id;
+                }
+                *old = new_rule;
             } else {
                 self.rules.push(new_rule);
             }
@@ -4866,6 +4885,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> bool {
         let rule = RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: group.to_string(),
@@ -4905,7 +4925,12 @@ impl AppState {
         true
     }
 
-    fn prune_device_rule_groups(&mut self) {
+    fn prune_rule_group_links(&mut self) {
+        self.remote_rules.retain(|list| {
+            self.rules.iter().any(|rule| {
+                rule.is_global_destination() && same_rule_group(&rule.group, &list.group)
+            })
+        });
         self.device_rule_groups.retain(|link| {
             self.rules
                 .iter()
@@ -4925,7 +4950,7 @@ impl AppState {
     }
 
     fn finish_rule_mutation(&mut self, msg: &str, cx: &mut Context<Self>) {
-        self.prune_device_rule_groups();
+        self.prune_rule_group_links();
         self.rules_status = if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             format!(
                 "{}{}",
@@ -5241,7 +5266,7 @@ impl AppState {
             self.editing_rule_index = Some(edit - 1);
         }
         self.rules.remove(index);
-        self.prune_device_rule_groups();
+        self.prune_rule_group_links();
         self.rules_status = sockrocket_gui::i18n::t("rules.status.removed").to_string();
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             self.rules_status
@@ -5262,6 +5287,7 @@ impl AppState {
         // Add the built-in China direct ruleset as explicit rules
         let china_rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5272,6 +5298,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5282,6 +5309,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5292,6 +5320,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5302,6 +5331,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5312,6 +5342,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5322,6 +5353,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5332,6 +5364,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5342,6 +5375,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5352,6 +5386,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5362,6 +5397,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5372,6 +5408,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5382,6 +5419,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5392,6 +5430,7 @@ impl AppState {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -5403,7 +5442,7 @@ impl AppState {
             },
         ];
         self.rules = china_rules;
-        self.prune_device_rule_groups();
+        self.prune_rule_group_links();
         normalize_rule_priorities(&mut self.rules);
         self.rules_status = if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             "✓ China Direct preset loaded. Restarting Rule mode to apply changes.".to_string()
@@ -5419,7 +5458,7 @@ impl AppState {
 
     pub(crate) fn clear_rules(&mut self, cx: &mut Context<Self>) {
         self.rules.clear();
-        self.prune_device_rule_groups();
+        self.prune_rule_group_links();
         self.adding_rule_group = None;
         self.editing_rule_index = None;
         self.rules_status = sockrocket_gui::i18n::t("rules.status.cleared").to_string();
@@ -5524,6 +5563,10 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.rule_outlet_open = None;
+        let all = !self
+            .rules
+            .iter()
+            .any(|r| same_rule_group(&r.group, group) && is_proxy_target(&r.target));
         let changed = match assign_group_outlet(&mut self.rules, group, outlet) {
             Ok(changed) => changed,
             Err(_) => {
@@ -5536,6 +5579,11 @@ impl AppState {
         if changed == 0 {
             cx.notify();
             return;
+        }
+        for list in &mut self.remote_rules {
+            if same_rule_group(&list.group, group) && (all || is_proxy_target(&list.target)) {
+                list.target = outlet.to_owned();
+            }
         }
         let label = if group.trim().is_empty() {
             sockrocket_gui::i18n::t("rules.group.ungrouped")
@@ -5567,7 +5615,7 @@ impl AppState {
                 r.group.trim() != g
             }
         });
-        self.prune_device_rule_groups();
+        self.prune_rule_group_links();
         let removed = before - self.rules.len();
         if self
             .editing_group

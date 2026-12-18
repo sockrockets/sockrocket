@@ -663,6 +663,7 @@ pub(super) fn add(post: &J) -> J {
             continue;
         }
         rules.push(RoutingRule {
+            remote_id: None,
             source: source.clone(),
             name: String::new(),
             group: group_name.clone(),

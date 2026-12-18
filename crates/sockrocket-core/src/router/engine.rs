@@ -1185,6 +1185,7 @@ mod tests {
     fn test_from_config_skips_disabled_rules() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1195,6 +1196,7 @@ mod tests {
                 priority: 0, // disabled — must not apply
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1369,6 +1371,7 @@ mod tests {
     fn test_from_config() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1379,6 +1382,7 @@ mod tests {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1389,6 +1393,7 @@ mod tests {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1399,6 +1404,7 @@ mod tests {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1515,6 +1521,7 @@ mod tests {
     fn test_priority_orders_before_list_index() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1525,6 +1532,7 @@ mod tests {
                 priority: 1,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1543,6 +1551,7 @@ mod tests {
     fn test_dst_port_rule() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1553,6 +1562,7 @@ mod tests {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1563,6 +1573,7 @@ mod tests {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),

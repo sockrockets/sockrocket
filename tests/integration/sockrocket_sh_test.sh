@@ -311,9 +311,9 @@ test_stop_running_cleans_up() {
         "$(grep -c '^iptables.sh stop' "$SANDBOX/iptables.calls")"
     assert "mangle chain torn down" "gone" \
         "$([ -f "$SANDBOX/mangle_chain" ] && echo present || echo gone)"
-    # Subscription, watchdog and obsolete boot jobs must all be removed.
-    assert "cron entries removed" "3" \
-        "$(grep -c '^cru d' "$SANDBOX/cru.calls")"
+    for job in SockrocketSubUpdate SockrocketRuleUpdate SockrocketWatchdog SockrocketBoot; do
+        assert "$job removed" "1" "$(grep -Fxc "cru d $job" "$SANDBOX/cru.calls")"
+    done
     teardown
 }
 
@@ -474,6 +474,8 @@ test_proxy_off_skips_tun_and_iptables() {
     sed -i.bak "s/^dns_hijack:.*/dns_hijack: false/" "$SOCKROCKET_DIR/config.yaml"
     touch "$SANDBOX/tun_dev"
     run_sockrocket start
+    assert "daily remote rule refresh registered at 04:30" "1" \
+        "$(grep -Fxc "cru a SockrocketRuleUpdate 30 4 * * * $SOCKROCKET_DIR/scripts/sockrocket.sh update-remote-rules" "$SANDBOX/cru.calls")"
     assert "no iptables start" "0" "$(grep -c '^iptables.sh start' "$SANDBOX/iptables.calls")"
     assert "no dnsmasq hijack" "gone" "$([ -f "$DNS_DIR/sockrocket.conf" ] && echo present || echo gone)"
     teardown
@@ -868,6 +870,33 @@ test_bad_node_keeps_proxy_policy() {
     teardown
 }
 
+test_update_remote_rules() {
+    printf '\n[29] remote rule cron uses local RPC and respects stop\n'
+    setup
+    cat > "$SOCKROCKET_DIR/sockrocket-cli" <<'SH'
+#!/bin/sh
+echo "$1 $SOCKROCKET_LOCAL_RPC $REQUEST_METHOD $QUERY_STRING" >> "$SANDBOX/cgi.calls"
+echo 'Content-Type: application/json'
+echo
+echo 'https://example.invalid/?secret-token' >&2
+cat "$SANDBOX/response"
+SH
+    echo '{"ok":true}' > "$SANDBOX/response"
+    run_sockrocket update-remote-rules
+    assert "successful refresh" "0" "$?"
+    assert "local CGI request" "cgi 1 POST action=update_remote_rules" "$(cat "$SANDBOX/cgi.calls")"
+    echo '{"ok":false,"error":"secret-token"}' > "$SANDBOX/response"
+    run_sockrocket update-remote-rules
+    assert "reports failed refresh" "1" "$?"
+    assert "no source details in logs" "0" \
+        "$(cat "$SANDBOX/logger.calls" "$SOCKROCKET_DIR/sockrocket.log" 2>/dev/null | grep -c secret-token)"
+    assert "no firewall restart" "0" "$(grep -c '^iptables.sh' "$SANDBOX/iptables.calls")"
+    touch "$SOCKROCKET_DIR/stopped"
+    run_sockrocket update-remote-rules
+    assert "manual stop skips queued refresh" "2" "$(grep -c '^cgi ' "$SANDBOX/cgi.calls")"
+    teardown
+}
+
 printf '=== sockrocket.sh stop/watchdog semantics ===\n'
 test_stop_running_cleans_up
 test_stop_dead_daemon_still_cleans
@@ -899,6 +928,7 @@ test_kill_half_dead
 test_watchdog_dns_failure_counter_resets
 test_watchdog_selfheals_missing_hijack
 test_bad_node_keeps_proxy_policy
+test_update_remote_rules
 
 printf '\n=== %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

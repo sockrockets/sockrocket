@@ -116,6 +116,7 @@ fn old_groups_and_pinned_rules_migrate_once_preserving_first_match_and_unknown_k
             current: Some(legacy.into()),
         }],
         rules: vec![RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: String::new(),
@@ -152,6 +153,25 @@ fn old_groups_and_pinned_rules_migrate_once_preserving_first_match_and_unknown_k
 }
 
 #[test]
+fn a_remote_default_exit_alone_triggers_node_migration() {
+    let legacy = "node.example|443|vless|test-uuid||tls";
+    let mut raw = serde_yaml::to_value(AppConfig {
+        nodes: vec![node()],
+        ..Default::default()
+    })
+    .unwrap();
+    raw["remote_rules"] = serde_yaml::to_value([serde_json::json!({
+        "target": format!("node:{}", node_public_id(legacy)),
+    })])
+    .unwrap();
+    assert!(migrate_references(&mut raw).unwrap());
+    assert_eq!(
+        raw["remote_rules"][0]["target"].as_str().unwrap(),
+        format!("node:{}", node_public_id(&node_fingerprint(&node())))
+    );
+}
+
+#[test]
 fn enabled_invalid_rules_fail_configuration_validation() {
     let mut config = AppConfig::default();
     for (kind, pattern, target, source) in [
@@ -162,6 +182,7 @@ fn enabled_invalid_rules_fail_configuration_validation() {
         ("domain", "example.com", "proxy", "invalid-client"),
     ] {
         config.rules = vec![RoutingRule {
+            remote_id: None,
             rule_type: kind.into(),
             pattern: pattern.into(),
             target: target.into(),

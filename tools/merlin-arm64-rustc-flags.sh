@@ -17,6 +17,8 @@ merlin_arm64_cargo_flags=(
   --config 'profile.release.package.tracing-subscriber.opt-level="z"'
   --config 'profile.release.package.chrono.opt-level="z"'
   --config 'profile.release.package.miniz_oxide.opt-level="z"'
+  # Downloads and DNS-over-HTTPS use reqwest, separate from proxy forwarding.
+  --config 'profile.release.package.reqwest.opt-level="z"'
   # Use the same virtual source root for cross builds and key the dependency
   # cache separately from a build with unmodified source paths.
   --config 'target.aarch64-unknown-linux-musl.rustflags=["--remap-path-prefix=/project=/src"]'

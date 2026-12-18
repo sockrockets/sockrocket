@@ -183,6 +183,9 @@
 #sockrocket-plugin .rule-workspace-actions > details[open] {flex:1 0 100%;min-width:0;padding:12px;border-radius:8px;background:var(--bg-hover)}
 #sockrocket-plugin .rule-workspace-actions > details[open] > :not(summary) {margin-top:10px}
 #sockrocket-plugin #sr-rule-list-panel {padding-top:14px}
+#sockrocket-plugin #sr-remote-rules {border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:14px}
+#sockrocket-plugin #sr-remote-rules .rule-main {flex-basis:10rem}
+#sockrocket-plugin #sr-rule-import-panel .form-grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))}
 #sockrocket-plugin #sr-rule-filter-panel > summary {width:fit-content;padding:5px 0;color:var(--text-secondary)}
 #sockrocket-plugin #sr-rule-workspace .rule-filters {grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr))}
 #sockrocket-plugin #sr-rule-workspace .rule-phase {padding:12px 0 4px;color:var(--text-muted);font-size:12px;font-weight:600;border:0}
@@ -664,9 +667,18 @@ body.bg {min-width:0!important}
           </div>
             <div id="sr-rule-input-fields">
             <div id="sr-rule-import-panel" hidden>
-              <div class="fg"><label for="sr-rule-import-url">规则列表链接</label><input type="url" id="sr-rule-import-url" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="https://example.com/rules.list"></div>
+              <div class="form-grid adaptive-form">
+                <div class="fg"><label for="sr-rule-import-url">规则列表链接</label><input type="url" id="sr-rule-import-url" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="https://example.com/rules.list"></div>
+                <div class="fg"><label for="sr-rule-import-schedule">更新方式</label>
+                  <select id="sr-rule-import-schedule">
+                    <option value="daily">保留链接，每天 04:30 自动更新</option>
+                    <option value="manual">保留链接，仅手动更新</option>
+                    <option value="once">仅导入一次，不保存链接</option>
+                  </select>
+                </div>
+              </div>
               <div class="toolbar" style="margin-top:8px"><button type="button" class="btn btn-accent" id="sr-rule-import-fetch" onclick="fetchRuleList()">读取并预览</button><span class="hint" id="sr-rule-import-state" role="status" aria-live="polite"></span></div>
-              <p class="hint">支持文本、Clash YAML（rules、payload 或列表）和 Mihomo MRS（域名、IP 网段）直链。未指定出口或策略名无法识别时，使用下方所选出口。预览会列出跳过的类型和数量。确认后追加到当前组，跳过组内重复规则，不自动更新。</p>
+              <p class="hint">支持文本、Clash YAML 和 Mihomo MRS 直链。未指定出口或策略名无法识别时，使用下方所选出口。确认后跳过组内重复规则。仅保留可信链接，可在规则列表管理更新。</p>
             </div>
           <div class="form-grid adaptive-form" id="sr-rule-default-fields">
             <div class="fg"><label for="sr-rule-type">类型</label>
@@ -715,6 +727,11 @@ body.bg {min-width:0!important}
           </div>
 <section hidden class="rule-inline-editor" id="sr-rule-edit-panel" aria-labelledby="sr-rule-edit-title"><h3 id="sr-rule-edit-title">编辑规则</h3><p class="hint">可直接修改优先级，数字越大越先匹配。保存后热加载，新连接使用更新后的规则。</p><div class="form-grid"><div class="fg"><label for="sr-edit-rule-group">分组</label><input type="text" id="sr-edit-rule-group" list="sr-rule-group-list"></div><div class="fg"><label for="sr-edit-rule-type">类型</label><select id="sr-edit-rule-type" onchange="editRuleTypeChanged()"><option value="domain">完整域名</option><option value="domain-suffix">域名后缀</option><option value="domain-keyword">域名关键词</option><option value="domain-wildcard">域名通配符</option><option value="domain-pattern">域名分段匹配</option><option value="domain-set">域名集合</option><option value="ip-cidr">IP 网段</option><option value="geoip">地区</option><option value="dst-port">端口</option></select></div><div class="fg"><label for="sr-edit-rule-pattern">匹配内容</label><input type="text" id="sr-edit-rule-pattern" spellcheck="false"></div><div class="fg"><label for="sr-edit-rule-source">设备来源 IP / 网段</label><input id="sr-edit-rule-source" type="text" placeholder="留空作为组内规则" autocomplete="off"></div><div class="fg"><label for="sr-edit-rule-priority">优先级（数字越大越先匹配）</label><input type="number" id="sr-edit-rule-priority" step="1" min="-2147483648" max="2147483647"></div><div class="fg"><label for="sr-edit-rule-target">处理方式</label><select id="sr-edit-rule-target"><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select></div></div><label><input type="checkbox" id="sr-edit-rule-enabled"> 启用此规则</label><div class="dialog-actions"><button class="btn" onclick="cancelRuleEditor()">取消</button><button class="btn btn-accent" id="sr-rule-edit-save" onclick="saveRuleEdit()">保存修改</button></div></section>
           <div id="sr-rule-list-panel">
+          <div id="sr-remote-rules" hidden>
+            <strong>本组远程规则</strong>
+            <div id="sr-remote-rule-list" class="rows"></div>
+            <p class="hint">定时更新使用路由器本地时间。手动规则会保留，已从链接移除的规则将同步删除。解除关联会保留已导入的规则。</p>
+          </div>
           <input type="text" id="sr-rule-search" autocomplete="off" spellcheck="false" aria-label="搜索规则" placeholder="查找组内规则（域名、IP 或名称）" oninput="renderRules()">
           <details id="sr-rule-filter-panel"><summary>更多筛选</summary><div class="rule-filters"><select id="sr-rule-filter-target" aria-label="筛选处理方式" onchange="renderRules()"><option value="">全部处理方式</option><option value="proxy">代理</option><option value="direct">直连</option><option value="reject">拒绝</option></select><select id="sr-rule-filter-scope" aria-label="筛选规则来源" onchange="renderRules()"><option value="">全部来源</option><option value="global">全局规则</option><option value="device">设备专属规则</option></select><select id="sr-rule-filter-state" aria-label="筛选状态" onchange="renderRules()"><option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select></div><button class="btn btn-sm" onclick="changeRuleGroup(RULE_SELECTED_GROUP)">清除筛选</button></details><p class="hint" id="sr-rule-count" aria-live="polite"></p>
           <div class="rows" id="sr-rule-list"><div class="hint">正在加载…</div></div>
@@ -3041,7 +3058,7 @@ function ruleTypeChanged() {
     if (RULE_EDIT_GROUP !== null) {
       hint.textContent = '整组编辑时每行填写 TYPE,内容,ACTION，设备规则保留 SOURCE,来源, 前缀。未填写 ACTION 时使用上方默认处理。遇到不支持的规则会停止替换，原分组保持不变。';
     } else if (RULE_IMPORT_MODE) {
-      hint.textContent = '下方是待追加的规则。每行已写明出口。如需更换出口，请选择后重新读取链接，或直接修改各行。';
+      hint.textContent = '每行已写明出口。如需更换默认出口，请选择后重新读取链接。手动修改下方内容后仅可导入一次。';
     } else if (bulk) {
       hint.textContent = (RULE_BULK_HINT[t] || '每行一条 TYPE,内容,ACTION。') +
         (t === 'dst-port' || t === 'domain-set' ? '' : ' 也可每行填一个值。') + ' 可粘贴混合类型的完整规则。';
@@ -3072,6 +3089,46 @@ function saveBuiltinRoute(target) {
 function ruleGroupMembers(key) {
   return (SR_STATE.ruleRows || []).filter(function(r){return !isFinalRule(r) && (r.group || '').trim() === key;});
 }
+function remoteRulesForGroup(group) {
+  return (SR_STATE.remoteRules || []).filter(function(link){return link.group===group;});
+}
+function lastLinkedGroupRule(row) {
+  var group=(row.group || '').trim();
+  return !row.source && remoteRulesForGroup(group).length && ruleGroupMembers(group).filter(function(r){return !r.source;}).length===1;
+}
+function renderRemoteRules() {
+  var links=remoteRulesForGroup(RULE_SELECTED_GROUP), disabled=ruleWorkspaceLocked()?' disabled':'';
+  srElement('remote-rules').hidden=!links.length;
+  srElement('remote-rule-list').innerHTML=links.map(function(link,index){
+    var host;
+    try {host=new URL(link.url).host;} catch(e) {host='规则链接';}
+    function button(action,label) {
+      return '<button type="button" class="btn btn-sm" data-id="'+srEsc(link.id)+'" onclick="remoteRuleAction(this.dataset.id,\''+action+'\')"'+disabled+'>'+label+'</button>';
+    }
+    return '<div class="row rule-row"><div class="rule-main"><strong class="rule-pattern">'+(index+1)+'. '+srEsc(host)+'</strong>'+
+      '<span class="badge">'+Number(link.count||0)+' 条</span><span class="badge">'+(link.auto_update?'每天 04:30':'仅手动更新')+'</span></div>'+
+      '<div class="rule-actions">'+button('update','立即更新')+button('toggle',link.auto_update?'关闭自动更新':'开启自动更新')+
+      button('view','查看链接')+button('unlink','解除关联')+'</div></div>';
+  }).join('');
+}
+function remoteRuleAction(id,action) {
+  if(ruleWorkspaceLocked() || srElement('rule-list-panel').hidden)return;
+  var link=remoteRulesForGroup(RULE_SELECTED_GROUP).find(function(item){return item.id===id;});
+  if(!link)return;
+  var body={id:id,revision:RULE_RULE_REVISION};
+  if(action==='view'){
+    srElement('rule-detail-text').textContent='分组：'+link.group+'\n默认出口：'+(RULE_TARGET_LABEL[link.target]||link.target)+
+      '\n优先级：'+Number(link.priority||0)+'\n链接可能包含访问令牌，请勿分享截图。\n'+link.url;
+    srElement('rule-dialog').showModal();
+  } else if(action==='update'){
+    ruleApi('update_remote_rules',body,toastResp);
+  } else if(action==='toggle'){
+    body.auto_update=!link.auto_update;
+    ruleApi('set_remote_rule_auto_update',body,toastResp);
+  } else if(action==='unlink' && confirm('解除「'+link.group+'」与此链接的关联？已导入的规则会保留，今后不再从该链接更新。')){
+    ruleApi('unlink_remote_rule',body,toastResp);
+  }
+}
 function ruleRowSnapshot() {
   return JSON.stringify(['source','group','type','pattern','target','priority'].map(function(k){return srElement('edit-rule-'+k).value;}).concat([srElement('edit-rule-enabled').checked]));
 }
@@ -3089,6 +3146,7 @@ function syncRuleWorkspace() {
     var name=(r.group || '').trim();
     counts.set(name,(counts.get(name)||0)+1);
   });
+  (SR_STATE.remoteRules || []).forEach(function(link){if(!counts.has(link.group))counts.set(link.group,0);});
   RULE_LOCAL_GROUPS=RULE_LOCAL_GROUPS.filter(function(name){return !counts.has(name);});
   var names=Array.from(counts.keys()).concat(RULE_LOCAL_GROUPS);
   // A refresh must not replace a draft whose group was removed elsewhere.
@@ -3122,6 +3180,7 @@ function syncRuleWorkspace() {
     srElement('rule-group-summary').textContent+=' · 当前为'+(RULE_SNAPSHOT_MODE==='global'?'全局代理':'全部直连')+'模式，规则模式下才会匹配此组';
   }
   srElement('rule-list-panel').hidden=!srElement('rule-create-menu').hidden || RULE_ADD_BASELINE!==null || RULE_ROW_BASELINE!==null || RULE_PRESET_GROUP!==null;
+  renderRemoteRules();
   ['rule-add-panel','rule-edit-panel'].forEach(function(id){var el=srElement(id);if(el.querySelectorAll)Array.prototype.forEach.call(el.querySelectorAll('input,select,textarea,button'),function(input){input.disabled=locked;});});
   if(!locked){ruleTypeChanged();editRuleTypeChanged();}
   syncRuleImportButtons();
@@ -3170,7 +3229,7 @@ function createRuleGroup() {
   if(ruleWorkspaceLocked())return;
   var name=srElement('rule-new-group-name').value.trim();
   if(!name){srShowMsg('请输入分组名称。','err');return;}
-  if(ruleGroupMembers(name).length || RULE_LOCAL_GROUPS.indexOf(name)>=0){srShowMsg('分组已存在，请从上方选择。','err');return;}
+  if(ruleGroupMembers(name).length || remoteRulesForGroup(name).length || RULE_LOCAL_GROUPS.indexOf(name)>=0){srShowMsg('分组已存在，请从上方选择。','err');return;}
   if(!discardRuleDraft())return;
   resetRuleEditor();RULE_LOCAL_GROUPS.push(name);RULE_SELECTED_GROUP=name;
   srElement('rule-search').value='';srElement('rule-filter-target').value='';srElement('rule-filter-state').value='';srElement('rule-filter-scope').value='';
@@ -3218,12 +3277,21 @@ function startRuleImport() {startRuleAddition('url');}
 function syncRuleImportButtons() {
   var disabled=ruleWorkspaceLocked() || RULE_IMPORT_PENDING;
   srElement('rule-import-fetch').disabled=disabled;
+  var schedule=srElement('rule-import-schedule');
+  if(!SR_STATE.remoteRules)schedule.value='once';
+  schedule.disabled=disabled || !SR_STATE.remoteRules;
   srElement('rule-bulk-preview').disabled=disabled;
   srElement('rule-bulk-preview').textContent=RULE_IMPORT_PENDING?'正在读取规则…':'预览规则';
 }
 function cachedRulePreview(d) {
   return typeof d.preview_token === 'string' && /^[0-9a-f]{96}$/.test(d.preview_token)
     ? {token:d.preview_token, text:d.text} : null;
+}
+function canKeepRuleLink() {
+  return RULE_IMPORT_MODE && SR_STATE.remoteRules && srElement('rule-import-schedule').value!=='once' &&
+    ruleImportCache && ruleImportCache.text===srElement('rule-batch').value &&
+    ruleImportCache.url===srElement('rule-import-url').value.trim() &&
+    ruleImportCache.target===srElement('rule-target').value && ruleImportCache.group===RULE_SELECTED_GROUP;
 }
 function skippedRuleCounts(d) {
   return Object.keys(d.skipped||{}).map(function(kind){return kind+' × '+d.skipped[kind];}).join('、');
@@ -3249,6 +3317,7 @@ function fetchRuleList() {
     var editor = srElement('rule-batch');
     editor.value = d.text;
     ruleImportCache = cachedRulePreview(d);
+    if(ruleImportCache)Object.assign(ruleImportCache,{url:url,target:srElement('rule-target').value,group:RULE_SELECTED_GROUP});
     editor.focus();
     editor.selectionStart = editor.selectionEnd = 0;
     editor.scrollTop = 0;
@@ -3916,7 +3985,7 @@ function ruleApi(action, data, cb, errCb) {
   RULE_LOAD_GENERATION++;
   var renaming=action==='save_device_alias';
   if(!renaming)invalidateRuleTrace('规则正在更新，完成后请重新检查。');
-  srElement('rule-operation-state').textContent=renaming?'正在保存设备名称…':'正在保存并应用规则，完成后将核对最新状态；请勿重复点击。';
+  srElement('rule-operation-state').textContent=renaming?'正在保存设备名称…':action==='update_remote_rules'?'正在下载并校验远程规则…':'正在保存并应用规则，完成后将核对最新状态；请勿重复点击。';
   renderRuleBusy();
   function reconcile(d,failed) {
     srLoadRules(function(fresh){
@@ -3929,7 +3998,7 @@ function ruleApi(action, data, cb, errCb) {
       else if(cb)cb(d);
     });
   }
-  srApi(action,data,function(d){reconcile(d||{ok:false,msg:'接口结果无效'},false);},function(e){reconcile(e||{},!(e&&e.saved===true&&e.applied===false));},60000);
+  srApi(action,data,function(d){reconcile(d||{ok:false,msg:'接口结果无效'},false);},function(e){reconcile(e||{},!(e&&e.saved===true&&e.applied===false));},action==='update_remote_rules'?75000:60000);
 }
 function srLoadRules(after) {
   if(rulePending&&typeof after!=='function')return;
@@ -3951,6 +4020,8 @@ function srLoadRules(after) {
     SR_STATE.builtinRoute=d.builtin_route||null;
     SR_STATE.ruleActiveNodeName=d.active_node_name;
     SR_STATE.compiledTargets = Array.isArray(d.compiled_targets)?d.compiled_targets:null;
+    // Older backends support one-time imports only.
+    SR_STATE.remoteRules = Array.isArray(d.remote_rules)?d.remote_rules:null;
     SR_STATE.ruleRows = rules; RULE_FLOW_ERROR = false;RULE_READ_PENDING=false;
     RULE_SNAPSHOT_MODE=typeof d.proxy_mode==='string'?d.proxy_mode:(SR_STATE.status||{}).proxy_mode||'rule';
     var revision=d.revision||null, deviceRevision=d.device_identity_revision||null;
@@ -4010,6 +4081,8 @@ function deleteRuleGroup(enc) {
   var links=(SR_STATE.deviceBindings||[]).filter(function(link){return link.group===group && group!=='';});
   var scopes=new Set(links.map(function(link){return link.source||'';}));
   var impact=scopes.size?'，并解除 '+scopes.size+' 个设备或全局策略与该组的关联':'';
+  var remoteCount=remoteRulesForGroup(group).length;
+  if(remoteCount)impact+='，同时移除 '+remoteCount+' 个远程规则链接';
   if (!confirm('删除「'+(group||'未分组')+'」内的 '+members.length+' 条规则'+impact+'？'))return;
   ruleApi('delete_rule_group', {destinations_only:true,group:group, expected_revision:revision}, function (d) {
     toastResp(d);
@@ -4046,6 +4119,8 @@ function saveRuleEdit() {
     priority:priority, target:srElement('edit-rule-target').value, enabled:srElement('edit-rule-enabled').checked};
   if (data.rule_type === 'final') data.pattern = '*';
   if (!data.pattern) { srShowMsg('请输入匹配内容。','err'); return; }
+  if((data.source || data.group!==original.group) && lastLinkedGroupRule(original) &&
+      !confirm('修改后原组将没有公共规则，同时会移除该组的远程规则链接。继续保存？'))return;
   srElement('rule-edit-save').disabled = true;
   ruleApi('update_rule',data,function(d) {
     srElement('rule-edit-save').disabled = false; toastResp(d);
@@ -4060,6 +4135,7 @@ function resetRuleEditor() {
   ruleImportCache=null;ruleImportSkipped='';rulePreviewSnapshot=null;
   RULE_IMPORT_MODE=false;RULE_IMPORT_PENDING=false;RULE_IMPORT_GENERATION++;RULE_PRESET_GROUP=null;renderRuleAddMethod('manual');
   srElement('rule-import-panel').hidden=true;srElement('rule-import-url').value='';srElement('rule-import-state').textContent='';
+  srElement('rule-import-schedule').value=SR_STATE.remoteRules?'daily':'once';
   srElement('rule-add-panel').hidden=true;srElement('rule-edit-panel').hidden=true;
   srElement('rule-priority').value='0';srElement('rule-source').value='';srElement('rule-type').value='domain-suffix';
   srElement('rule-entry-mode').value='single';srElement('rule-entry-mode').disabled=false;
@@ -4067,7 +4143,7 @@ function resetRuleEditor() {
 }
 var rulePreviewSnapshot = null;
 
-function ruleEditorSnapshot() { return JSON.stringify(['rule-source','rule-entry-mode','rule-group','rule-type','rule-target','rule-dup','rule-priority','rule-batch','rule-pattern','rule-import-url'].map(function(id) { return srElement(id).value; }).concat([RULE_EDIT_GROUP,RULE_IMPORT_MODE,RULE_PRESET_GROUP,RULE_PRESET_GROUP===null?'':srElement('rule-preset').value,RULE_PRESET_GROUP===null?'':srElement('preset-route-target').value])); }
+function ruleEditorSnapshot() { return JSON.stringify(['rule-source','rule-entry-mode','rule-group','rule-type','rule-target','rule-dup','rule-priority','rule-batch','rule-pattern','rule-import-url','rule-import-schedule'].map(function(id) { return srElement(id).value; }).concat([RULE_EDIT_GROUP,RULE_IMPORT_MODE,RULE_PRESET_GROUP,RULE_PRESET_GROUP===null?'':srElement('rule-preset').value,RULE_PRESET_GROUP===null?'':srElement('preset-route-target').value])); }
 function readRulePriority(id) {
   var text=String(srElement(id).value).trim(); if (!text) return null;
   if (!/^-?\d+$/.test(text)) return false;
@@ -4155,6 +4231,7 @@ function showRulePreview(bulk,text,pastedPreview,cache) {
   srElement('rule-preview-summary').textContent += ' 优先级：'+(readRulePriority('rule-priority') === null ? (RULE_EDIT_GROUP !== null ? '保留原值，新规则沿用分组优先级' : '保留原值，新规则为 0') : readRulePriority('rule-priority'))+'（数字越大越先匹配）。';
   srElement('rule-preview-summary').textContent += ' 来源：'+(RULE_EDIT_GROUP !== null ? '保留每行 SOURCE 或原分组来源' : srElement('rule-source').value.trim() || (RULE_IMPORT_MODE?'由组绑定决定':'按组绑定、规则来源或兜底设置生效'))+'。';
   if (RULE_EDIT_GROUP !== null) srElement('rule-preview-summary').textContent += ' 未填写 ACTION 的行默认处理：'+(RULE_TARGET_LABEL[srElement('rule-target').value] || srElement('rule-target').value)+'。';
+  if (RULE_EDIT_GROUP !== null && remoteRulesForGroup(RULE_EDIT_GROUP).length) srElement('rule-preview-summary').textContent += ' 删除的远程规则在下次更新时可能会恢复。若不再保留公共规则，本组链接也会移除。';
   if (bulk) {
     var duplicates = RULE_EDIT_GROUP !== null ? '整组编辑优先保留已启用的规则，再按优先级从高到低选择，同优先级保留第一条' :
       RULE_IMPORT_MODE || srElement('rule-dup').value !== 'replace' ? '跳过组内已有规则' : '仅替换组内有变化的规则';
@@ -4162,6 +4239,15 @@ function showRulePreview(bulk,text,pastedPreview,cache) {
   }
   if(pastedPreview)srElement('rule-preview-summary').textContent+=' 共 '+Number(pastedPreview.count)+' 条可导入规则。'+skippedRuleMessage(pastedPreview);
   else if(RULE_IMPORT_MODE)srElement('rule-preview-summary').textContent+=ruleImportSkipped;
+  if(RULE_IMPORT_MODE){
+    var schedule=srElement('rule-import-schedule').value;
+    if(canKeepRuleLink()){
+      srElement('rule-preview-summary').textContent+=schedule==='daily'?' 将保存链接，每天按路由器时间 04:30 自动更新。':' 将保存链接，仅手动更新。';
+    } else {
+      srElement('rule-preview-summary').textContent+=schedule==='once'?' 仅导入一次，不保存链接。':' 预览已修改或不可用，本次不保存链接。如需保留链接，请返回编辑并重新读取。';
+      srElement('rule-preview-apply').textContent='仅导入一次';
+    }
+  }
   srElement('rule-preview-effect').textContent = '保存后热加载，新连接使用更新后的规则。';
   srElement('rule-preview-dialog').showModal();
 }
@@ -4243,8 +4329,12 @@ function addRule(normalizedText,pastedCache) {
     var body = withPriority({ destinations_only:true, target:g, group:grp, rule_type:t, replace:RULE_IMPORT_MODE ? false : replace, group_only:RULE_IMPORT_MODE || !!cached });
     if (cached) body.preview_token = cached.token;
     else body.text = text;
+    if(cached && cached===ruleImportCache && canKeepRuleLink()){
+      body.remote_url=cached.url;
+      body.auto_update=srElement('rule-import-schedule').value==='daily';
+    }
     ruleApi('batch_add_rules', body, function (d) {
-      if (cached && ruleImportCache === cached && d.ok === false) {
+      if (cached && ruleImportCache === cached && d.ok === false && (d.preview_unavailable || !body.remote_url)) {
         // An older backend after a rollback may also reject a token-only request.
         ruleImportCache = null;
         srElement('rule-import-state').textContent = d.preview_unavailable ? d.msg : '草稿已保留；再次确认将使用编辑框中的规则。';
@@ -4279,7 +4369,9 @@ function moveRule(i, dir) {
 }
 function delRule(i) {
   var request=ruleIndexRequest(i);if(!request)return;
-  if (!confirm('删除这条规则？')) return;
+  var note=lastLinkedGroupRule(request.expected)?'这是本组最后一条公共规则，将同时移除本组的远程规则链接。':
+    !request.expected.source && remoteRulesForGroup(request.expected.group).length?'如果此规则来自远程链接，下次更新时可能会恢复。':'';
+  if (!confirm('删除这条规则？'+note)) return;
   ruleApi('del_rule', request, function (d) {
     toastResp(d);
   });
@@ -4566,6 +4658,7 @@ srElement('sidebar').addEventListener('keydown', function (event) {
   else return;
   event.preventDefault(); srShowPage(order[index]); srElement('nav-' + order[index]).focus();
 });
+srElement('rule-dialog').addEventListener('close', function () {srElement('rule-detail-text').textContent='';});
 ['node-dialog', 'sub-dialog'].forEach(function (id) {
   srElement(id).addEventListener('close', function () {
     if (id === 'node-dialog') { srElement('detail-endpoint').textContent = '已隐藏'; srElement('detail-reveal').checked = false; }

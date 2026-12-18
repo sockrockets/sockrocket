@@ -1,9 +1,9 @@
 // Link and pasted Clash previews are read-only until the user confirms.
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const source=fs.readFileSync('merlin/webui/sockrocket.asp','utf8');
-const elements={},requests=[],messages=[];let discard=true;
+const elements={},requests=[],messages=[],confirmations=[];let discard=true;
 const element=id=>elements[id]||={value:'',checked:true,hidden:false,disabled:false,style:{},parentElement:{style:{}},innerHTML:'',textContent:'',focus(){},scrollIntoView(){},setAttribute(){},showModal(){this.open=true;},close(){this.open=false;}};
-const c=vm.createContext({URL,confirm:()=>discard,SR_PROXY_GROUPS:[{name:'Japan'}],srElement:element,srApi:(...r)=>requests.push(r),srEsc:v=>String(v??''),srShowMsg:m=>messages.push(m),toastResp(){},setProxyGroupTargets(){},renderDevicePolicies(){},SR_STATE:{status:{running:false,proxy_mode:'rule'},ruleRows:[{index:0,source:'',group:'Emby',rule_type:'domain',pattern:'existing.invalid',target:'group:Japan',enabled:false,priority:3},{index:1,source:'',group:'Other',rule_type:'geoip',pattern:'CN',target:'direct',enabled:true,priority:0}]}});
+const c=vm.createContext({URL,confirm:message=>{confirmations.push(message);return discard;},SR_PROXY_GROUPS:[{name:'Japan'}],srElement:element,srApi:(...r)=>requests.push(r),srEsc:v=>String(v??''),srShowMsg:m=>messages.push(m),toastResp(){},setProxyGroupTargets(){},renderDevicePolicies(){},SR_STATE:{status:{running:false,proxy_mode:'rule'},ruleRows:[{index:0,source:'',group:'Emby',rule_type:'domain',pattern:'existing.invalid',target:'group:Japan',enabled:false,priority:3},{index:1,source:'',group:'Other',rule_type:'geoip',pattern:'CN',target:'direct',enabled:true,priority:0}]}});
 vm.runInContext(source.slice(source.indexOf('var RULE_TYPE_LABEL'),source.indexOf('var ruleExportPending')),c);c.RULE_RULE_REVISION='revision';c.RULE_TARGET_LABEL['group:Japan']='Japan';c.renderRules();
 const request=action=>{const i=requests.findIndex(r=>r[0]===action);assert.ok(i>=0,action);return requests.splice(i,1)[0];};
 c.startRuleImport();assert.equal(c.RULE_WORKSPACE_MODE,'import');assert.equal(c.RULE_EDIT_GROUP,null);assert.equal(element('rule-target').value,'group:Japan');
@@ -21,6 +21,8 @@ assert.equal(requests.length,0,'successful fetch must not apply');assert.equal(c
 assert.match(element('rule-batch').value,/group:Japan/);c.previewRuleChanges();assert.equal(requests.length,0);
 element('rule-dup').value='replace';c.previewRuleChanges();c.applyRulePreview();let add=request('batch_add_rules');
 assert.equal(add[1].replace,false,'link imports cannot overwrite other rules');assert.equal(add[1].group_only,true);assert.equal(add[1].group,'Emby');
+assert.equal(element('rule-import-schedule').disabled,true,'an old backend must not promise link updates');
+assert.equal(Object.hasOwn(add[1],'remote_url'),false);
 assert.ok(!requests.some(r=>r[0]==='replace_rule_group'),'import must never replace the whole group');
 add[2]({ok:true});request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'v2'});assert.equal(c.RULE_WORKSPACE_MODE,'list');
 // Slow responses cannot overwrite edits or write into a different group.
@@ -192,3 +194,96 @@ assert.equal(replace[1].text,normalized);
 assert.doesNotMatch(JSON.stringify(replace[1]),/never-echo-this|proxies/);
 assert.equal(replace[1].group,'Emby');assert.equal(replace[1].revision,'v8');
 console.log('PASS: Clash YAML redaction, skipped counts, explicit confirmation, source and draft protection, strict replacement');
+
+// A supported router returns an array even before the first saved link.
+function refreshLinks(revision, remote_rules=[]) {
+  request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision,remote_rules});
+}
+replace[2]({ok:true});refreshLinks('r1');
+const link={id:'source-a',url:'https://example.invalid/private/cn.mrs?token=secret',group:'Emby',target:'group:Japan',priority:7,auto_update:true,count:1};
+const otherLink={...link,id:'source-b',url:'https://other.invalid/other.list',group:'Other'};
+function previewLink(token='e'.repeat(96)) {
+  c.startRuleImport();
+  assert.equal(element('rule-import-schedule').value,'daily');
+  assert.equal(element('rule-import-schedule').disabled,false);
+  element('rule-import-url').value=link.url;
+  element('rule-priority').value='7';
+  c.fetchRuleList();
+  request('fetch_rule_list')[2]({ok:true,text:packed,count:1,preview_token:token});
+  assert.equal(requests.length,0,'an automatic update schedule is saved only on confirmation');
+}
+previewLink();
+assert.match(element('rule-preview-summary').textContent,/保存链接.*04:30/);
+assert.doesNotMatch(element('rule-preview-summary').textContent,/secret/);
+c.applyRulePreview();add=request('batch_add_rules');
+assert.equal(add[1].remote_url,link.url);assert.equal(add[1].auto_update,true);
+assert.equal(add[1].preview_token,'e'.repeat(96));assert.equal(add[1].priority,7);
+assert.equal(add[1].group,'Emby');assert.equal(Object.hasOwn(add[1],'text'),false);
+add[2]({ok:true});refreshLinks('r2',[otherLink,link]);
+assert.equal(element('remote-rules').hidden,false);
+assert.match(element('remote-rule-list').innerHTML,/example.invalid.*04:30.*立即更新.*关闭自动更新/);
+assert.doesNotMatch(element('remote-rule-list').innerHTML,/secret|private|other.invalid/);
+c.remoteRuleAction(otherLink.id,'update');
+assert.equal(requests.length,0,'cannot update a link owned by another group');
+discard=false;c.delRule(0);assert.match(confirmations.at(-1),/最后一条公共规则.*移除.*链接/);
+c.deleteRuleGroup('Emby');assert.match(confirmations.at(-1),/移除 1 个远程规则链接/);
+assert.equal(requests.length,0);
+discard=true;
+// Exercise the actual inline handlers, including HTML quotes and data-id binding.
+function clickLink(label){
+  const html=element('remote-rule-list').innerHTML;
+  const [,id,code]=[...html.matchAll(/data-id="([^"]+)" onclick="([^"]+)"[^>]*>([^<]+)<\/button>/g)].find(m=>m[3]===label);
+  vm.runInContext('(function(){'+code+'})',c).call({dataset:{id}});
+}
+clickLink('查看链接');
+assert.equal(element('rule-dialog').open,true);
+assert.ok(element('rule-detail-text').textContent.includes(link.url));
+element('rule-dialog').close();
+clickLink('关闭自动更新');
+let operation=request('set_remote_rule_auto_update');
+assert.deepEqual({...operation[1]},{id:link.id,revision:'r2',auto_update:false});
+operation[2]({ok:true});
+c.remoteRuleAction(link.id,'update');
+assert.deepEqual(requests.map(r=>r[0]),['get_rules'],'a pending authoritative read blocks duplicate actions');
+const manualLink={...link,auto_update:false};
+refreshLinks('r3',[manualLink,otherLink]);
+assert.match(element('remote-rule-list').innerHTML,/仅手动更新.*开启自动更新/);
+clickLink('立即更新');operation=request('update_remote_rules');
+assert.deepEqual({...operation[1]},{id:link.id,revision:'r3'});
+assert.ok(operation[4]>=60000);
+operation[2]({ok:false,msg:'读取失败，保留原规则'});refreshLinks('r3',[manualLink,otherLink]);
+assert.match(element('rule-operation-state').textContent,/保留原规则/);
+assert.match(element('remote-rule-list').innerHTML,/example.invalid/);
+discard=false;c.remoteRuleAction(link.id,'unlink');assert.equal(requests.length,0);
+discard=true;clickLink('解除关联');operation=request('unlink_remote_rule');
+assert.deepEqual({...operation[1]},{id:link.id,revision:'r3'});
+operation[2]({ok:true});refreshLinks('r4',[otherLink]);
+assert.equal(element('remote-rules').hidden,true);
+assert.match(element('rule-list').innerHTML,/existing.invalid/);
+console.log('PASS: saved link ownership, private URL display, schedule toggle, manual refresh failure, unlink and write serialization');
+
+previewLink();element('rule-import-schedule').value='manual';c.applyRulePreview();
+assert.equal(requests.length,0,'a changed schedule invalidates the confirmation');
+c.previewRuleChanges();assert.match(element('rule-preview-summary').textContent,/保存链接，仅手动更新/);
+c.applyRulePreview();add=request('batch_add_rules');
+assert.equal(add[1].remote_url,link.url);assert.equal(add[1].auto_update,false);
+add[2]({ok:false,preview_unavailable:true,msg:'预览已过期'});refreshLinks('r4');
+c.previewRuleChanges();
+assert.match(element('rule-preview-summary').textContent,/不保存链接.*重新读取/);
+c.applyRulePreview();add=request('batch_add_rules');
+assert.equal(add[1].text,packed);assert.equal(Object.hasOwn(add[1],'remote_url'),false);
+add[2]({ok:true});refreshLinks('r5');
+for(const [field,value] of [['rule-import-schedule','once'],['rule-import-url',otherLink.url],['rule-target','reject'],['rule-batch','DOMAIN,edited.invalid,DIRECT']]){
+  previewLink();element(field).value=value;c.previewRuleChanges();
+  assert.match(element('rule-preview-summary').textContent,/不保存链接/);
+  assert.equal(element('rule-preview-apply').textContent,'仅导入一次');
+  c.applyRulePreview();add=request('batch_add_rules');
+  assert.equal(Object.hasOwn(add[1],'remote_url'),false,field);
+  assert.equal(Object.hasOwn(add[1],'auto_update'),false,field);
+  add[2]({ok:true});refreshLinks('r6');
+}
+previewLink(null);
+assert.match(element('rule-preview-summary').textContent,/不保存链接.*重新读取/);
+c.applyRulePreview();add=request('batch_add_rules');
+assert.equal(add[1].text,packed);assert.equal(Object.hasOwn(add[1],'remote_url'),false);
+console.log('PASS: manual and one-time imports, immutable link preview, explicit fallback for expired and unavailable previews');

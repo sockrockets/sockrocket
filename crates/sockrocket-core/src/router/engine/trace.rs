@@ -203,6 +203,7 @@ mod tests {
 
     fn rule(kind: &str, pattern: &str, target: &str, source: &str, priority: i32) -> RoutingRule {
         RoutingRule {
+            remote_id: None,
             rule_type: kind.into(),
             pattern: pattern.into(),
             target: target.into(),

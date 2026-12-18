@@ -241,6 +241,7 @@ pub fn refresh_with_dns_migrations(
             .iter_mut()
             .map(|r| &mut r.target)
             .chain(config.device_rule_groups.iter_mut().map(|r| &mut r.target))
+            .chain(config.remote_rules.iter_mut().map(|r| &mut r.target))
         {
             if let Some(new) = targets.get(target) {
                 target.clone_from(new);

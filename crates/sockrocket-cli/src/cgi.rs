@@ -21,6 +21,7 @@ mod http;
 mod listeners;
 mod network_settings;
 mod proxy_groups;
+mod remote_rules;
 mod route_trace;
 mod rule_presets;
 mod rule_preview_cache;
@@ -587,7 +588,7 @@ fn dispatch(action: &str, post: &J) -> J {
     }
     let _transaction = if matches!(
         action,
-        "stop" | "subscription_start" | "add_sub" | "update_subs"
+        "stop" | "subscription_start" | "add_sub" | "update_subs" | "update_remote_rules"
     ) || read_only_action(action)
     {
         None
@@ -655,6 +656,9 @@ fn dispatch_inner(action: &str, post: &J) -> J {
         "save_network_settings" => network_settings::save(post),
         "dns_test" => network_settings::test(post),
         "get_rules" => act_get_rules(),
+        "update_remote_rules" => remote_rules::update(post),
+        "set_remote_rule_auto_update" => remote_rules::configure(post, false),
+        "unlink_remote_rule" => remote_rules::configure(post, true),
         "fetch_rule_list" => act_rule_list_preview(post, true),
         "preview_rule_list" => act_rule_list_preview(post, false),
         "add_rule_preset" => rule_presets::add(post),
@@ -2855,6 +2859,10 @@ fn valid_rule_pattern(rule_type: &str, pattern: &str) -> std::result::Result<Str
 
 fn yaml_to_routing_rule(r: &Y) -> Option<sockrocket_core::RoutingRule> {
     Some(sockrocket_core::RoutingRule {
+        remote_id: r
+            .get("remote_id")
+            .and_then(Y::as_u64)
+            .and_then(|id| id.try_into().ok()),
         source: r
             .get("source")
             .and_then(Y::as_str)
@@ -2884,6 +2892,9 @@ fn yaml_to_routing_rule(r: &Y) -> Option<sockrocket_core::RoutingRule> {
 
 fn routing_rule_to_yaml(r: sockrocket_core::RoutingRule) -> Y {
     let mut entry = Mapping::new();
+    if let Some(id) = r.remote_id {
+        entry.insert(ykey("remote_id"), Y::Number(id.into()));
+    }
     if !r.source.is_empty() {
         entry.insert(ykey("source"), Y::String(r.source));
     }
@@ -2913,7 +2924,16 @@ fn load_routing_rules(map: &Mapping) -> Vec<sockrocket_core::RoutingRule> {
         .unwrap_or_default()
 }
 
-fn prune_device_links(map: &mut Mapping, rules: &[sockrocket_core::RoutingRule]) {
+fn prune_rule_group_links(map: &mut Mapping, rules: &[sockrocket_core::RoutingRule]) {
+    if let Some(lists) = map.get_mut("remote_rules").and_then(Y::as_sequence_mut) {
+        lists.retain(|list| {
+            list["group"].as_str().is_some_and(|group| {
+                rules
+                    .iter()
+                    .any(|r| r.is_global_destination() && same_rule_group(&r.group, group))
+            })
+        });
+    }
     if let Ok(mut links) = devices::links(map) {
         links.retain(|b| {
             rules
@@ -2925,7 +2945,7 @@ fn prune_device_links(map: &mut Mapping, rules: &[sockrocket_core::RoutingRule])
 }
 
 fn save_routing_rules(map: &mut Mapping, rules: Vec<sockrocket_core::RoutingRule>) {
-    prune_device_links(map, &rules);
+    prune_rule_group_links(map, &rules);
     let seq: Vec<Y> = rules.into_iter().map(routing_rule_to_yaml).collect();
     map.insert(ykey("rules"), Y::Sequence(seq));
 }
@@ -2996,6 +3016,10 @@ fn act_get_rules() -> J {
         }
     }
     let revision = route_trace::revision_for_rules(&map, &parsed);
+    let remote = match remote_rules::catalog(&map, &parsed) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     let rules: Vec<J> = parsed
         .into_iter()
         .enumerate()
@@ -3021,7 +3045,7 @@ fn act_get_rules() -> J {
     };
     let (groups, nodes) = proxy_groups::rule_catalogs(&map);
     let identity_revision = crate::device_identity::revision();
-    json!({"ok": true, "device_identity_revision":identity_revision, "paused_device_sources":paused, "active_node_name":active_node_name, "builtin_route":builtin_route, "devices":devices::catalog(&map), "device_rule_groups":links.iter().filter(|b| !b.source.is_empty()).collect::<Vec<_>>(), "global_rule_groups":links.iter().filter(|b| b.source.is_empty()).collect::<Vec<_>>(), "rules": rules, "compiled_targets":compiled_targets, "revision": revision, "presets":rule_presets::catalog(), "proxy_groups":groups, "nodes":nodes, "proxy_mode":conf_str(&map,"proxy_mode").unwrap_or_else(||"rule".into()).to_ascii_lowercase()})
+    json!({"ok": true, "device_identity_revision":identity_revision, "paused_device_sources":paused, "active_node_name":active_node_name, "builtin_route":builtin_route, "devices":devices::catalog(&map), "device_rule_groups":links.iter().filter(|b| !b.source.is_empty()).collect::<Vec<_>>(), "global_rule_groups":links.iter().filter(|b| b.source.is_empty()).collect::<Vec<_>>(), "rules": rules, "remote_rules":remote, "compiled_targets":compiled_targets, "revision": revision, "presets":rule_presets::catalog(), "proxy_groups":groups, "nodes":nodes, "proxy_mode":conf_str(&map,"proxy_mode").unwrap_or_else(||"rule".into()).to_ascii_lowercase()})
 }
 
 /// Add a rule. User rules go FIRST in the sequence: evaluation is
@@ -3062,6 +3086,7 @@ fn act_add_rule(post: &J) -> J {
         Err(e) => return err_msg(e),
     };
     let entry = sockrocket_core::RoutingRule {
+        remote_id: None,
         source,
         group: group.to_owned(),
         name: post["name"].as_str().unwrap_or("").trim().to_owned(),
@@ -3161,6 +3186,8 @@ fn act_update_rule(post: &J) -> J {
     if rule_edit_snapshot(&updated) == snapshot {
         return ok_msg("规则未变化");
     }
+    // Explicitly edited rows become local overrides, even if the URL later drops them.
+    updated.remote_id = None;
     rules[index] = updated;
     let previous_sources = accelerated_rule_sources(&map);
     save_routing_rules(&mut map, rules);
@@ -3190,7 +3217,7 @@ fn act_del_rule(post: &J) -> J {
     }
     seq.remove(index);
     let remaining = load_routing_rules(&map);
-    prune_device_links(&mut map, &remaining);
+    prune_rule_group_links(&mut map, &remaining);
     save_hot_rules(&map, previous_sources)
 }
 
@@ -3302,7 +3329,16 @@ fn act_rule_list_preview(post: &J, fetch: bool) -> J {
     match result {
         Ok(preview) => {
             let token = if post["cache_preview"].as_bool() == Some(true) {
-                rule_preview_cache::store(&preview.text)
+                if fetch {
+                    rule_preview_cache::store_remote(
+                        &preview.text,
+                        post["url"].as_str().unwrap_or("").trim(),
+                        target,
+                        group,
+                    )
+                } else {
+                    rule_preview_cache::store(&preview.text)
+                }
             } else {
                 None
             };
@@ -3331,6 +3367,19 @@ fn parse_pasted_rules(
 
 /// Batch paste / import: multiline text → many rules (same parser as desktop GUI).
 fn act_batch_add_rules(post: &J) -> J {
+    let default_target = post["target"].as_str().unwrap_or("proxy");
+    let group = post["group"].as_str().unwrap_or("").trim();
+    let remote = if let Some(value) = post.get("remote_url") {
+        let Some(url) = value.as_str().map(str::trim) else {
+            return err_msg("请提供有效的规则链接");
+        };
+        if post.get("preview_token").is_none() || !post["auto_update"].is_boolean() {
+            return err_msg("请重新读取链接并选择更新方式");
+        }
+        Some((url, default_target, group))
+    } else {
+        None
+    };
     let cached;
     let text = if let Some(token) = post.get("preview_token") {
         if post.get("text").is_some() || post["group_only"].as_bool() != Some(true) {
@@ -3338,7 +3387,7 @@ fn act_batch_add_rules(post: &J) -> J {
         }
         let Some(text) = token
             .as_str()
-            .and_then(|key| rule_preview_cache::load(key).ok())
+            .and_then(|key| rule_preview_cache::load_import(key, remote).ok())
         else {
             return json!({"ok":false,"preview_unavailable":true,"msg":"临时预览已过期或不可用，草稿已保留。请重新预览后再确认。"});
         };
@@ -3352,10 +3401,6 @@ fn act_batch_add_rules(post: &J) -> J {
     if text.trim().is_empty() {
         return err_msg("请输入至少一条规则，每行一条。");
     }
-    let default_target = post
-        .get("target")
-        .and_then(|v| v.as_str())
-        .unwrap_or("proxy");
     if !proxy_groups::valid_target(default_target) {
         return err_msg("Invalid target action (direct / proxy / reject)");
     }
@@ -3365,11 +3410,6 @@ fn act_batch_add_rules(post: &J) -> J {
             .get("replace")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-    let group = post
-        .get("group")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
     let rule_type = post
         .get("rule_type")
         .and_then(|v| v.as_str())
@@ -3417,17 +3457,59 @@ fn act_batch_add_rules(post: &J) -> J {
         }
         rule.priority = priority;
     }
+    let mut remote_id = None;
+    if let Some((url, target, group)) = remote {
+        if existing.len() != conf_seq(&map, "rules").len()
+            || map
+                .get("rules")
+                .is_some_and(|v| !matches!(v, Y::Null | Y::Sequence(_)))
+        {
+            return err_msg("现有规则损坏，未保存链接");
+        }
+        let id = match remote_rules::add(
+            &mut map,
+            url,
+            target,
+            group,
+            priority,
+            post["auto_update"] == true,
+        ) {
+            Ok(id) => id,
+            Err(error) => return error,
+        };
+        remote_id = Some(id);
+        let mut group_rows = existing
+            .iter()
+            .filter(|r| r.is_global_destination() && same_rule_group(&r.group, group))
+            .peekable();
+        let enabled = group_rows.peek().is_none() || group_rows.any(|r| r.enabled);
+        for row in &mut incoming {
+            row.remote_id = Some(id);
+            row.enabled = enabled;
+        }
+    }
     let n_in = incoming.len();
     let stats = sockrocket_core::merge_batch_rules(&mut existing, incoming, conflict);
     let summary = format!(
         "共解析 {n_in} 条，新增 {} 条，替换 {} 条，跳过重复 {} 条。",
         stats.added, stats.replaced, stats.skipped
     );
-    if stats.added == 0 && stats.replaced == 0 {
+    let summary = if remote.is_some() {
+        format!("{summary}已保留远程链接。")
+    } else {
+        summary
+    };
+    if remote.is_none() && stats.added == 0 && stats.replaced == 0 {
         return ok_msg(summary);
     }
     let previous_sources = accelerated_rule_sources(&map);
-    save_routing_rules(&mut map, existing);
+    if let Some(id) = remote_id {
+        if let Err(error) = remote_rules::store_updates(&mut map, existing, &[id]) {
+            return error;
+        }
+    } else {
+        save_routing_rules(&mut map, existing);
+    }
     let mut result = save_hot_rules(&map, previous_sources);
     if result["ok"] == true {
         result["msg"] = json!(format!(
@@ -3533,6 +3615,10 @@ fn act_set_rule_group_target(post: &J) -> J {
             return err_msg("分组规则已变化，请刷新后重新选择出口");
         }
     }
+    let all = !rules.iter().any(|r| {
+        same_rule_group(&r.group, &group)
+            && sockrocket_core::config::group::is_proxy_target(&r.target)
+    });
     let changed = match sockrocket_core::assign_group_outlet(&mut rules, &group, target) {
         Ok(changed) => changed,
         Err(_) => return err_msg("无法设置这个分组的出口"),
@@ -3542,6 +3628,7 @@ fn act_set_rule_group_target(post: &J) -> J {
     }
     let previous_sources = accelerated_rule_sources(&map);
     save_routing_rules(&mut map, rules);
+    remote_rules::set_group_target(&mut map, &group, target, all);
     save_hot_rules(&map, previous_sources)
 }
 
@@ -3741,6 +3828,12 @@ fn act_replace_rule_group(post: &J) -> J {
         return err_msg(&e);
     }
     let previous_sources = accelerated_rule_sources(&map);
+    remote_rules::edit_group(
+        &mut map,
+        &old_group,
+        &new_group,
+        post.get("priority").map(|_| priority),
+    );
     if old_group != new_group
         && let Ok(mut links) = devices::links(&map)
     {
@@ -3783,7 +3876,7 @@ fn act_delete_rule_group(post: &J) -> J {
         return err_msg("该组没有可删除的规则");
     }
     let remaining = load_routing_rules(&map);
-    prune_device_links(&mut map, &remaining);
+    prune_rule_group_links(&mut map, &remaining);
     save_hot_rules(&map, previous_sources)
 }
 
@@ -4465,14 +4558,14 @@ mod tests {
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static TEST_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    struct TestEnv {
+    pub(super) struct TestEnv {
         dir: PathBuf,
         // SOCKROCKET_DIR is process-global; serialize config-mutating tests.
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl TestEnv {
-        fn new(config: &str) -> Self {
+        pub(super) fn new(config: &str) -> Self {
             // Recover from poisoning instead of cascading it: when one test
             // panics while holding TEST_LOCK (SOCKROCKET_DIR is process-global, so
             // the lock must be held for the whole test), every later test
@@ -4852,7 +4945,7 @@ mod tests {
         assert!(env.dir.join("stopped").exists());
     }
 
-    const SAMPLE: &str = r#"listen_addr: "0.0.0.0"
+    pub(super) const SAMPLE: &str = r#"listen_addr: "0.0.0.0"
 socks_port: 1080
 http_port: 1087
 dns_port: 5300
@@ -6422,7 +6515,7 @@ device_rule_groups:
 
     #[test]
     fn preset_can_be_added_to_selected_group() {
-        let _env = TestEnv::new(&SAMPLE);
+        let _env = TestEnv::new(SAMPLE);
         fs::write(conf_path().parent().unwrap().join("stopped"), "").unwrap();
         let add = || {
             dispatch(

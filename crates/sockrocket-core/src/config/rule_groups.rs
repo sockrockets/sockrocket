@@ -234,10 +234,14 @@ pub fn save_rule_group_edits(
     replace_group(rules, old_group, incoming, include, |row, old| {
         row.enabled = enabled.unwrap_or_else(|| old.map_or(row.enabled, |r| r.enabled));
         row.priority = priority.unwrap_or_else(|| old.map_or(row.priority, |r| r.priority));
-        if row.name.is_empty()
-            && let Some(old) = old
-        {
-            row.name.clone_from(&old.name);
+        if let Some(old) = old {
+            if row.name.is_empty() {
+                row.name.clone_from(&old.name);
+            }
+            // A manually changed exit must survive the next remote refresh.
+            if row.remote_id.is_none() && row.target == old.target {
+                row.remote_id = old.remote_id;
+            }
         }
     })
 }
@@ -389,6 +393,7 @@ mod tests {
 
     fn r(group: &str, pattern: &str) -> RoutingRule {
         RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: group.into(),
@@ -475,6 +480,24 @@ mod tests {
         assert!(rules[1].enabled);
         assert_eq!(rules[1].priority, 8);
         assert_eq!(rules[1].name, "Edited");
+    }
+
+    #[test]
+    fn text_edits_keep_remote_ownership_only_for_unchanged_matches_and_exits() {
+        let mut rules = vec![r("A", "kept.test"), r("A", "edited.test")];
+        for rule in &mut rules {
+            rule.remote_id = Some(7);
+        }
+        let mut input = vec![
+            r("B", "kept.test"),
+            r("B", "edited.test"),
+            r("B", "new.test"),
+        ];
+        input[1].target = "direct".into();
+        save_rule_group_edits(&mut rules, "A", input, |_| true, None, None).unwrap();
+        assert_eq!(rules[0].remote_id, Some(7));
+        assert_eq!(rules[1].remote_id, None);
+        assert_eq!(rules[2].remote_id, None);
     }
 
     #[test]

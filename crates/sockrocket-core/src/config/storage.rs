@@ -667,6 +667,7 @@ mod tests {
                 current: Some(old_id),
             }],
             rules: vec![RoutingRule {
+                remote_id: None,
                 name: String::new(),
                 source: String::new(),
                 group: "web".into(),

@@ -107,6 +107,9 @@ pub struct AppConfig {
     pub subscriptions: Vec<Subscription>,
     /// Routing rules
     pub rules: Vec<RoutingRule>,
+    /// Merlin refreshes these lists. Routing always uses the last saved rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_rules: Vec<RemoteRuleList>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub device_rule_groups: Vec<DeviceRuleGroup>,
     #[serde(default, skip_serializing_if = "PausedDeviceSources::is_empty")]
@@ -161,6 +164,7 @@ impl Default for AppConfig {
             active_node: None,
             subscriptions: Vec::new(),
             rules: Vec::new(),
+            remote_rules: Vec::new(),
             device_rule_groups: Vec::new(),
             paused_device_sources: Default::default(),
             explicit_group_bindings: false,
@@ -203,6 +207,12 @@ pub fn routing_rules_from_yaml(
     map: &serde_yaml::Mapping,
 ) -> Result<Vec<RoutingRule>, serde_yaml::Error> {
     decode_list(map, "rules")
+}
+
+pub fn remote_rules_from_yaml(
+    map: &serde_yaml::Mapping,
+) -> Result<Vec<RemoteRuleList>, serde_yaml::Error> {
+    decode_list(map, "remote_rules")
 }
 
 impl AppConfig {
@@ -882,9 +892,23 @@ pub fn validate_device_rule_groups(
     Ok(())
 }
 
-/// Routing rule
+/// The URL is stored once, never copied into individual rules or their names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteRuleList {
+    pub id: u32,
+    pub url: String,
+    pub group: String,
+    pub target: String,
+    pub priority: i32,
+    pub auto_update: bool,
+}
+
+/// Routing rule
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoutingRule {
+    /// Owning Merlin remote list, independent of the client IP/CIDR in `source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<u32>,
     /// Optional client IP/CIDR. Empty means all clients. Not a MAC address.
     #[serde(
         default,

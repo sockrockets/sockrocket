@@ -54,6 +54,7 @@
         <a href="#exits">三种出口</a>
         <a href="#groups">节点分组</a>
         <a href="#enable">让分组生效</a>
+        <a href="#remote-rules">远程规则更新</a>
         <a href="#presets">预设与设备</a>
       </div>
       <div class="doc-locale" data-locale="en" hidden>
@@ -62,6 +63,7 @@
         <a href="#en-exits">Three exits</a>
         <a href="#en-groups">Node groups</a>
         <a href="#en-enable">Use a group</a>
+        <a href="#en-remote-rules">Remote rule updates</a>
         <a href="#en-presets">Presets and devices</a>
       </div>
       <div class="doc-locale" data-locale="zh"><a href="#routing-faq">常见问题</a></div><div class="toc-group"><strong>MORE</strong>
@@ -113,6 +115,10 @@
           <li>打开<strong>分流规则</strong>。把这一组规则的<strong>分组出口</strong>选成「分组 · 名字」，或在单条规则的处理方式里选同一个分组。</li>
         </ol>
         <p>分组出口会改掉原来走代理、节点或分组的规则。这一组里的直连和拒绝保持不变。</p>
+        <h2 id="remote-rules">远程规则更新</h2>
+        <p>在「分流规则」选中具名规则组，点击<strong>添加规则 → 从链接导入</strong>。粘贴可信的 HTTP(S) 直链，选择「读取并预览」后确认添加。默认保留链接，服务开启时每天按路由器本地时间 <strong>04:30</strong> 更新。也可选择仅手动更新或仅导入一次。修改预览内容后只会导入一次，如需保存链接请重新读取。</p>
+        <p>在<strong>本组远程规则</strong>中，可以立即更新，也可以开启或关闭每日更新。更新只替换该链接导入的规则，远端移除的条目会同步删除。更新失败或解除关联时保留现有规则。</p>
+        <p>旧版未保存链接。重新导入会跳过组内重复条目，旧规则不会随链接更新。要让整份列表随链接更新，请导入新组并重新绑定设备。路由器配置会保存完整链接，分享配置或截图前请先遮盖访问令牌。</p>
         <h2 id="presets">预设、设备与去向检查</h2>
         <ul>
           <li><strong>常用预设</strong>：AI 服务、海外视频、Telegram 网页、开发工具、Apple 直连、Microsoft 直连、国内站点。新建预设组默认启用，关联到「全局设备」、指定设备或网段后才参与对应流量的匹配。再次导入只补缺项。若组内规则原先全部停用，新规则也保持停用。它们覆盖常见域名，不是这些服务的全部地址；Telegram 数据中心的 IP 仍按 IP 规则或兜底走。</li>
@@ -172,6 +178,10 @@
           <li>On <strong>Routing rules</strong>, set that rule group's exit to Group · name, or set one rule's action to the same group.</li>
         </ol>
         <p>The rule-group exit rewrites rules that were already using a proxy, a node, or a group. Direct and reject rules in that folder stay as they are.</p>
+        <h2 id="en-remote-rules">Remote rule updates</h2>
+        <p>On <strong>Routing rules</strong>, select a named rule group and choose <strong>添加规则 → 从链接导入</strong>. Paste a trusted HTTP(S) link, preview the list and confirm. Merlin saves the link by default and checks it daily at <strong>04:30</strong> router local time while the service is enabled. You can also choose manual updates or a one-time import. Editing the preview creates a one-time copy. Fetch it again to save the link.</p>
+        <p>Use <strong>本组远程规则</strong> to refresh a link now or toggle daily updates. A refresh replaces only that link’s rules, removing entries dropped by the provider. A failed update keeps the previous rules. Unlinking keeps them as local rules.</p>
+        <p>Older versions did not save links. To sync the entire list, import it into a new group and bind your devices to it. Reimporting into the old group skips existing local rules. The router stores the full URL in its configuration. Redact access tokens before sharing files or screenshots.</p>
         <h2 id="en-presets">Presets, devices and the routing check</h2>
         <ul>
           <li><strong>Presets</strong>: AI services, overseas video, Telegram web, developer tools, Apple direct, Microsoft direct and domestic sites. New preset groups start enabled. Bind a group to the global device policy, a device or a subnet to apply it there. Importing the preset again adds only missing rules. If all rules in the group were disabled, new rules also stay disabled. The lists are common domains, not every endpoint. Telegram data-center IPs still follow IP rules or the final rule.</li>

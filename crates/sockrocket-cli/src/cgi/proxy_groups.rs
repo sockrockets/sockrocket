@@ -185,6 +185,13 @@ pub(super) fn save(post: &J) -> J {
     if !old.is_empty() && old != group.name {
         let from = format!("group:{old}");
         let to = format!("group:{}", group.name);
+        if let Some(lists) = map.get_mut("remote_rules").and_then(Y::as_sequence_mut) {
+            for list in lists {
+                if list["target"].as_str() == Some(&from) {
+                    list["target"] = Y::String(to.clone());
+                }
+            }
+        }
         for link in &mut links {
             if link.target == from {
                 link.target.clone_from(&to);
@@ -220,6 +227,9 @@ pub(super) fn delete(post: &J) -> J {
     let target = format!("group:{name}");
     if devices::links(&map).is_ok_and(|links| links.iter().any(|b| b.target == target))
         || rules.iter().any(|r| r.target == target)
+        || conf_seq(&map, "remote_rules")
+            .iter()
+            .any(|r| r["target"].as_str() == Some(&target))
     {
         return err_msg("仍有规则或设备策略引用此分组，请先调整出口");
     }
@@ -299,6 +309,7 @@ pub(super) fn device(post: &J) -> J {
             ("默认出口", "设备默认策略")
         };
         rules.push(sockrocket_core::RoutingRule {
+            remote_id: None,
             source,
             name: name.into(),
             group: group.into(),

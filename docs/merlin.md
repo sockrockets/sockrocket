@@ -265,8 +265,10 @@ Node groups and pinned nodes apply only in rule mode. Create the group on the No
 ## Service control
 
 ```bash
-/jffs/addons/sockrocket/scripts/sockrocket.sh start|stop|restart|status|log|update-subs
+/jffs/addons/sockrocket/scripts/sockrocket.sh start|stop|restart|status|log|update-subs|update-remote-rules
 ```
+
+With the service enabled, `update-remote-rules` runs the same check as the daily 04:30 job (router local time). It skips manual-only links. To refresh a single link, choose **立即更新** under **本组远程规则**. See [remote rule updates](./routing.md#update-remote-rules).
 
 Boot hook: `/jffs/scripts/services-start` (installed by `install.sh`).
 

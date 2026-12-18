@@ -648,6 +648,7 @@ fn update_existing(
                 });
                 row.priority = new.priority;
             }
+            row.remote_id = new.remote_id;
             row.target.clone_from(&new.target);
             row.enabled = new.enabled;
             if !new.name.is_empty() {
@@ -704,6 +705,66 @@ fn update_existing(
         priorities,
         split,
     }
+}
+
+/// Synchronize one list. Unchanged lists and manual rules win conflicts,
+/// including individual members of a packed MRS row. Use the group editor's
+/// slots so a refresh does not move a list ahead of interleaved rules.
+pub fn refresh_remote_list(
+    rules: &mut Vec<RoutingRule>,
+    list: &super::model::RemoteRuleList,
+    mut incoming: Vec<RoutingRule>,
+    pending_replacements: &[u32],
+) -> Result<(), String> {
+    let owns = |r: &RoutingRule| {
+        r.remote_id == Some(list.id) && r.group.trim() == list.group && r.is_global_destination()
+    };
+    if incoming.is_empty() || incoming.iter().any(|r| !r.is_global_destination()) {
+        return Err("远程列表未包含有效目的规则".into());
+    }
+    let enabled = rules
+        .iter()
+        .any(|r| r.enabled && r.group.trim() == list.group && r.is_global_destination());
+    for row in &mut incoming {
+        row.remote_id = Some(list.id);
+        row.group.clone_from(&list.group);
+        row.priority = list.priority;
+        row.enabled = enabled;
+    }
+    let (pending, mut keep) = index_batch(&incoming, DuplicateOrder::Last);
+    for row in rules.iter().filter(|r| !owns(r)) {
+        // An old match from another *successful* download cannot suppress
+        // this one. Its provider may have removed it during the same update.
+        if row
+            .remote_id
+            .is_some_and(|id| pending_replacements.contains(&id))
+        {
+            continue;
+        }
+        if let Some(matches) = pending.get(&scope(&row.group, &row.source)) {
+            for value in members(row) {
+                if let Some(found) = matches.get(&match_key(&row.rule_type, value)) {
+                    keep[found.offset] = false;
+                }
+            }
+        }
+    }
+    drop(pending);
+    let mut keep = keep.into_iter();
+    incoming.retain_mut(|r| retain_members(r, &mut keep));
+    if incoming.is_empty() {
+        rules.retain(|r| !owns(r));
+    } else if !rules.iter().any(owns) {
+        // A previously all-duplicate list has no slots to replace.
+        let pos = rules
+            .iter()
+            .position(|r| r.priority <= list.priority)
+            .unwrap_or(rules.len());
+        rules.splice(pos..pos, incoming);
+    } else {
+        super::rule_groups::save_rule_group_edits(rules, &list.group, incoming, owns, None, None)?;
+    }
+    Ok(())
 }
 
 /// Compatibility entry point. All imports now respect group boundaries.
@@ -984,6 +1045,7 @@ fn build_rule(rule_type: &str, pattern: &str, target: &str) -> Result<RoutingRul
     };
     let pattern = normalize_rule_pattern(rule_type, pattern)?;
     Ok(RoutingRule {
+        remote_id: None,
         source: String::new(),
         name: String::new(),
         group: String::new(),
@@ -1336,6 +1398,7 @@ mod tests {
         let mut old =
             make_typed_rule("domain-set", "a.test|+.b.test|c.test", "direct", "A").unwrap();
         old.priority = 17;
+        old.remote_id = Some(23);
         old.name = "keep".into();
         old.enabled = false;
         let mut other = old.clone();
@@ -1367,11 +1430,13 @@ mod tests {
             assert!(!row.enabled);
             assert_eq!(row.target, "direct");
             assert_eq!(row.priority, 17);
+            assert_eq!(row.remote_id, Some(23));
             assert_eq!(row.name, "keep");
         }
         let changed = find("A", "+.b.test");
         assert!(changed.enabled);
         assert_eq!(changed.target, "reject");
+        assert_eq!(changed.remote_id, None);
         assert_eq!(changed.name, "keep");
         assert_eq!(changed.priority, 17);
         assert_eq!(find("A", "b.test").priority, 0);
@@ -1545,6 +1610,7 @@ mod tests {
     #[test]
     fn merge_skips_duplicates() {
         let mut existing = vec![RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: String::new(),
@@ -1585,6 +1651,7 @@ mod tests {
     #[test]
     fn format_clash_line_variants() {
         let domain = RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: String::new(),
@@ -1596,6 +1663,7 @@ mod tests {
         };
         assert_eq!(format_rule_clash_line(&domain), "GEOIP,CN,DIRECT");
         let fin = RoutingRule {
+            remote_id: None,
             source: String::new(),
             name: String::new(),
             group: String::new(),
@@ -1612,6 +1680,7 @@ mod tests {
     fn export_roundtrip_clash() {
         let rules = vec![
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
@@ -1622,6 +1691,7 @@ mod tests {
                 priority: 0,
             },
             RoutingRule {
+                remote_id: None,
                 source: String::new(),
                 name: String::new(),
                 group: String::new(),
