@@ -246,7 +246,7 @@ fn take_exit_state(exited_owner: Option<u32>) -> Option<TunExitState> {
     // A normal desktop launch can read the recovery record but cannot
     // change privileged routes. Preserve it for the elevated recovery rather
     // than deleting the only snapshot after permission-denied commands.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !unix_is_root() {
         tracing::warn!(
             "TUN route recovery requires administrator privileges; recovery record retained"
@@ -578,15 +578,62 @@ impl TunProxy {
         stats: super::ProxyStats,
         mtu: u16,
     ) -> Result<Self> {
+        Self::start_with_device(outbound, fakeip, router, stats, mtu, None)
+    }
+
+    /// Start TUN from an Android `VpnService` file descriptor.
+    ///
+    /// The Java VPN builder owns addresses and routes. The descriptor is closed
+    /// when the TUN proxy stops.
+    #[cfg(target_os = "android")]
+    pub fn start_from_fd(
+        fd: std::os::fd::RawFd,
+        outbound: SharedOutbound,
+        fakeip: Option<Arc<FakeIpPool>>,
+        router: Option<Arc<Router>>,
+        stats: super::ProxyStats,
+        mtu: u16,
+    ) -> Result<Self> {
+        anyhow::ensure!(fd >= 0, "VPN file descriptor is invalid");
+        match Self::start_with_device(outbound, fakeip, router, stats, mtu, Some(fd)) {
+            Ok(tun) => Ok(tun),
+            Err(error) => {
+                // `create_as_async` takes the descriptor as soon as the Android
+                // device is constructed. Validation failures before that still
+                // leave the fd with the caller.
+                if mtu::validate(mtu).is_err() {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn start_with_device(
+        outbound: SharedOutbound,
+        fakeip: Option<Arc<FakeIpPool>>,
+        router: Option<Arc<Router>>,
+        stats: super::ProxyStats,
+        mtu: u16,
+        raw_fd: Option<i32>,
+    ) -> Result<Self> {
         mtu::validate(mtu)?;
+        #[cfg(not(target_os = "android"))]
         validate_tun_environment()?;
+        #[cfg(target_os = "android")]
+        anyhow::ensure!(
+            raw_fd.is_some(),
+            "Android TUN requires a VpnService file descriptor"
+        );
 
         let mut tun_config = tun::Configuration::default();
         // Linux/Windows: request a fixed app-specific name so we never collide
         // with OpenVPN/etc. macOS only accepts `utunN`, and a fixed N fails when
         // that unit is already taken (common: system VPN / iCloud already hold
         // utun0–utun3). Leave the name unset so the kernel assigns a free unit.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         tun_config.tun_name(default_tun_name());
         tun_config
             .address(TUN_IPV4)
@@ -600,12 +647,22 @@ impl TunProxy {
             p_cfg.ensure_root_privileges(true);
         });
 
+        #[cfg(target_os = "android")]
+        {
+            tun_config.raw_fd(raw_fd.expect("checked above"));
+            tun_config.close_fd_on_drop(true);
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = raw_fd;
+
         let tun_dev =
             tun::create_as_async(&tun_config).with_context(tun_creation_failure_message)?;
 
         let tun_name = tun_dev
             .tun_name()
-            .unwrap_or_else(|_| default_tun_name().to_string());
+            .ok()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| default_tun_name().to_string());
 
         tracing::info!(
             "TUN device created: {} ({}, MTU {}, TCP MSS {})",
@@ -627,6 +684,10 @@ impl TunProxy {
 
         // Assign the IPv6 ULA address (tun crate configures IPv4 only).
         // Non-fatal: failure leaves TUN in IPv4-only mode.
+        // Android VpnService assigns the ULA when the tunnel is established.
+        #[cfg(target_os = "android")]
+        let ipv6_gateway = Some(TUN_GATEWAY_V6);
+        #[cfg(not(target_os = "android"))]
         let ipv6_gateway = configure_tun_ipv6(&tun_name);
 
         let mut ipstack_config = IpStackConfig::default();
@@ -1243,10 +1304,35 @@ fn default_tun_name() -> &'static str {
     {
         "utun"
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "android")]
+    {
+        "vpn"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     {
         "sockrocket-tun"
     }
+}
+
+/// Addresses the Android `VpnService` must assign so they match the userspace stack.
+pub fn android_tun_ipv4() -> Ipv4Addr {
+    TUN_IPV4
+}
+
+pub fn android_tun_gateway() -> Ipv4Addr {
+    TUN_GATEWAY
+}
+
+pub fn android_tun_ipv6() -> Ipv6Addr {
+    TUN_IPV6
+}
+
+pub fn android_tun_gateway_v6() -> Ipv6Addr {
+    TUN_GATEWAY_V6
+}
+
+pub fn android_tun_prefix_v6() -> u8 {
+    TUN_PREFIX_V6
 }
 
 // ─── Cross-platform route setup ───
@@ -1309,6 +1395,9 @@ fn add_bypass_route(ip: &Ipv4Addr, gateway: &Ipv4Addr) {
         &["-n", "add", "-host", &ip.to_string(), &gateway.to_string()],
     );
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn add_bypass_route(_ip: &Ipv4Addr, _gateway: &Ipv4Addr) {}
 
 // ─── IPv6 device configuration and bypass routes ───
 
@@ -1387,60 +1476,63 @@ fn configure_tun_ipv6(tun_name: &str) -> Option<Ipv6Addr> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = tun_name;
-        return None;
+        None
     }
 
-    #[cfg(target_os = "linux")]
-    let result = enable_linux_tun_ipv6(tun_name)
-        .and_then(|_| run_cmd_strs("ip", &linux_v6_addr_args(tun_name)));
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        #[cfg(target_os = "linux")]
+        let result = enable_linux_tun_ipv6(tun_name)
+            .and_then(|_| run_cmd_strs("ip", &linux_v6_addr_args(tun_name)));
 
-    #[cfg(target_os = "macos")]
-    let result = run_cmd_strs("ifconfig", &macos_v6_addr_args(tun_name));
+        #[cfg(target_os = "macos")]
+        let result = run_cmd_strs("ifconfig", &macos_v6_addr_args(tun_name));
 
-    #[cfg(target_os = "windows")]
-    let result = {
-        // The WinTun adapter may take a moment to become configurable.
-        let args = windows_v6_addr_args(tun_name);
-        let mut last_err = None;
-        let mut ok = false;
-        for attempt in 0..3 {
-            match run_cmd_strs("netsh", &args) {
-                Ok(_) => {
-                    ok = true;
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 2 {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
+        #[cfg(target_os = "windows")]
+        let result = {
+            // The WinTun adapter may take a moment to become configurable.
+            let args = windows_v6_addr_args(tun_name);
+            let mut last_err = None;
+            let mut ok = false;
+            for attempt in 0..3 {
+                match run_cmd_strs("netsh", &args) {
+                    Ok(_) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
                     }
                 }
             }
-        }
-        if ok {
-            Ok(String::new())
-        } else {
-            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("netsh failed")))
-        }
-    };
+            if ok {
+                Ok(String::new())
+            } else {
+                Err(last_err.unwrap_or_else(|| anyhow::anyhow!("netsh failed")))
+            }
+        };
 
-    match result {
-        Ok(_) => {
-            tracing::info!(
-                "TUN device {} IPv6 address: {}/{}",
-                tun_name,
-                TUN_IPV6,
-                TUN_PREFIX_V6
-            );
-            Some(TUN_GATEWAY_V6)
-        }
-        Err(e) => {
-            tracing::warn!(
-                "IPv6 address setup on TUN device {} failed: {:#}. Continuing in IPv4-only mode.",
-                tun_name,
-                e
-            );
-            None
+        match result {
+            Ok(_) => {
+                tracing::info!(
+                    "TUN device {} IPv6 address: {}/{}",
+                    tun_name,
+                    TUN_IPV6,
+                    TUN_PREFIX_V6
+                );
+                Some(TUN_GATEWAY_V6)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "IPv6 address setup on TUN device {} failed: {:#}. Continuing in IPv4-only mode.",
+                    tun_name,
+                    e
+                );
+                None
+            }
         }
     }
 }
@@ -1479,6 +1571,9 @@ fn add_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) {
 fn remove_bypass_route_v6(ip: &Ipv6Addr, _gateway: &Ipv6Addr, _iface: &str) {
     let _ = run_cmd_strs("route", &macos_v6_bypass_del_args(ip));
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn add_bypass_route_v6(_ip: &Ipv6Addr, _gateway: &Ipv6Addr, _iface: &str) {}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn remove_bypass_route_v6(_ip: &Ipv6Addr, _gateway: &Ipv6Addr, _iface: &str) {}
@@ -1584,80 +1679,97 @@ pub fn setup_tun_routes(
     route_info: &TunRouteInfo,
     proxy_server_ips: &[IpAddr],
 ) -> Result<TunRouteGuard> {
-    let _lock = route_journal_path()
-        .as_ref()
-        .map(|path| crate::managed_proxy::journal_lock(path))
-        .transpose()?;
-    // Combine proxy server IPs and DNS server IPs for loop avoidance.
-    let (mut bypass_ips, mut bypass_ips_v6) = split_by_family(proxy_server_ips);
-    for &ip in DNS_BYPASS_IPS {
-        if !bypass_ips.contains(&ip) {
-            bypass_ips.push(ip);
+    #[cfg(target_os = "android")]
+    {
+        let _ = (route_info, proxy_server_ips);
+        super::outbound_bind::set_vpn_protect_active(true);
+        return Ok(TunRouteGuard {
+            scoped_default_v4: false,
+            orig_gateway: Ipv4Addr::UNSPECIFIED,
+            orig_iface: String::new(),
+            bypass_ips: Vec::new(),
+            v6: None,
+            restored: AtomicBool::new(false),
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _lock = route_journal_path()
+            .as_ref()
+            .map(|path| crate::managed_proxy::journal_lock(path))
+            .transpose()?;
+        // Combine proxy server IPs and DNS server IPs for loop avoidance.
+        let (mut bypass_ips, mut bypass_ips_v6) = split_by_family(proxy_server_ips);
+        for &ip in DNS_BYPASS_IPS {
+            if !bypass_ips.contains(&ip) {
+                bypass_ips.push(ip);
+            }
         }
-    }
-    for &ip in DNS_BYPASS_IPS_V6 {
-        if !bypass_ips_v6.contains(&ip) {
-            bypass_ips_v6.push(ip);
+        for &ip in DNS_BYPASS_IPS_V6 {
+            if !bypass_ips_v6.contains(&ip) {
+                bypass_ips_v6.push(ip);
+            }
         }
+
+        let (orig_gateway, orig_iface) =
+            get_default_gateway().context("Failed to get default gateway")?;
+
+        tracing::info!(
+            "Original default route: {} via {}",
+            orig_gateway,
+            orig_iface
+        );
+
+        // Bind sockrocket's own outbound sockets to the physical interface so that
+        // direct-routed connections don't follow the TUN default route straight
+        // back into the TUN (infinite session loop). Must be active before the
+        // routes below are changed.
+        anyhow::ensure!(
+            orig_gateway != TUN_GATEWAY
+                && !orig_iface.starts_with("utun")
+                && !orig_iface.starts_with("sockrocket-tun"),
+            "Another TUN already owns the default route; stop that VPN before enabling Sockrocket TUN"
+        );
+        install_outbound_bind(&orig_iface)?;
+        // Register rollback BEFORE the first route mutation, including partial setup.
+        save_tun_exit_state(orig_gateway, &orig_iface, &bypass_ips, None);
+        #[cfg(target_os = "linux")]
+        let setup = setup_routes_linux(route_info, &bypass_ips, &orig_gateway, &orig_iface);
+        #[cfg(target_os = "macos")]
+        let setup = setup_routes_macos(route_info, &bypass_ips, &orig_gateway, &orig_iface);
+        #[cfg(target_os = "windows")]
+        let setup = setup_routes_windows(route_info, &bypass_ips, &orig_gateway, &orig_iface);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let setup: Result<()> = anyhow::bail!("Platform TUN routing unsupported");
+        if let Err(error) = setup {
+            emergency_restore_routes_unlocked();
+            return Err(error);
+        }
+
+        tracing::info!("Default route set to TUN device {}", route_info.tun_name);
+
+        // IPv6 half — never fails the whole setup.
+        let v6_state = setup_tun_routes_v6(route_info, &bypass_ips_v6);
+
+        // Save state globally so emergency_restore_routes() can recover even
+        // if the TunRouteGuard is never properly dropped (e.g., process killed).
+        save_tun_exit_state(orig_gateway, &orig_iface, &bypass_ips, v6_state.clone());
+
+        let scoped_default_v4 = tun_exit_state()
+            .lock()
+            .ok()
+            .and_then(|state| state.as_ref().map(|state| state.scoped_default_v4))
+            .unwrap_or(false);
+        Ok(TunRouteGuard {
+            scoped_default_v4,
+            orig_gateway,
+            orig_iface,
+            bypass_ips,
+            v6: v6_state,
+            restored: AtomicBool::new(false),
+        })
     }
-
-    let (orig_gateway, orig_iface) =
-        get_default_gateway().context("Failed to get default gateway")?;
-
-    tracing::info!(
-        "Original default route: {} via {}",
-        orig_gateway,
-        orig_iface
-    );
-
-    // Bind sockrocket's own outbound sockets to the physical interface so that
-    // direct-routed connections don't follow the TUN default route straight
-    // back into the TUN (infinite session loop). Must be active before the
-    // routes below are changed.
-    anyhow::ensure!(
-        orig_gateway != TUN_GATEWAY
-            && !orig_iface.starts_with("utun")
-            && !orig_iface.starts_with("sockrocket-tun"),
-        "Another TUN already owns the default route; stop that VPN before enabling Sockrocket TUN"
-    );
-    install_outbound_bind(&orig_iface)?;
-    // Register rollback BEFORE the first route mutation, including partial setup.
-    save_tun_exit_state(orig_gateway, &orig_iface, &bypass_ips, None);
-    #[cfg(target_os = "linux")]
-    let setup = setup_routes_linux(route_info, &bypass_ips, &orig_gateway, &orig_iface);
-    #[cfg(target_os = "macos")]
-    let setup = setup_routes_macos(route_info, &bypass_ips, &orig_gateway, &orig_iface);
-    #[cfg(target_os = "windows")]
-    let setup = setup_routes_windows(route_info, &bypass_ips, &orig_gateway, &orig_iface);
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    let setup: Result<()> = anyhow::bail!("Platform TUN routing unsupported");
-    if let Err(error) = setup {
-        emergency_restore_routes_unlocked();
-        return Err(error);
-    }
-
-    tracing::info!("Default route set to TUN device {}", route_info.tun_name);
-
-    // IPv6 half — never fails the whole setup.
-    let v6_state = setup_tun_routes_v6(route_info, &bypass_ips_v6);
-
-    // Save state globally so emergency_restore_routes() can recover even
-    // if the TunRouteGuard is never properly dropped (e.g., process killed).
-    save_tun_exit_state(orig_gateway, &orig_iface, &bypass_ips, v6_state.clone());
-
-    let scoped_default_v4 = tun_exit_state()
-        .lock()
-        .ok()
-        .and_then(|state| state.as_ref().map(|state| state.scoped_default_v4))
-        .unwrap_or(false);
-    Ok(TunRouteGuard {
-        scoped_default_v4,
-        orig_gateway,
-        orig_iface,
-        bypass_ips,
-        v6: v6_state,
-        restored: AtomicBool::new(false),
-    })
 }
 
 /// Activate outbound-socket binding to the physical interface for the
@@ -1850,6 +1962,9 @@ impl TunRouteGuard {
 
         #[cfg(target_os = "windows")]
         self.restore_windows();
+
+        #[cfg(target_os = "android")]
+        super::outbound_bind::set_vpn_protect_active(false);
 
         // Clear global state so emergency_restore_routes() is a no-op
         clear_tun_exit_state();
@@ -3012,7 +3127,8 @@ pub fn tun_supported() -> bool {
     cfg!(any(
         target_os = "linux",
         target_os = "macos",
-        target_os = "windows"
+        target_os = "windows",
+        target_os = "android"
     ))
 }
 
@@ -3030,7 +3146,16 @@ pub fn tun_requirements() -> &'static str {
     {
         "Requires Administrator privileges"
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        "Requires Android VPN permission"
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         "TUN mode is not supported on this platform"
     }
@@ -3157,7 +3282,17 @@ fn current_privilege_status() -> PrivilegeStatus {
         };
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        PrivilegeStatus::Privileged
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         PrivilegeStatus::Unknown
     }

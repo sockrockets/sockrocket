@@ -3,6 +3,7 @@ members = [
     "crates/sockrocket-core",
     "crates/sockrocket-gui",
     "crates/sockrocket-cli",
+    "crates/sockrocket-android",
 ]
 exclude = ["vendor/ipstack", "vendor/tokio-wireguard"]
 resolver = "2"

@@ -63,6 +63,7 @@ pub use proxy::factory::{create_outbound, create_outbound_unwarmed};
 pub use proxy::health::{HealthCheckSetup, HealthEvent, HealthMonitor, OutboundFactory};
 pub use proxy::http::HttpProxyServer;
 pub use proxy::hysteria2::Hysteria2Outbound;
+pub use proxy::outbound_bind::{set_socket_protector, set_vpn_protect_active, vpn_protect_active};
 pub use proxy::relay::relay_bidirectional;
 pub use proxy::routing::RoutingOutbound;
 pub use proxy::service::ProxyService;
@@ -75,9 +76,10 @@ pub use proxy::ss::SsOutbound;
 pub use proxy::trojan::TrojanOutbound;
 pub use proxy::tuic::TuicOutbound;
 pub use proxy::tun::{
-    TunProxy, TunRouteGuard, TunRouteInfo, emergency_restore_routes, ensure_wintun_dll,
-    resolve_to_ips, resolve_to_ipv4, set_route_journal_path, setup_tun_routes, tun_privileged,
-    tun_requirements, tun_supported, update_tun_bypass_ips, wintun_dll_available,
+    TunProxy, TunRouteGuard, TunRouteInfo, android_tun_gateway, android_tun_gateway_v6,
+    android_tun_ipv4, android_tun_ipv6, android_tun_prefix_v6, emergency_restore_routes,
+    ensure_wintun_dll, resolve_to_ips, resolve_to_ipv4, set_route_journal_path, setup_tun_routes,
+    tun_privileged, tun_requirements, tun_supported, update_tun_bypass_ips, wintun_dll_available,
 };
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use proxy::tun::{relaunch_elevated, relaunch_elevated_and_exit};
