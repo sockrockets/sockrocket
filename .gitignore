@@ -19,3 +19,12 @@
 
 # Private automatic network measurements.
 tun-mtu.json
+
+# Android packaging outputs and machine-local SDK paths.
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
+/android/.idea/
+/android/*.iml

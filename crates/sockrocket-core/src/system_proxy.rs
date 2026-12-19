@@ -1,4 +1,6 @@
-use anyhow::{Context, Result, bail};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use anyhow::Context;
+use anyhow::{Result, bail};
 
 pub const DEFAULT_BYPASS: &str = "localhost,127.0.0.1,::1";
 
@@ -28,6 +30,7 @@ impl SystemProxyConfig {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl From<sysproxy::Sysproxy> for SystemProxyConfig {
     fn from(value: sysproxy::Sysproxy) -> Self {
         Self {
@@ -40,11 +43,23 @@ impl From<sysproxy::Sysproxy> for SystemProxyConfig {
 }
 
 pub fn system_proxy_supported() -> bool {
-    sysproxy::Sysproxy::is_support()
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        sysproxy::Sysproxy::is_support()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
 }
 
 pub fn get_system_proxy() -> Result<SystemProxyConfig> {
     ensure_supported()?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        return Ok(SystemProxyConfig::disabled());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     match sysproxy::Sysproxy::get_system_proxy() {
         Ok(proxy) => Ok(proxy.into()),
         Err(sysproxy::Error::ParseStr) => {
@@ -108,6 +123,15 @@ pub fn set_system_proxy_with_bypass(host: &str, port: u16, bypass: &str) -> Resu
     #[cfg(target_os = "windows")]
     let host = windows::bracket_ipv6_host(host);
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (host, port, bypass);
+        return Err(anyhow::anyhow!(
+            "system proxy is not supported on this platform"
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let proxy = sysproxy::Sysproxy {
         enable: true,
         host: host.to_string(),
@@ -120,36 +144,49 @@ pub fn set_system_proxy_with_bypass(host: &str, port: u16, bypass: &str) -> Resu
     // (handled in get_system_proxy above), never from setting it. Errors
     // here are registry write failures, so only permission-related ones get
     // the Administrator hint.
-    proxy.set_system_proxy().map_err(|e| {
-        let msg = format!("{}", e);
-        if msg.contains("denied") || msg.contains("permission") || msg.contains("access") {
-            anyhow::anyhow!(
-                "failed to set system proxy ({}:{}) — {}\nTry running as Administrator.",
-                host,
-                port,
-                e
-            )
-        } else {
-            anyhow::anyhow!("failed to set system proxy ({}:{}) — {}", host, port, e)
-        }
-    })
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        proxy.set_system_proxy().map_err(|e| {
+            let msg = format!("{}", e);
+            if msg.contains("denied") || msg.contains("permission") || msg.contains("access") {
+                anyhow::anyhow!(
+                    "failed to set system proxy ({}:{}) — {}\nTry running as Administrator.",
+                    host,
+                    port,
+                    e
+                )
+            } else {
+                anyhow::anyhow!("failed to set system proxy ({}:{}) — {}", host, port, e)
+            }
+        })
+    }
 }
 
 pub fn clear_system_proxy() -> Result<()> {
     ensure_supported()?;
 
-    sysproxy::Sysproxy {
-        enable: false,
-        host: String::new(),
-        port: 0,
-        bypass: String::new(),
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        return Err(anyhow::anyhow!(
+            "system proxy is not supported on this platform"
+        ));
     }
-    .set_system_proxy()
-    .context("failed to clear system proxy")?;
-    if let Err(error) = flush_system_dns_cache() {
-        tracing::warn!("DNS cache invalidation after clearing system proxy failed: {error}");
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        sysproxy::Sysproxy {
+            enable: false,
+            host: String::new(),
+            port: 0,
+            bypass: String::new(),
+        }
+        .set_system_proxy()
+        .context("failed to clear system proxy")?;
+        if let Err(error) = flush_system_dns_cache() {
+            tracing::warn!("DNS cache invalidation after clearing system proxy failed: {error}");
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Invalidate OS answers after restoring physical routing. Commands are bounded
@@ -378,6 +415,7 @@ mod tests {
         assert!(DEFAULT_BYPASS.contains("::1"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]
     fn sysproxy_conversion_preserves_fields() {
         let raw = sysproxy::Sysproxy {

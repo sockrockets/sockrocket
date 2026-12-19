@@ -54,6 +54,7 @@ pub fn outbound_bind() -> Option<OutboundBind> {
 /// Apply the active binding to a `tokio::net::TcpSocket` before connect.
 /// No-op when TUN is not active.
 pub fn apply_to_tcp_socket(socket: &tokio::net::TcpSocket, is_v6: bool) -> std::io::Result<()> {
+    protect_socket(socket)?;
     let Some(bind) = outbound_bind() else {
         return Ok(());
     };
@@ -62,6 +63,7 @@ pub fn apply_to_tcp_socket(socket: &tokio::net::TcpSocket, is_v6: bool) -> std::
 
 /// Apply the same physical-interface protection to UDP (DNS and datagrams).
 pub fn apply_to_udp_socket(socket: &tokio::net::UdpSocket, is_v6: bool) -> std::io::Result<()> {
+    protect_socket(socket)?;
     let Some(bind) = outbound_bind() else {
         return Ok(());
     };
@@ -69,10 +71,56 @@ pub fn apply_to_udp_socket(socket: &tokio::net::UdpSocket, is_v6: bool) -> std::
 }
 
 pub fn apply_to_std_udp_socket(socket: &std::net::UdpSocket, is_v6: bool) -> std::io::Result<()> {
+    protect_socket(socket)?;
     let Some(bind) = outbound_bind() else {
         return Ok(());
     };
     apply(socket, &bind, is_v6)
+}
+
+type SocketProtector = std::sync::Arc<dyn Fn(i32) -> std::io::Result<()> + Send + Sync>;
+
+static SOCKET_PROTECTOR: RwLock<Option<SocketProtector>> = RwLock::new(None);
+static VPN_PROTECT_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Register the Android `VpnService.protect` callback. Desktop platforms ignore it.
+pub fn set_socket_protector(protector: Option<SocketProtector>) {
+    if let Ok(mut guard) = SOCKET_PROTECTOR.write() {
+        *guard = protector;
+    }
+}
+
+/// Mark whether outbound sockets must be excluded from the Android VPN tunnel.
+pub fn set_vpn_protect_active(active: bool) {
+    VPN_PROTECT_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn vpn_protect_active() -> bool {
+    VPN_PROTECT_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+fn protect_socket<S: std::os::fd::AsRawFd>(socket: &S) -> std::io::Result<()> {
+    protect_fd(socket.as_raw_fd())
+}
+
+#[cfg(not(unix))]
+fn protect_socket<S>(_socket: &S) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn protect_fd(fd: i32) -> std::io::Result<()> {
+    if !vpn_protect_active() {
+        return Ok(());
+    }
+    let protector = SOCKET_PROTECTOR.read().ok().and_then(|guard| guard.clone());
+    let Some(protector) = protector else {
+        return Err(std::io::Error::other(
+            "Android VPN socket protector is not registered",
+        ));
+    };
+    protector(fd)
 }
 
 #[cfg(windows)]
@@ -366,6 +414,14 @@ fn interface_index_windows(if_name: &str, if_ip: Option<std::net::Ipv4Addr>) -> 
 mod tests {
     use super::*;
 
+    static PROTECT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn protect_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        PROTECT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn bind_state_roundtrip() {
         clear_outbound_bind();
@@ -384,9 +440,47 @@ mod tests {
 
     #[test]
     fn apply_is_noop_when_unset() {
+        let _guard = protect_test_guard();
         clear_outbound_bind();
+        set_vpn_protect_active(false);
+        set_socket_protector(None);
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         assert!(apply_to_tcp_socket(&socket, false).is_ok());
+    }
+
+    #[test]
+    fn vpn_protect_requires_registered_callback() {
+        let _guard = protect_test_guard();
+        set_vpn_protect_active(true);
+        set_socket_protector(None);
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let error = apply_to_tcp_socket(&socket, false).unwrap_err();
+        assert!(error.to_string().contains("protector"));
+        set_vpn_protect_active(false);
+    }
+
+    #[test]
+    fn vpn_protect_invokes_callback() {
+        let _guard = protect_test_guard();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(-1));
+        let seen_clone = seen.clone();
+        set_socket_protector(Some(std::sync::Arc::new(move |fd| {
+            seen_clone.store(fd, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })));
+        set_vpn_protect_active(true);
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        apply_to_tcp_socket(&socket, false).expect("protect");
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                socket.as_raw_fd()
+            );
+        }
+        set_vpn_protect_active(false);
+        set_socket_protector(None);
     }
 
     #[cfg(windows)]
