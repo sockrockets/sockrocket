@@ -29,7 +29,7 @@ jobs:
       - name: Check tag against Cargo.toml and merlin/version
         run: |
           TAG="${GITHUB_REF_NAME#v}"
-          CARGO_VER=$(grep -m1 -E '^version\s*=' Cargo.toml | sed -E 's/^version\s*=\s*"([^"]+)".*/\1/')
+          CARGO_VER=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -1)
           MERLIN_VER=$(tr -d '[:space:]' < merlin/version)
           echo "tag=${TAG}  cargo=${CARGO_VER}  merlin=${MERLIN_VER}"
           if [ -z "$CARGO_VER" ]; then

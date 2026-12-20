@@ -131,7 +131,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          VERSION=$(grep -m1 -E '^version\s*=' Cargo.toml | sed -E 's/^version\s*=\s*"([^"]+)".*/\1/')
+          VERSION=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -1)
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not parse version from root Cargo.toml"
+            exit 1
+          fi
+          echo "Packaging Sockrocket $VERSION"
           cp "target/${{ matrix.target }}/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_out }}"
           test -s "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}"
           if [ "${{ runner.os }}" = "macOS" ]; then
