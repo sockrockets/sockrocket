@@ -31,6 +31,7 @@ Readable pages on the marketing site (not raw GitHub Markdown):
 | Document | Description |
 |----------|-------------|
 | [Development](./development.md) | Layout and contributing |
+| [Android](./android.md) | GPUI CE client, VpnService TUN, APK build |
 | [Merlin local build](./merlin-local-build.md) | ARM64 compiler/linker separation, allocator verification and build provenance |
 | [Privacy](./privacy-protection.md) | Local data, commit identity, and what not to share |
 | [Architecture](./architecture.md) | Modules and data flow |

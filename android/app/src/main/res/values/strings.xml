@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sockrocket</string>
+    <string name="vpn_channel">VPN</string>
+    <string name="vpn_running">VPN 服务运行中</string>
+    <string name="vpn_disconnect">断开连接</string>
+    <string name="search_title">搜索节点</string>
+    <string name="search_hint">输入节点名称或协议，如香港、HY2</string>
+    <string name="search_action">搜索</string>
+    <string name="search_clear">清空</string>
+    <string name="import_title">输入订阅或节点</string>
+    <string name="import_hint">输入订阅网址、节点链接或配置文本。多个节点请分行输入。</string>
+    <string name="import_action">导入</string>
+</resources>
