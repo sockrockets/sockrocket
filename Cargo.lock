@@ -7696,11 +7696,11 @@ dependencies = [
  "gpui_ce_mobile",
  "jni 0.21.1",
  "log 0.4.29",
- "ndk-context",
  "serde_yaml",
  "sockrocket-core",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

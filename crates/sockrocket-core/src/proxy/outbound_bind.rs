@@ -110,6 +110,7 @@ fn protect_socket<S>(_socket: &S) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn protect_fd(fd: i32) -> std::io::Result<()> {
     if !vpn_protect_active() {
         return Ok(());
@@ -449,19 +450,25 @@ mod tests {
     }
 
     #[test]
-    fn vpn_protect_requires_registered_callback() {
+    fn vpn_protect_without_registered_callback() {
         let _guard = protect_test_guard();
-        set_vpn_protect_active(true);
-        set_socket_protector(None);
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        let error = apply_to_tcp_socket(&socket, false).unwrap_err();
-        assert!(error.to_string().contains("protector"));
+        set_socket_protector(None);
+        set_vpn_protect_active(true);
+        let result = protect_socket(&socket);
         set_vpn_protect_active(false);
+
+        #[cfg(unix)]
+        assert!(result.unwrap_err().to_string().contains("protector"));
+        // Windows sockets are not Unix file descriptors for VpnService.protect.
+        #[cfg(not(unix))]
+        result.expect("non-Unix sockets must bypass Android protection");
     }
 
     #[test]
-    fn vpn_protect_invokes_callback() {
+    fn vpn_protect_only_passes_unix_descriptors_to_callback() {
         let _guard = protect_test_guard();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(-1));
         let seen_clone = seen.clone();
         set_socket_protector(Some(std::sync::Arc::new(move |fd| {
@@ -469,8 +476,11 @@ mod tests {
             Ok(())
         })));
         set_vpn_protect_active(true);
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        apply_to_tcp_socket(&socket, false).expect("protect");
+        let result = protect_socket(&socket);
+        set_vpn_protect_active(false);
+        set_socket_protector(None);
+
+        result.expect("protect");
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -479,8 +489,8 @@ mod tests {
                 socket.as_raw_fd()
             );
         }
-        set_vpn_protect_active(false);
-        set_socket_protector(None);
+        #[cfg(not(unix))]
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), -1);
     }
 
     #[cfg(windows)]

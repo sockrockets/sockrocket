@@ -1,5 +1,9 @@
 //! Android client: GPUI CE mobile UI plus VpnService TUN.
 
+mod catalog;
+#[cfg(any(target_os = "android", test))]
+mod presentation;
+mod probe;
 pub mod runtime;
 
 #[cfg(target_os = "android")]
@@ -11,11 +15,9 @@ mod vpn;
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
     gpui_mobile::init_logger();
-    let data_dir = app
-        .internal_data_path()
-        .unwrap_or_else(|| std::path::PathBuf::from("/data/local/tmp/sockrocket"));
-    let _ = std::fs::create_dir_all(&data_dir);
-    runtime::init_paths(data_dir);
+    if let Some(dir) = app.internal_data_path() {
+        runtime::init_paths(dir);
+    }
     vpn::install_protector();
 
     gpui_mobile::android::jni::run_native_activity(app, |cx| {
