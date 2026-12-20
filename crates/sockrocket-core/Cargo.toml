@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# Keep full desktop proxy integration out of standalone router builds.
+desktop-system-proxy = []
 # Forward tracing events to an externally installed log logger in library applications.
 default = ["log-fallback"]
 log-fallback = ["quinn/log"]

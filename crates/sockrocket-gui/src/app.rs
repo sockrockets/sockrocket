@@ -2,9 +2,12 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{Icon, Sizable as _, Size as ComponentSize};
+use sockrocket_gui::desktop_connection::Listeners;
+use sockrocket_gui::i18n::t;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+mod connection;
+pub(crate) use connection::finish_system_proxy_changes;
 
 use crate::log_buffer::SharedLogBuffer;
 use crate::theme::*;
@@ -46,12 +49,12 @@ use sockrocket_core::{
     DEFAULT_SHARE_PORT, HealthCheckSetup, HealthEvent, Outbound, ProbeResult, ProxyMode,
     ProxyService, Router, RoutingOutbound, ShareServer, SharedOutbound, SharedShareState,
     SubscriptionFormat, SwappableOutbound, TunProxy, assign_group_outlet, config_content_hash,
-    create_outbound, dedup_nodes, fallback_pick, fetch_subscription_with, format_rule_clash_line,
-    format_rules_export, generate_token, get_system_proxy as get_os_proxy, local_lan_ip,
-    make_typed_rule, merge_batch_rules, new_shared_state, node_fingerprint, normalize_node_names,
-    parse_batch_rules_in_group, parse_proxy_uri, resolve_members, resolve_to_ips, rule_scene_by_id,
-    same_rule_group, setup_tun_routes, start_share_server, system_proxy_supported,
-    uniquify_node_names, url_test_pick,
+    create_outbound, dedup_nodes, fallback_pick, format_rule_clash_line, format_rules_export,
+    generate_token, get_system_proxy as get_os_proxy, local_lan_ip, make_typed_rule,
+    merge_batch_rules, new_shared_state, node_fingerprint, normalize_node_names,
+    parse_batch_rules_in_group, resolve_members, resolve_to_ips, rule_scene_by_id, same_rule_group,
+    setup_tun_routes, start_share_server, system_proxy_supported, uniquify_node_names,
+    url_test_pick,
 };
 use sockrocket_gui::desktop_rules::{conflicting_final_groups, conflicting_rule};
 
@@ -67,6 +70,18 @@ pub struct AppState {
 
     // Proxy state
     pub(crate) proxy_running: bool,
+    pub(crate) proxy_verified: bool,
+    pub(crate) proxy_verifying: bool,
+    pub(crate) live_listeners: Option<Listeners>,
+    pub(crate) proxy_stopping: bool,
+    reconnect_pending: bool,
+    validation_revision: u64,
+    pub(crate) auto_system_proxy: bool,
+    pub(crate) resume_on_launch: bool,
+    pub(crate) system_proxy_pending: bool,
+    tun_requested: bool,
+    pub(crate) elevation_pending: bool,
+    pub(crate) lan_qr_visible: bool,
     pub(crate) proxy_status: String,
     pub(crate) proxy_validation_status: String,
     pub(crate) proxy_session_id: u64,
@@ -90,7 +105,8 @@ pub struct AppState {
     pub(crate) settings_status: String,
     persistence_error: Option<String>,
     /// When false, exit must not replace an unreadable config with defaults.
-    persist_on_exit: bool,
+    pub(crate) persist_on_exit: bool,
+    pub(crate) local_import_pending: bool,
     /// Direct download URL from the last successful update check (if any).
     pub(crate) update_download_url: Option<String>,
     pub(crate) rules_status: String,
@@ -130,9 +146,9 @@ pub struct AppState {
 
     // Proxy shutdown
     pub(crate) proxy_stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    proxy_health_tx: Option<tokio::sync::mpsc::UnboundedSender<HealthCheckSetup>>,
+    proxy_health_tx: Option<tokio::sync::mpsc::UnboundedSender<Option<HealthCheckSetup>>>,
     /// Cancels in-flight proxy reachability validation immediately on disconnect.
-    pub(crate) proxy_validation_cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    validation_task: Option<tokio::task::AbortHandle>,
     /// Swappable layer in front of the active outbound: health-check failover
     /// and config hot-reload swap the inner connector without rebinding ports.
     pub(crate) proxy_swappable: Option<std::sync::Arc<SwappableOutbound>>,
@@ -159,7 +175,7 @@ pub struct AppState {
     /// Guards against a second start_tun() call racing during the 15 s startup.
     pub(crate) tun_starting: bool,
     pub(crate) tun_status: String,
-    pub(crate) tun_stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    tun_stop_tx: Option<tokio::sync::watch::Sender<()>>,
 
     // Rules management
     pub(crate) rules: Vec<RoutingRule>,
@@ -217,6 +233,7 @@ pub struct AppState {
 
     // Nodes currently being latency-tested
     pub(crate) latency_testing: std::collections::HashSet<usize>,
+    probe_generation: u64,
     // Nodes whose most recent latency test completed with a failure
     pub(crate) latency_failed: std::collections::HashSet<usize>,
     // Failure category of each failed probe — drives the "Unreachable" reason
@@ -274,6 +291,8 @@ pub struct AppState {
 
     // LAN subscription share server
     pub(crate) lan_share_on: bool,
+    lan_share_starting: bool,
+    pub(crate) lan_share_scope: std::collections::HashSet<(String, String)>,
     pub(crate) lan_share_token: String,
     pub(crate) lan_share_port_input: Entity<InputState>,
     pub(crate) lan_share_format: SubscriptionFormat,
@@ -336,6 +355,8 @@ pub(crate) enum ConnFilter {
     All,
     Socks5,
     Http,
+    Tun,
+    Active,
 }
 
 impl ConnFilter {
@@ -344,6 +365,8 @@ impl ConnFilter {
             ConnFilter::All => "All",
             ConnFilter::Socks5 => "SOCKS5",
             ConnFilter::Http => "HTTP",
+            ConnFilter::Tun => "TUN",
+            ConnFilter::Active => "Active",
         }
     }
 
@@ -352,6 +375,8 @@ impl ConnFilter {
             ConnFilter::All => true,
             ConnFilter::Socks5 => proto.eq_ignore_ascii_case("socks5"),
             ConnFilter::Http => proto.eq_ignore_ascii_case("http"),
+            ConnFilter::Tun => proto.starts_with("TUN "),
+            ConnFilter::Active => true,
         }
     }
 }
@@ -412,23 +437,17 @@ pub(crate) fn current_system_proxy_state() -> (bool, String) {
             true,
             format!(
                 "Enabled: {}:{} (bypass: {})",
-                proxy.host, proxy.port, proxy.bypass
+                if proxy.host.parse::<std::net::Ipv6Addr>().is_ok() {
+                    format!("[{}]", proxy.host)
+                } else {
+                    proxy.host
+                },
+                proxy.port,
+                proxy.bypass
             ),
         ),
         Ok(_) => (false, "Disabled".to_string()),
         Err(err) => (false, format!("Error: {:#}", err)),
-    }
-}
-
-pub(crate) fn rule_mode_summary(rules: &[RoutingRule]) -> String {
-    let enabled = rules.iter().filter(|r| r.enabled).count();
-    let total = rules.len();
-    if total == 0 {
-        "Built-in China direct rules".to_string()
-    } else if enabled < total {
-        format!("{} rule(s) active, {} disabled", enabled, total - enabled)
-    } else {
-        format!("{} custom rule(s)", total)
     }
 }
 
@@ -548,7 +567,9 @@ impl AppState {
             .active_node
             .filter(|index| *index < persisted.nodes.len());
         let import_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://example.com/subscribe?token=...")
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("https://example.com/subscribe?token=...")
         });
         let listen_addr_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -586,13 +607,13 @@ impl AppState {
                     .join("\n"),
             )
         });
-        let (system_proxy_enabled, system_proxy_status) = current_system_proxy_state();
         let rule_batch_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .auto_grow(3, 20)
                 .placeholder(sockrocket_gui::i18n::t("rules.ph.bulk.clash").to_string())
         });
-        let rule_group_input = cx.new(|cx| InputState::new(window, cx).placeholder("新分组"));
+        let rule_group_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("rules.group.new")));
         let rule_pattern_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(sockrocket_gui::i18n::t("rules.ph.domain-suffix").to_string())
@@ -611,14 +632,15 @@ impl AppState {
         let node_tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add tag..."));
         let node_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("vless://... or vmess://... or ss://... or trojan://...")
+                .auto_grow(3, 8)
+                .placeholder("Clash YAML · sing-box JSON · Shadowrocket · ss:// · vless:// · …")
         });
         let node_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New node name"));
         let log_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter logs..."));
         let palette_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search pages, actions, nodes..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("palette.search")));
         let rule_tester_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. openai.com"));
         let lan_share_port_input = cx.new(|cx| {
@@ -712,6 +734,21 @@ impl AppState {
                     _ => {}
                 },
             );
+        let node_search_sub = cx.subscribe(&node_filter_input, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let log_search_sub = cx.subscribe(&log_filter_input, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let url_sub = cx.subscribe(&import_url_input, |this, _, event, cx| match event {
+            InputEvent::PressEnter { .. } => this.import_subscription(cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
         let filter_sub = cx.subscribe(&rule_filter_input, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -735,6 +772,18 @@ impl AppState {
         let mut state = Self {
             active_view: ActiveView::Home,
             proxy_running: false,
+            proxy_verified: false,
+            proxy_verifying: false,
+            live_listeners: None,
+            proxy_stopping: false,
+            reconnect_pending: false,
+            validation_revision: 0,
+            auto_system_proxy: persisted.auto_system_proxy,
+            resume_on_launch: persisted.resume_on_launch,
+            system_proxy_pending: false,
+            tun_requested: false,
+            elevation_pending: false,
+            lan_qr_visible: false,
             proxy_status: "Disconnected".to_string(),
             proxy_validation_status: "Not validated".to_string(),
             proxy_session_id: 0,
@@ -759,6 +808,7 @@ impl AppState {
                 "Saved configuration is unavailable. Existing data has been preserved.".to_string()
             }),
             persist_on_exit: !config_unavailable,
+            local_import_pending: false,
             update_download_url: None,
             rules_status: String::new(),
             listen_addr: persisted.listen_addr,
@@ -773,8 +823,8 @@ impl AppState {
             dns_bootstrap_input,
             dns_form_baseline: dns_draft.clone(),
             dns_draft,
-            system_proxy_enabled,
-            system_proxy_status,
+            system_proxy_enabled: false,
+            system_proxy_status: t("settings.os_proxy_pending").into(),
             system_proxy_managed_by_app: false,
             proxy_stats: None,
             prev_bandwidth_snapshot: None,
@@ -785,7 +835,7 @@ impl AppState {
             tokio_handle,
             proxy_stop_tx: None,
             proxy_health_tx: None,
-            proxy_validation_cancel_tx: None,
+            validation_task: None,
             proxy_swappable: None,
             tun_swappable: None,
             health_check: persisted.health_check.clone(),
@@ -827,6 +877,7 @@ impl AppState {
             tag_filter: None,
             node_tag_input,
             latency_testing: std::collections::HashSet::new(),
+            probe_generation: 0,
             latency_failed: std::collections::HashSet::new(),
             latency_fail_reason: std::collections::HashMap::new(),
             nodes_generation: 0,
@@ -855,12 +906,14 @@ impl AppState {
             nodes_action_status: String::new(),
             qr_expanded_node: None,
             lan_share_on: false,
+            lan_share_starting: false,
+            lan_share_scope: Default::default(),
             lan_share_token: generate_token(),
             lan_share_port_input,
             lan_share_format: SubscriptionFormat::Clash,
             lan_share_status: String::new(),
             lan_ip: None,
-            share_state: new_shared_state(persisted.nodes.clone(), SubscriptionFormat::Clash),
+            share_state: new_shared_state(Vec::new(), SubscriptionFormat::Clash),
             share_server: None,
             config_tab: ConfigTab::ImportSubscription,
             settings_category: SettingsCategory::ProxyConfig,
@@ -878,6 +931,9 @@ impl AppState {
                 pattern_sub,
                 batch_sub,
                 filter_sub,
+                node_search_sub,
+                log_search_sub,
+                url_sub,
                 sub_rename_sub,
             ],
             groups: persisted.groups.clone(),
@@ -892,6 +948,7 @@ impl AppState {
             connected_since: None,
             conn_filter: ConnFilter::All,
         };
+        state.read_initial_proxy_status(cx);
         state.start_auto_refresh(cx);
         state.start_config_watch(cx);
         state.start_ui_heartbeat(cx);
@@ -901,13 +958,20 @@ impl AppState {
         if tun_admin_pending {
             state.tun_status = "Elevated — starting proxy + TUN…".to_string();
             state.auto_connect_on_startup(cx, true);
-        } else if persisted.auto_connect && persisted.active_node.is_some() {
+        } else if persisted.resume_on_launch
+            && persisted.auto_connect
+            && state.selected_node.is_some()
+        {
             state.auto_connect_on_startup(cx, persisted.tun_was_enabled);
         }
         state
     }
 
     pub(crate) fn set_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
+        if view != ActiveView::Nodes {
+            self.lan_qr_visible = false;
+            self.qr_expanded_node = None;
+        }
         self.active_view = view;
         cx.notify();
     }
@@ -1021,183 +1085,15 @@ impl AppState {
         }
     }
 
-    /// Build the filtered palette result list from the current query.
-    pub(crate) fn palette_items(&self, cx: &App) -> Vec<PaletteItem> {
-        let mut items: Vec<PaletteItem> = Vec::new();
-        self.for_each_palette_item(cx, |kind, label, hint, target| {
-            items.push(PaletteItem {
-                kind,
-                label,
-                hint,
-                target,
-            });
-            true
-        });
-        items
-    }
-
-    /// Count of filtered palette entries, capped at `cap`. `palette_move`
-    /// only needs the length to clamp the selection, so count with an early
-    /// exit instead of materializing a Vec of PaletteItem (2-3 owned Strings
-    /// per node) on every arrow-key press.
-    pub(crate) fn palette_item_count(&self, cx: &App, cap: usize) -> usize {
-        let mut count = 0usize;
-        self.for_each_palette_item(cx, |_, _, _, _| {
-            count += 1;
-            count < cap
-        });
-        count
-    }
-
-    /// Single source for the palette item list: visits each entry whose label
-    /// matches the current query, until `emit` returns false.
-    fn for_each_palette_item(
-        &self,
-        cx: &App,
-        mut emit: impl FnMut(&'static str, String, String, PaletteTarget) -> bool,
-    ) {
-        let query = self.palette_input.read(cx).value().trim().to_lowercase();
-        // Returns false to stop the scan (the consumer has seen enough).
-        let mut push =
-            |kind: &'static str, label: String, hint: String, target: PaletteTarget| -> bool {
-                if !query.is_empty() && !label.to_lowercase().contains(&query) {
-                    return true; // filtered out — keep scanning
-                }
-                emit(kind, label, hint, target)
-            };
-
-        const PAGES: [(&str, ActiveView, &str); 7] = [
-            ("Dashboard", ActiveView::Home, "Ctrl+1"),
-            ("Nodes", ActiveView::Nodes, "Ctrl+2"),
-            ("Groups", ActiveView::Groups, "Ctrl+7"),
-            ("Connections", ActiveView::Connections, "Ctrl+3"),
-            ("Rules", ActiveView::Rules, "Ctrl+4"),
-            ("Logs", ActiveView::Logs, "Ctrl+5"),
-            ("Settings", ActiveView::Settings, "Ctrl+6"),
-        ];
-        for (name, view, key) in PAGES {
-            if !push(
-                "page",
-                format!("Go to {}", name),
-                key.to_string(),
-                PaletteTarget::View(view),
-            ) {
-                return;
-            }
-        }
-
-        if !push(
-            "action",
-            if self.proxy_running {
-                "Disconnect proxy".to_string()
-            } else {
-                "Connect proxy".to_string()
-            },
-            "Ctrl+Shift+C".to_string(),
-            PaletteTarget::ToggleProxy,
-        ) {
-            return;
-        }
-        if !push(
-            "action",
-            "Toggle System Proxy".to_string(),
-            String::new(),
-            PaletteTarget::ToggleSystemProxy,
-        ) {
-            return;
-        }
-        if !push(
-            "action",
-            "Toggle TUN Mode".to_string(),
-            String::new(),
-            PaletteTarget::ToggleTun,
-        ) {
-            return;
-        }
-        if !push(
-            "action",
-            "Test all nodes".to_string(),
-            "Ctrl+T".to_string(),
-            PaletteTarget::TestAll,
-        ) {
-            return;
-        }
-        if !push(
-            "action",
-            "Test all & connect fastest".to_string(),
-            String::new(),
-            PaletteTarget::TestAllBest,
-        ) {
-            return;
-        }
-
-        for (i, node) in self.nodes.iter().enumerate() {
-            let latency = node
-                .latency_ms
-                .map(|ms| format!("{}ms", ms))
-                .unwrap_or_default();
-            if !push(
-                "node",
-                format!("Use node {}", node.name),
-                latency,
-                PaletteTarget::UseNode(i),
-            ) {
-                return;
-            }
-        }
-    }
-
-    pub(crate) fn run_palette_first(&mut self, cx: &mut Context<Self>) {
-        if !self.palette_open {
-            return;
-        }
-        let items = self.palette_items(cx);
-        let Some(item) = items
-            .get(self.palette_index)
-            .or_else(|| items.first())
-            .cloned()
-        else {
-            return;
-        };
-        self.run_palette_item(item, cx);
-    }
-
-    /// Move the palette selection by `delta` (-1 up / +1 down), clamped to the
-    /// currently filtered result list.
-    pub(crate) fn palette_move(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if !self.palette_open {
-            return;
-        }
-        let len = self.palette_item_count(cx, 12);
-        if len == 0 {
-            self.palette_index = 0;
-            cx.notify();
-            return;
-        }
-        let next = self.palette_index as isize + delta;
-        self.palette_index = next.clamp(0, len as isize - 1) as usize;
-        cx.notify();
-    }
-
     pub(crate) fn run_palette_item(&mut self, item: PaletteItem, cx: &mut Context<Self>) {
         self.palette_open = false;
         match item.target {
             PaletteTarget::View(view) => self.set_view(view, cx),
             PaletteTarget::ToggleProxy => self.toggle_proxy(cx),
             PaletteTarget::ToggleSystemProxy => {
-                if self.system_proxy_enabled {
-                    self.disable_system_proxy(cx);
-                } else {
-                    self.enable_system_proxy(cx);
-                }
+                self.set_auto_system_proxy(!self.auto_system_proxy, cx)
             }
-            PaletteTarget::ToggleTun => {
-                if self.tun_enabled {
-                    self.stop_tun(cx);
-                } else {
-                    self.start_tun(cx);
-                }
-            }
+            PaletteTarget::ToggleTun => self.toggle_tun(cx),
             PaletteTarget::TestAll => {
                 self.set_view(ActiveView::Nodes, cx);
                 self.test_all_latency(cx);
@@ -1211,17 +1107,12 @@ impl AppState {
         cx.notify();
     }
 
-    /// Select a node and make it the active outbound (reconnects if running).
     pub(crate) fn use_node_by_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.nodes.len() {
-            return;
-        }
-        self.selected_node = Some(index);
-        self.schedule_persist(cx);
         if self.proxy_running {
-            self.restart_proxy_with_current_state(cx);
+            self.activate_node(index, cx);
+        } else if index < self.nodes.len() {
+            self.select_node(index, cx);
         }
-        cx.notify();
     }
 
     // === Proxy groups (Groups page actions) ===
@@ -1256,7 +1147,7 @@ impl AppState {
             return;
         }
         let _ = node_idx;
-        self.apply_outbound_hot_swap(cx);
+        self.refresh_live_catalog(cx);
         self.schedule_persist(cx);
         cx.notify();
     }
@@ -1372,7 +1263,7 @@ impl AppState {
                     *target = format!("group:{new_name}");
                 }
             }
-            self.apply_outbound_hot_swap(cx);
+            self.refresh_live_catalog(cx);
             self.schedule_persist(cx);
         }
         self.editing_group_index = None;
@@ -1395,7 +1286,7 @@ impl AppState {
             && g.members.len() < 256
         {
             g.members.push(fp);
-            self.apply_outbound_hot_swap(cx);
+            self.refresh_live_catalog(cx);
             self.schedule_persist(cx);
         }
         cx.notify();
@@ -1414,7 +1305,7 @@ impl AppState {
             if g.current.as_deref() == Some(member_fp) {
                 g.current = None;
             }
-            self.apply_outbound_hot_swap(cx);
+            self.refresh_live_catalog(cx);
             self.schedule_persist(cx);
         }
         cx.notify();
@@ -1427,36 +1318,19 @@ impl AppState {
         let Some(g) = self.groups.get(group_idx) else {
             return;
         };
-        let gtype = g.gtype;
+        if !self.latency_testing.is_empty() {
+            return;
+        }
         let member_indices = resolve_members(g, &self.nodes);
         if member_indices.is_empty() {
             return;
         }
-        // Pre-pick from last known latencies so the group has a sensible
-        // current pick even before the new results arrive.
-        let probes: Vec<ProbeResult> = member_indices
-            .iter()
-            .map(|&i| (i, self.nodes[i].latency_ms))
-            .collect();
-        let pre_pick = match gtype {
-            GroupType::Fallback => fallback_pick(&self.nodes, &probes),
-            _ => url_test_pick(&self.nodes, &probes),
-        };
-        if let Some(fp) = pre_pick
-            && let Some(idx) = self.nodes.iter().position(|n| node_fingerprint(n) == fp)
-        {
-            if let Some(g) = self.groups.get_mut(group_idx) {
-                g.current = Some(fp);
-            }
-            let _ = idx;
-            self.apply_outbound_hot_swap(cx);
-            self.schedule_persist(cx);
-        }
+        // Never select a member using stale results while the new probes run.
         // The completion path is group-aware (group_test_pending), so the
         // generic min-latency auto-select must stay off for this batch.
         self.pending_latency_batch = member_indices.len();
         self.auto_select_best = false;
-        self.auto_select_scope = None;
+        self.auto_select_scope = Some(member_indices.clone());
         self.group_test_pending = Some(group_idx);
         for i in member_indices {
             self.test_node_latency_mode(i, true, cx);
@@ -1489,7 +1363,7 @@ impl AppState {
             g.current = Some(fp);
         }
         let _ = idx;
-        self.apply_outbound_hot_swap(cx);
+        self.refresh_live_catalog(cx);
         self.schedule_persist(cx);
     }
 
@@ -1508,73 +1382,28 @@ impl AppState {
             return;
         }
 
-        if self.nodes.is_empty() {
-            self.proxy_status = "✗ No nodes available. Please add a node first.".to_string();
-            cx.notify();
+        if self.proxy_stopping {
+            self.reconnect_pending = true;
             return;
         }
-
-        if self.selected_node.is_none() {
-            self.proxy_status = "✗ Please select a node on the Nodes page first".to_string();
-            cx.notify();
-            return;
-        }
-
-        if sockrocket_core::dns::configure_bootstrap(
-            &self.dns.clone().unwrap_or_default(),
-            self.nodes.iter().map(|n| n.server.clone()),
-        )
-        .is_err()
-        {
-            self.proxy_status = "Invalid DNS configuration".into();
-            cx.notify();
-            return;
-        }
-        let selected_index = self.selected_node;
-        let node = selected_index.and_then(|i| self.nodes.get(i).cloned());
-        let node_name = node
-            .as_ref()
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| "Direct".to_string());
-
-        let outbound = match &node {
-            Some(n) => match create_outbound(n) {
-                Ok(o) => {
-                    tracing::info!("Proxy outbound initialized");
-                    o
-                }
-                Err(e) => {
-                    self.proxy_status = format!("✗ Outbound error: {:#}", e);
-                    cx.notify();
-                    return;
-                }
-            },
-            None => {
-                tracing::info!("Proxy outbound: direct (no node selected)");
-                SharedOutbound::direct()
+        let listeners = match Listeners::new(&self.listen_addr, self.socks_port, self.http_port) {
+            Ok(value) => value,
+            Err(err) => {
+                self.proxy_status = format!("✗ {err}");
+                cx.notify();
+                return;
             }
         };
-
-        // Wrap outbound based on proxy mode
-        let final_outbound = match self.proxy_mode {
-            ProxyMode::Global => {
-                tracing::info!("Proxy mode: Global");
-                outbound
-            }
-            ProxyMode::Rule => {
-                tracing::info!("Proxy mode: Rule ({})", rule_mode_summary(&self.rules));
-                apply_proxy_mode(
-                    outbound,
-                    &ProxyMode::Rule,
-                    self.desktop_ruleset(),
-                    &self.groups,
-                    &self.nodes,
-                )
-            }
-            ProxyMode::Direct => {
-                tracing::info!("Proxy mode: Direct (no proxy)");
-                SharedOutbound::direct()
-            }
+        let Some(index) = self.selected_node.filter(|&i| i < self.nodes.len()) else {
+            self.proxy_status = format!("✗ {}", t("home.select_node"));
+            cx.notify();
+            return;
+        };
+        let selected_index = Some(index);
+        let Some(final_outbound) = self.build_current_outbound() else {
+            self.proxy_status = "✗ Cannot initialize this node. Check its configuration.".into();
+            cx.notify();
+            return;
         };
 
         // Swappable layer: the health monitor (auto-switch) and config
@@ -1602,14 +1431,15 @@ impl AppState {
 
         // Health check setup: probes the active node and fails over to the
         // fastest reachable node when it dies. Entirely opt-in.
-        let health_setup = self.health_check.enabled.then(|| {
-            HealthCheckSetup::for_live_proxy(
-                self.health_check.clone(),
-                self.nodes.clone(),
-                selected_index,
-                swappable.clone(),
-            )
-        });
+        let health_setup = (self.health_check.enabled && self.proxy_mode != ProxyMode::Direct)
+            .then(|| {
+                HealthCheckSetup::for_live_proxy(
+                    self.health_check.clone(),
+                    self.nodes.clone(),
+                    selected_index,
+                    swappable.clone(),
+                )
+            });
         let (health_tx, mut health_rx) = tokio::sync::mpsc::unbounded_channel();
         // Bridge for the monitor's event stream back into the UI task.
         let (health_events_tx, health_events_rx) =
@@ -1617,24 +1447,23 @@ impl AppState {
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let (validation_cancel_tx, validation_cancel_rx) = tokio::sync::oneshot::channel::<()>();
         self.proxy_session_id += 1;
         let session_id = self.proxy_session_id;
         self.proxy_stop_tx = Some(stop_tx);
         self.proxy_health_tx = Some(health_tx);
-        self.proxy_validation_cancel_tx = Some(validation_cancel_tx);
+        self.proxy_verifying = true;
         self.proxy_stats = Some(stats);
         self.prev_bandwidth_snapshot = None;
         self.upload_speed_bps = 0.0;
         self.download_speed_bps = 0.0;
         self.proxy_running = true;
-        self.connected_since = Some(std::time::Instant::now());
+        self.connected_since = None;
         self.proxy_status = "Connecting...".to_string();
         self.proxy_validation_status = "Waiting for local proxy startup".to_string();
         // Track the actual endpoint even if a refresh arrives during startup.
         self.active_proxy_node = selected_index;
         self.proxy_swappable = Some(swappable);
-        self.health_status = if self.health_check.enabled {
+        self.health_status = if health_setup.is_some() {
             "Monitoring node health...".to_string()
         } else {
             String::new()
@@ -1643,31 +1472,18 @@ impl AppState {
         self.schedule_persist(cx);
         cx.notify();
 
-        let listen_addr = self.listen_addr.clone();
-        let socks_port = self.socks_port;
-        let http_port = self.http_port;
         let handle = self.tokio_handle.clone();
-        let direct_mode = self.proxy_mode == ProxyMode::Direct;
-
         cx.spawn(async move |weak, cx| {
-            let service_listen_addr = listen_addr.clone();
             let join = handle.spawn(async move {
                 let mut service = service;
-                if let Err(err) = service
-                    .start(&service_listen_addr, socks_port, http_port)
-                    .await
-                {
-                    tracing::warn!(error = %err, "Proxy startup failed");
-                    let _ = ready_tx.send(Err(format!("{err:#}")));
-                    return Err(err);
-                }
+                service.start(&listeners.bind.to_string(), listeners.socks_port, listeners.http_port).await?;
                 if let Some(setup) = health_setup {
                     service.enable_health_check(setup);
-                    if let Some(events) = service.health_events() {
-                        let _ = health_events_tx.send(events);
-                    }
                 }
-                let _ = ready_tx.send(Ok(()));
+                if let Some(events) = service.health_events() {
+                    let _ = health_events_tx.send(events);
+                }
+                let _ = ready_tx.send(());
                 let mut lifecycle = service.subscribe_state();
                 let failure = tokio::select! {
                     _ = stop_rx => None,
@@ -1677,7 +1493,10 @@ impl AppState {
                             while let Ok(newer) = health_rx.try_recv() {
                                 setup = newer;
                             }
-                            service.restart_health_check(setup).await;
+                            match setup {
+                                Some(setup) => service.restart_health_check(setup).await,
+                                None => service.stop_health_check().await,
+                            }
                         }
                     } => None,
                     error = async {
@@ -1694,183 +1513,35 @@ impl AppState {
                 Ok::<_, anyhow::Error>(())
             });
 
-            let ready_ok = match ready_rx.await {
-                Ok(Ok(())) => {
-                    weak.update(cx, |this: &mut AppState, cx| {
-                        if this.proxy_session_id != session_id {
-                            return;
-                        }
-                        // The local listeners are bound, but the node itself is
-                        // not verified yet. Do NOT claim "Connected" and do NOT
-                        // enable the system proxy here — both happen only after
-                        // the reachability probe below succeeds, otherwise the
-                        // UI would report success (and hijack browser traffic)
-                        // while the node cannot actually reach anything.
-                        this.proxy_status = format!("Verifying — {}", node_name);
-                        this.proxy_validation_status =
-                            "Verifying proxy reachability...".to_string();
-                        cx.notify();
-                    })
-                    .ok();
-                    true
-                }
-                Ok(Err(err)) => {
-                    weak.update(cx, |this: &mut AppState, cx| {
-                        if this.proxy_session_id != session_id {
-                            return;
-                        }
-                        this.proxy_running = false;
-                        this.proxy_stop_tx = None;
-                        this.proxy_health_tx = None;
-                        this.proxy_validation_cancel_tx = None;
-                        this.proxy_stats = None;
-                        this.active_proxy_node = None;
-                        this.proxy_swappable = None;
-                        this.proxy_status = format!("✗ Start failed: {:#}", err);
-                        this.proxy_validation_status = "Not validated".to_string();
-                        cx.notify();
-                    })
-                    .ok();
-                    false
-                }
-                Err(_) => false,
-            };
-
-            let mut validation_task = if ready_ok {
-                let addr_for_check = listen_addr.clone();
-                Some(handle.spawn(async move {
-                    tokio::select! {
-                        result = verify_local_http_proxy(
-                            &addr_for_check,
-                            http_port,
-                            std::time::Duration::from_secs(8),
-                            direct_mode,
-                        ) => result,
-                        _ = validation_cancel_rx => {
-                            Err(anyhow::anyhow!("cancelled"))
-                        }
+            if ready_rx.await.is_ok() {
+                weak.update(cx, |this, cx| {
+                    if this.proxy_session_id == session_id && this.proxy_running {
+                        this.live_listeners = Some(listeners);
+                        this.retry_validation(cx);
                     }
-                }))
-            } else {
-                None
-            };
-
-            // Wait for proxy to stop, but do not let validation block disconnect.
-            let mut join = join;
-            let result = loop {
-                if let Some(task) = validation_task.as_mut() {
-                    tokio::select! {
-                        proxy_check = task => {
-                            let proxy_check = proxy_check
-                                .map_err(|e| anyhow::anyhow!("task join error: {}", e))
-                                .and_then(|r| r);
-                            weak.update(cx, |this: &mut AppState, cx| {
-                                if this.proxy_session_id != session_id || !this.proxy_running {
-                                    return;
-                                }
-                                match proxy_check {
-                                    Ok(summary) => {
-                                        // Node verified — only now report
-                                        // success and hand system traffic to
-                                        // the proxy.
-                                        this.proxy_status = if direct_mode {
-                                            "Connected — Direct (no proxy)".to_string()
-                                        } else {
-                                            format!("Connected — {}", node_name)
-                                        };
-                                        this.proxy_validation_status =
-                                            format!("✓ {}", summary);
-                                        match set_os_proxy(&this.listen_addr, this.http_port) {
-                                            Ok(()) => {
-                                                this.system_proxy_managed_by_app = true;
-                                                this.refresh_system_proxy_status(None, cx);
-                                            }
-                                            Err(err) => {
-                                                this.proxy_status = "⚠ System proxy setup failed".to_string();
-                                                this.proxy_validation_status = format!("Local proxy verified, but browser traffic was not connected: {err:#}");
-                                                this.system_proxy_managed_by_app = false;
-                                                this.refresh_system_proxy_status(
-                                                    Some(err.to_string()),
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        // Node failed verification. Keep the
-                                        // local proxy running so the user can
-                                        // retry, but do NOT claim success and
-                                        // do NOT point the system proxy at an
-                                        // unreachable node (that would break
-                                        // all browser traffic).
-                                        this.proxy_status =
-                                            format!("⚠ Unreachable — {}", node_name);
-                                        this.proxy_validation_status =
-                                            format!("⚠ Reachability check failed — {:#}", err);
-                                    }
-                                }
-                                cx.notify();
-                            })
-                            .ok();
-                            validation_task = None;
-                        }
-                        result = &mut join => {
-                            if let Some(task) = validation_task.take() {
-                                task.abort();
-                            }
-                            break result;
-                        }
-                    }
-                } else {
-                    break join.await;
-                }
-            };
-
-            weak.update(cx, |this: &mut AppState, cx| {
-                if this.proxy_session_id != session_id {
-                    return;
-                }
-                // System proxy was already cleared in stop_proxy().  Only
-                // handle the case where the proxy service terminated on its
-                // own (crash/error) without stop_proxy() being called.
-                if this.tun_enabled || this.tun_starting {
-                    this.stop_tun(cx);
-                }
-                if this.system_proxy_managed_by_app || proxy_journal_path().is_some_and(|path| path.exists()) {
-                    match clear_os_proxy() {
-                        Ok(()) => {
-                            this.system_proxy_managed_by_app = false;
-                            this.refresh_system_proxy_status(None, cx);
-                        }
-                        Err(err) => {
-                            this.refresh_system_proxy_status(Some(err.to_string()), cx);
-                        }
-                    }
-                }
-                // These are already false/None when stop_proxy() was called;
-                // set them here too to handle the self-termination path.
-                this.proxy_running = false;
+                }).ok();
+            }
+            let result = join.await;
+            weak.update(cx, |this, cx| {
+                if this.proxy_session_id != session_id { return; }
+                this.proxy_stopping = false;
                 this.proxy_stop_tx = None;
-                this.proxy_health_tx = None;
-                this.proxy_validation_cancel_tx = None;
-                this.proxy_stats = None;
-                this.active_proxy_node = None;
-                this.proxy_swappable = None;
-                match result {
-                    Ok(Ok(())) => {
-                        this.proxy_status = "Disconnected".to_string();
-                        this.proxy_validation_status = "Not validated".to_string();
-                    }
-                    Ok(Err(e)) => this.proxy_status = format!("✗ {:#}", e),
-                    Err(e) => this.proxy_status = format!("✗ Task error: {}", e),
+                if this.proxy_running {
+                    this.release_listeners(cx);
                 }
-                // Persist auto_connect=false after a self-termination too.
+                this.proxy_status = match result {
+                    Ok(Ok(())) => "Disconnected".into(),
+                    Ok(Err(e)) => format!("✗ {e:#}"),
+                    Err(e) => format!("✗ Task error: {e}"),
+                };
+                if std::mem::take(&mut this.reconnect_pending) {
+                    this.start_proxy(cx);
+                    if !this.proxy_running { this.tun_requested = false; }
+                }
                 this.schedule_persist(cx);
                 cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            }).ok();
+        }).detach();
 
         // Health event consumer: forwards monitor events into UI state until
         // the service task drops the event sender (on stop).
@@ -1898,53 +1569,11 @@ impl AppState {
         .detach();
     }
 
-    pub(crate) fn stop_proxy(&mut self, cx: &mut Context<Self>) {
-        // A pending startup must release its route guard too.
-        if self.tun_enabled || self.tun_starting {
-            self.stop_tun(cx);
-        }
-        if self.system_proxy_managed_by_app
-            || proxy_journal_path().is_some_and(|path| path.exists())
-        {
-            match clear_os_proxy() {
-                Ok(()) => {
-                    self.system_proxy_managed_by_app = false;
-                    self.refresh_system_proxy_status(None, cx);
-                }
-                Err(err) => {
-                    self.refresh_system_proxy_status(Some(err.to_string()), cx);
-                }
-            }
-        }
-        self.proxy_health_tx = None;
-        if let Some(tx) = self.proxy_stop_tx.take() {
-            let _ = tx.send(());
-        }
-        // Cancel validation immediately so it doesn't continue probing after disconnect.
-        if let Some(tx) = self.proxy_validation_cancel_tx.take() {
-            let _ = tx.send(());
-        }
-        // Immediately reflect disconnected state in the UI so the user sees
-        // the change on the same frame as the click, rather than waiting for
-        // the background Tokio task to finish service.stop() and call back.
-        // The background task's cleanup callback will still run and update
-        // proxy_status to "Disconnected" (or an error string), completing the
-        // transition.  These double-sets are harmless; session_id guards
-        // prevent any stale callback from clobbering a new session.
-        self.proxy_running = false;
-        self.proxy_stats = None;
-        self.active_proxy_node = None;
-        self.proxy_swappable = None;
-        self.health_status = String::new();
-        self.proxy_validation_status = "Not validated".to_string();
-        self.proxy_status = "Disconnecting...".to_string();
-        // Persist auto_connect=false / tun_was_enabled=false.
-        self.schedule_persist(cx);
-        cx.notify();
-    }
-
     /// Apply a health monitor event to UI state.
     pub(crate) fn on_health_event(&mut self, event: HealthEvent, cx: &mut Context<Self>) {
+        if !self.health_check.enabled || self.proxy_mode == ProxyMode::Direct {
+            return;
+        }
         match event {
             HealthEvent::ProbeOk { latency_ms } => {
                 self.health_status = format!("✓ Node healthy ({} ms)", latency_ms);
@@ -2008,6 +1637,7 @@ impl AppState {
                 if self.tun_enabled {
                     self.sync_tun_with_live(cx);
                 }
+                self.retry_validation(cx);
                 // Persist the new active node so a restart keeps the healthy one.
                 self.schedule_persist(cx);
             }
@@ -2018,204 +1648,56 @@ impl AppState {
         cx.notify();
     }
 
-    pub(crate) fn restart_proxy_with_current_state(&mut self, cx: &mut Context<Self>) {
-        if !self.proxy_running {
-            return;
-        }
-
-        let restore_tun = self.tun_enabled;
-        let handle = self.tokio_handle.clone();
-        // stop_proxy() sets proxy_running = false immediately; we only need a
-        // brief pause so the OS releases the port before the new bind attempt.
-        self.stop_proxy(cx);
-
-        cx.spawn(async move |weak, cx| {
-            handle
-                .spawn(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                })
-                .await
-                .ok();
-
-            let proxy_started = weak
-                .update(cx, |this: &mut AppState, cx| {
-                    this.start_proxy(cx);
-                    true
-                })
-                .unwrap_or(false);
-
-            if !restore_tun || !proxy_started {
-                return;
-            }
-
-            // Wait for the proxy to finish starting before re-enabling TUN.
-            //
-            // The old TUN must be *fully* stopped before a new one starts:
-            // stop_tun() only signals the background task, and `tun_enabled`
-            // stays true until route restoration plus wintun teardown finish.
-            // The old budget (20 x 150ms = 3s) was too tight — a slow teardown
-            // made this loop give up, leaving TUN running with the *previous*
-            // node's outbound and bypass routes. The newly selected node's IP
-            // then was not exempt, its traffic looped into TUN, and everything
-            // reported "unreachable". Allow 20s.
-            for _ in 0..133 {
-                handle
-                    .spawn(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                    })
-                    .await
-                    .ok();
-
-                let tun_started = weak
-                    .update(cx, |this: &mut AppState, cx| {
-                        if this.tun_enabled || !this.proxy_running {
-                            false
-                        } else {
-                            // Auto-reconnect TUN restore: no window handle is
-                            // available in this context. Only reachable when
-                            // already privileged (unprivileged starts would have
-                            // relaunched elevated first), so the UAC path in
-                            // start_tun that needs `window` is never taken.
-                            this.start_tun(cx);
-                            true
-                        }
-                    })
-                    .unwrap_or(false);
-
-                if tun_started {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
     // === Import ===
 
     fn subscription_proxy_addr(&self) -> Option<std::net::SocketAddr> {
-        self.proxy_running.then(|| {
-            use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-            let ip = self
-                .listen_addr
-                .parse()
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-            let ip = match ip {
-                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-                ip => ip,
-            };
-            SocketAddr::new(ip, self.socks_port)
-        })
+        self.live_listeners.map(Listeners::socks)
     }
 
     pub(crate) fn import_subscription(&mut self, cx: &mut Context<Self>) {
         let url = self.import_url_input.read(cx).value().trim().to_string();
-        if url.trim().is_empty() {
-            self.import_status = "⚠ Please enter a subscription URL".to_string();
+        if !self.persist_on_exit {
+            return;
+        }
+        if sockrocket_core::config::subscription::validate_subscription_url(&url).is_err() {
+            self.import_status = t("config.invalid_url").into();
             cx.notify();
             return;
         }
-
-        // Save the subscription itself before the network request: a provider
-        // outage must not discard the URL needed to retry after relaunch.
-        if !self.subscriptions.iter().any(|sub| sub.url == url) {
-            self.subscriptions.push(Subscription {
-                name: format!("Sub {}", self.subscriptions.len() + 1),
-                url: url.clone(),
-                format: "auto".to_string(),
-                last_updated: None,
-                refresh_interval_hours: 24,
-                refresh_revision: sockrocket_core::config::storage::new_subscription_revision(),
-            });
-            self.schedule_persist(cx);
-        }
-
-        self.import_status = "⏳ Importing...".to_string();
-        cx.notify();
-
-        let socks = self.subscription_proxy_addr();
-        let handle = self.tokio_handle.clone();
-        let Some(sub) = self.subscriptions.iter().find(|s| s.url == url).cloned() else {
-            return;
+        // A repeat import is a refresh, including removal of retired nodes and
+        // migration of references. Keep the URL even if the provider is offline.
+        let index = match self.subscriptions.iter().position(|s| s.url == url) {
+            Some(index) => index,
+            None => {
+                let index = self.subscriptions.len();
+                self.subscriptions.push(Subscription {
+                    name: format!("Sub {}", index + 1),
+                    url,
+                    format: "auto".into(),
+                    last_updated: None,
+                    refresh_interval_hours: 24,
+                    refresh_revision: sockrocket_core::config::storage::new_subscription_revision(),
+                });
+                self.schedule_persist(cx);
+                index
+            }
         };
-        let revision = sub.refresh_revision.clone();
-
-        cx.spawn(async move |weak, cx| {
-            let result = handle
-                .spawn(async move { fetch_subscription_with(&sub, socks).await })
-                .await;
-
-            weak.update(cx, |this: &mut AppState, cx| {
-                let Some(index) = this
-                    .subscriptions
-                    .iter()
-                    .position(|s| s.url == url && s.refresh_revision == revision)
-                else {
-                    return;
-                };
-                match result {
-                    Ok(Ok(mut new_nodes)) => {
-                        normalize_node_names(&mut new_nodes);
-                        // Tag nodes with source subscription URL for later refresh tracking
-                        for n in &mut new_nodes {
-                            n.extra.insert("sub_url".to_string(), url.clone());
-                        }
-                        let first_new_fp = new_nodes.first().map(node_fingerprint);
-                        let count = new_nodes.len();
-                        let _edit = this.begin_live_catalog_edit();
-                        let previous = node_catalog_identity(&this.nodes);
-                        this.nodes.extend(new_nodes);
-                        this.dedup_catalog();
-                        uniquify_node_names(&mut this.nodes);
-                        if this.active_proxy_node.is_some()
-                            && previous != node_catalog_identity(&this.nodes)
-                        {
-                            this.refresh_live_catalog(cx);
-                        }
-                        if count > 0 && this.selected_node.is_none() {
-                            this.selected_node = first_new_fp.and_then(|fp| {
-                                this.nodes.iter().position(|n| node_fingerprint(n) == fp)
-                            });
-                        }
-                        this.import_status =
-                            format!("✓ Imported {} nodes (total: {})", count, this.nodes.len());
-                        let existing = &mut this.subscriptions[index];
-                        existing.last_updated = Some(
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs(),
-                        );
-                        existing.refresh_revision =
-                            sockrocket_core::config::storage::new_subscription_revision();
-                        this.schedule_persist(cx);
-                    }
-                    Ok(Err(e)) => {
-                        this.import_status = format!("✗ Error: {}", e);
-                    }
-                    Err(e) => {
-                        this.import_status = format!("✗ Error: {}", e);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.import_status = t("config.importing").into();
+        self.refresh_subscription(index, cx);
+        cx.notify();
     }
 
     pub(crate) fn clear_nodes(&mut self, cx: &mut Context<Self>) {
         if self.proxy_running {
             self.stop_proxy(cx);
         }
+        for sub in &mut self.subscriptions {
+            sub.refresh_revision = sockrocket_core::config::storage::new_subscription_revision();
+        }
         self.nodes.clear();
         self.selected_node = None;
         self.active_proxy_node = None;
-        self.latency_testing.clear();
-        self.latency_failed.clear();
-        self.latency_fail_reason.clear();
-        self.pending_latency_batch = 0;
-        self.auto_select_best = false;
+        self.clear_node_indices();
         self.import_status = "Nodes cleared".to_string();
         self.proxy_validation_status = "Not validated".to_string();
         self.schedule_persist(cx);
@@ -2243,9 +1725,13 @@ impl AppState {
 
     pub(crate) fn export_scope_label(&self) -> String {
         if self.selected_node_indices.is_empty() {
-            format!("all {} node(s)", self.nodes.len())
+            format!("{} {}", t("nodes.all"), self.nodes.len())
         } else {
-            format!("{} selected node(s)", self.selected_node_indices.len())
+            format!(
+                "{} {}",
+                t("nodes.selected"),
+                self.selected_node_indices.len()
+            )
         }
     }
 
@@ -2268,46 +1754,59 @@ impl AppState {
         cx.notify();
     }
 
-    /// Save the subscription next to gui-state.yaml (no native file dialog in
-    /// GPUI) and show the full path so the user can grab it.
+    /// Use the platform save dialog and the same private, atomic writer as configuration.
     pub(crate) fn save_export_to_file(&mut self, cx: &mut Context<Self>) {
-        // No checkbox selection means "export all" (see export_scope_nodes).
         let nodes = self.export_scope_nodes();
         if nodes.is_empty() {
-            self.export_status = "⚠ No nodes to export".to_string();
+            self.export_status = "⚠ No nodes to export".into();
             cx.notify();
             return;
         }
-        let text = self.export_format.render(&nodes);
-        let dir = gui_state_path()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        let format = self.export_format;
+        let suggestion = format!("sockrocket-subscription.{}", format.file_extension());
+        let directory = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .or_else(|| gui_state_path().and_then(|p| p.parent().map(PathBuf::from)))
             .unwrap_or_else(std::env::temp_dir);
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.export_status = format!("✗ Save failed: {}", err);
-            cx.notify();
-            return;
-        }
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let path = dir.join(format!(
-            "sockrocket-subscription-{}.{}",
-            epoch,
-            self.export_format.file_extension()
-        ));
-        match std::fs::write(&path, text) {
-            Ok(()) => {
-                self.export_saved_path = Some(path.clone());
-                self.export_status =
-                    format!("✓ Saved {} node(s) — {}", nodes.len(), path.display());
-            }
-            Err(err) => {
-                self.export_saved_path = None;
-                self.export_status = format!("✗ Save failed: {}", err);
-            }
-        }
-        cx.notify();
+        let dialog = cx.prompt_for_new_path(&directory, Some(&suggestion));
+        let handle = self.tokio_handle.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = match dialog.await {
+                Ok(Ok(Some(path))) => {
+                    let count = nodes.len();
+                    let task = handle.spawn_blocking(move || {
+                        let text = format.render(&nodes);
+                        sockrocket_core::config::storage::atomic_write_private(
+                            &path, &text, false,
+                        )?;
+                        Ok::<_, anyhow::Error>(path)
+                    });
+                    match task.await {
+                        Ok(Ok(path)) => Ok((path, count)),
+                        _ => Err("✗ Could not save the subscription. Check write permissions."),
+                    }
+                }
+                Ok(Ok(None)) => return,
+                _ => Err(t("config.error.picker")),
+            };
+            weak.update(cx, |this, cx| {
+                match result {
+                    Ok((path, count)) => {
+                        this.export_status =
+                            format!("✓ Saved {count} node(s) — {}", path.display());
+                        this.export_saved_path = Some(path);
+                    }
+                    Err(message) => {
+                        this.export_saved_path = None;
+                        this.export_status = message.into();
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn dedup_catalog(&mut self) -> usize {
@@ -2344,12 +1843,15 @@ impl AppState {
     /// Push the current node scope + format into the share server's state.
     pub(crate) fn sync_share_state(&self) {
         if let Ok(mut state) = self.share_state.write() {
-            state.nodes = self.export_scope_nodes();
+            state.nodes = self.shared_nodes();
             state.format = self.lan_share_format;
         }
     }
 
     pub(crate) fn toggle_lan_share(&mut self, cx: &mut Context<Self>) {
+        if self.lan_share_starting {
+            return;
+        }
         if self.lan_share_on {
             if let Some(server) = self.share_server.take() {
                 let handle = self.tokio_handle.clone();
@@ -2358,20 +1860,38 @@ impl AppState {
                 });
             }
             self.lan_share_on = false;
+            self.lan_qr_visible = false;
+            self.lan_share_scope.clear();
+            self.sync_share_state();
             self.lan_share_status = "Stopped".to_string();
             cx.notify();
             return;
         }
 
-        let port = self
+        let Ok(port) = self
             .lan_share_port_input
             .read(cx)
             .value()
             .trim()
             .parse::<u16>()
-            .unwrap_or(DEFAULT_SHARE_PORT);
-        self.sync_share_state();
-
+        else {
+            self.lan_share_status = "✗ Invalid sharing port".into();
+            cx.notify();
+            return;
+        };
+        self.lan_share_scope = self
+            .export_scope_nodes()
+            .iter()
+            .map(|n| (node_fingerprint(n), n.name.clone()))
+            .collect();
+        if self.lan_share_scope.is_empty() {
+            self.lan_share_status = "⚠ No nodes to share".into();
+            cx.notify();
+            return;
+        }
+        self.lan_share_starting = true;
+        self.lan_share_token = generate_token();
+        self.share_state = new_shared_state(self.shared_nodes(), self.lan_share_format);
         let token = self.lan_share_token.clone();
         let state = self.share_state.clone();
         let handle = self.tokio_handle.clone();
@@ -2383,6 +1903,11 @@ impl AppState {
                 .spawn(async move { start_share_server("0.0.0.0", port, token, state).await })
                 .await;
             weak.update(cx, |this: &mut AppState, cx| {
+                this.lan_share_starting = false;
+                if !matches!(result, Ok(Ok(_))) {
+                    this.lan_share_scope.clear();
+                    this.sync_share_state();
+                }
                 match result {
                     Ok(Ok(server)) => {
                         let bound = server.port();
@@ -2450,7 +1975,13 @@ impl AppState {
     }
 
     fn test_node_latency_mode(&mut self, index: usize, real: bool, cx: &mut Context<Self>) {
-        if self.latency_testing.contains(&index) {
+        if self.latency_testing.contains(&index)
+            || (self.group_test_pending.is_some()
+                && self
+                    .auto_select_scope
+                    .as_ref()
+                    .is_some_and(|s| !s.contains(&index)))
+        {
             return;
         }
         let node = match self.nodes.get(index) {
@@ -2458,6 +1989,7 @@ impl AppState {
             None => return,
         };
 
+        let generation = self.probe_generation;
         let probe_identity = node_fingerprint(&node);
 
         // Mark as testing; keep the previous latency value visible while the test
@@ -2519,6 +2051,7 @@ impl AppState {
                 .await;
 
             weak.update(cx, |this: &mut AppState, cx| {
+                if this.probe_generation != generation { return; }
                 let index = if this.nodes.get(index)
                     .is_some_and(|n| node_fingerprint(n) == probe_identity) {
                     index
@@ -2767,6 +2300,14 @@ impl AppState {
             }
         };
 
+        let addr = match Listeners::new(&addr, socks_port, http_port) {
+            Ok(listeners) => listeners.bind.to_string(),
+            Err(error) => {
+                self.settings_status = format!("✗ {error}");
+                cx.notify();
+                return;
+            }
+        };
         let changed = self.listen_addr != addr
             || self.socks_port != socks_port
             || self.http_port != http_port;
@@ -2775,7 +2316,6 @@ impl AppState {
         self.socks_port = socks_port;
         self.http_port = http_port;
         self.schedule_persist(cx);
-        self.refresh_system_proxy_status(None, cx);
 
         self.settings_status = if changed {
             if self.proxy_running {
@@ -2791,85 +2331,6 @@ impl AppState {
             self.restart_proxy_with_current_state(cx);
         }
         cx.notify();
-    }
-
-    pub(crate) fn enable_system_proxy(&mut self, cx: &mut Context<Self>) {
-        match set_os_proxy(&self.listen_addr, self.http_port) {
-            Ok(()) => {
-                // We set it, so stop_proxy()/"Disconnect" must clear it —
-                // otherwise the system proxy keeps pointing at a dead port.
-                self.system_proxy_managed_by_app = true;
-                self.refresh_system_proxy_status(None, cx);
-            }
-            Err(err) => self.refresh_system_proxy_status(Some(format!("{:#}", err)), cx),
-        }
-    }
-
-    pub(crate) fn disable_system_proxy(&mut self, cx: &mut Context<Self>) {
-        // This is an explicit user action. Legacy/unmanaged settings may be
-        // disabled here; automatic stop/exit paths only restore owned state.
-        let result = if proxy_journal_path().is_some_and(|path| path.exists()) {
-            clear_os_proxy()
-        } else {
-            sockrocket_core::clear_system_proxy()
-        };
-        match result {
-            Ok(()) => {
-                self.system_proxy_managed_by_app = false;
-                self.refresh_system_proxy_status(None, cx);
-            }
-            Err(err) => self.refresh_system_proxy_status(Some(format!("{:#}", err)), cx),
-        }
-    }
-
-    pub(crate) fn refresh_system_proxy_status(
-        &mut self,
-        fallback_error: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let (enabled, status) = if let Some(msg) = fallback_error {
-            (false, format!("Error: {msg}"))
-        } else {
-            current_system_proxy_state()
-        };
-
-        self.system_proxy_enabled = enabled;
-        self.system_proxy_status = status;
-        cx.notify();
-    }
-
-    // === TUN Mode ===
-
-    /// TUN as a whole-app mode switch (the "TUN mode" master toggle).
-    ///
-    /// TUN is a **mode**, not a per-node action: when it is on, all traffic is
-    /// routed through the virtual adapter regardless of which node is selected,
-    /// and it stays on across node switches (the outbound is hot-swapped via
-    /// `tun_swappable`). It also persists (`tun_was_enabled`) so the mode is
-    /// restored on the next launch.
-    ///
-    /// Turning the mode on brings up whatever it depends on: if the local proxy
-    /// is not running yet, this starts it and enables TUN once it is listening,
-    /// rather than telling the user to "start proxy first".
-    pub(crate) fn set_tun_mode(&mut self, on: bool, cx: &mut Context<Self>) {
-        if on {
-            if self.tun_enabled || self.tun_starting {
-                return;
-            }
-            if self.proxy_running {
-                self.start_tun(cx);
-            } else {
-                // auto_connect_on_startup starts the proxy and, because
-                // restore_tun is true, enables TUN once the proxy is listening.
-                self.auto_connect_on_startup(cx, true);
-            }
-        } else if self.tun_enabled || self.tun_starting {
-            self.stop_tun(cx);
-        }
-    }
-
-    pub(crate) fn toggle_tun(&mut self, cx: &mut Context<Self>) {
-        self.set_tun_mode(!self.tun_enabled && !self.tun_starting, cx);
     }
 
     pub(crate) fn start_tun(&mut self, cx: &mut Context<Self>) {
@@ -2891,6 +2352,12 @@ impl AppState {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if !sockrocket_core::tun_privileged() {
             tracing::info!("[tun-elev] not privileged — relaunching elevated off the GPUI thread");
+            if !self.persist_on_exit {
+                self.tun_status = "Cannot restart without a readable configuration.".into();
+                cx.notify();
+                return;
+            }
+            self.elevation_pending = true;
             self.tun_status = "Waiting for administrator approval…".to_string();
             cx.notify();
 
@@ -2898,52 +2365,33 @@ impl AppState {
             // main thread while we hold a mutable borrow of `App` inside this
             // click callback — re-entrant paint/activation can panic. Run on a
             // plain OS thread so the main loop is free before the dialog appears.
-            let generation =
-                crate::persistence::enqueue(self.snapshot_config(), self.config_watch.clone());
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let outcome = crate::persistence::wait(generation)
-                    .and_then(|_| sockrocket_core::relaunch_elevated(&["--tun-admin-pending"]))
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(outcome);
-            });
-
+            let mut snapshot = self.snapshot_config();
+            snapshot.active_node = self.active_proxy_node;
+            let generation = crate::persistence::enqueue(snapshot, self.config_watch.clone());
+            let handle = self.tokio_handle.clone();
             cx.spawn(async move |weak, cx| {
-                for _ in 0..1200 {
-                    match rx.try_recv() {
-                        Ok(Ok(())) => {
-                            tracing::info!("[tun-elev] approved — quitting for elevated instance");
-                            weak.update(cx, |this, cx| {
-                                this.tun_status =
-                                    "Approved — restarting with administrator privileges…".into();
-                                cx.notify();
-                            })
-                            .ok();
-                            let _ = cx.update(|app: &mut App| app.quit());
-                            return;
-                        }
-                        Ok(Err(msg)) => {
-                            tracing::error!("[tun-elev] elevation failed: {msg}");
-                            weak.update(cx, |this, cx| {
-                                this.tun_status = format!("Elevation failed: {msg}");
-                                cx.notify();
-                            })
-                            .ok();
-                            return;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                let result = handle
+                    .spawn_blocking(move || {
+                        crate::persistence::wait(generation)?;
+                        let path = gui_state_path()
+                            .ok_or_else(|| anyhow::anyhow!("Missing config directory"))?;
+                        crate::config_access::with_handoff(&path, || {
+                            sockrocket_core::relaunch_elevated(&["--tun-admin-pending"])
+                        })
+                    })
+                    .await;
+                weak.update(cx, |this, cx| {
+                    this.elevation_pending = false;
+                    match result {
+                        Ok(Ok(())) => cx.quit(),
+                        Ok(Err(error)) => this.tun_status = format!("Elevation failed: {error}"),
+                        Err(_) => this.tun_status = "Administrator approval failed".into(),
                     }
-                    Timer::after(std::time::Duration::from_millis(50)).await;
-                }
+                    cx.notify();
+                })
+                .ok();
             })
             .detach();
-            return;
-        }
-
-        if let Err(error) = ensure_network_guardian() {
-            self.tun_status = format!("Network recovery unavailable: {error}");
-            cx.notify();
             return;
         }
 
@@ -2995,198 +2443,156 @@ impl AppState {
         let manual_mtu = self.tun_mtu;
         let mtu_cache = gui_state_path().map(|path| path.with_file_name("tun-mtu.json"));
 
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(());
         self.tun_stop_tx = Some(stop_tx);
         self.tun_starting = true;
-        self.tun_status = "Preparing TUN driver...".to_string();
+        self.tun_status = "Preparing TUN driver…".into();
         cx.notify();
 
         let handle = self.tokio_handle.clone();
+        let cancellation = stop_rx.clone();
         cx.spawn(async move |weak, cx| {
-            // Step 1: ensure wintun.dll (Windows only, no-op elsewhere)
-            if !sockrocket_core::wintun_dll_available() {
-                weak.update(cx, |this: &mut AppState, cx| {
-                    this.tun_status = "Extracting WinTun driver...".to_string();
-                    cx.notify();
-                })
-                .ok();
-
-                let dll_result = handle.spawn(sockrocket_core::ensure_wintun_dll()).await;
-                match dll_result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => {
-                        weak.update(cx, |this: &mut AppState, cx| {
-                            this.tun_starting = false;
-                            this.tun_stop_tx = None;
-                            this.tun_status = format!("❌ WinTun install failed: {:#}", e);
-                            cx.notify();
-                        })
-                        .ok();
-                        return;
-                    }
-                    Err(e) => {
-                        weak.update(cx, |this: &mut AppState, cx| {
-                            this.tun_starting = false;
-                            this.tun_stop_tx = None;
-                            this.tun_status = format!("❌ WinTun task error: {}", e);
-                            cx.notify();
-                        })
-                        .ok();
-                        return;
-                    }
-                }
-            }
-
-            weak.update(cx, |this: &mut AppState, cx| {
-                this.tun_status = "Starting TUN...".to_string();
-                cx.notify();
-            })
-            .ok();
-
-            // Step 2: Create TUN device
+            // A blocking OS operation cannot be aborted safely. Keep ownership
+            // until it drains, and check for cancellation before each side effect.
             let result = handle
                 .spawn(async move {
-                    // Wrap TUN creation with a timeout to prevent indefinite
-                    // blocking. First-time WinTun adapter creation plus route
-                    // setup can take a while, so allow a generous window.
-                    // NOTE: on timeout the blocking task keeps running in the
-                    // background; it cleans up after itself when it finishes.
-                    let tun_result = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                            // Resolve the proxy server's IP *before* starting
-                            // TUN. setup_tun_routes() points the default route
-                            // at the TUN device, and the proxy server IP is
-                            // what keeps our own outbound traffic from being
-                            // sucked into TUN and deadlocking. Without a
-                            // loop-avoidance route the entire system loses
-                            // network access, so refuse to start rather than
-                            // install a default route we cannot survive.
-                            let mut proxy_server_ips = proxy_server_host
-                                .as_deref()
-                                .map(resolve_to_ips)
-                                .unwrap_or_default();
-                            for host in &group_proxy_hosts {proxy_server_ips.extend(resolve_to_ips(host));}
-                            if proxy_server_ips.is_empty() {
-                                return Err(anyhow::anyhow!(
-                                    "TUN not started: cannot resolve the proxy node's IP address ({}). \
-                                     Without a bypass route the proxy's own traffic would be swallowed \
-                                     by the TUN loop and kill the whole network, so the start was \
-                                     aborted and the current network is unaffected. Pick a resolvable \
-                                     node and try again.",
-                                    proxy_server_host.as_deref().unwrap_or("no node selected")
-                                ));
-                            }
-                            let mtu_targets = if manual_mtu.is_none() {
-                                node.as_ref()
-                                    .map(|n| resolve_to_ips(&n.server))
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            let mtu = sockrocket_core::proxy::tun::mtu::select(
-                                node.as_ref(),
-                                &mtu_targets,
-                                manual_mtu,
-                                mtu_cache.as_deref(),
-                            )?;
-                            let tun_proxy = TunProxy::start_with_mtu_and_stats(
-                                tun_outbound, None, None, tun_stats, mtu,
-                            )?;
-                            let route_info = tun_proxy.route_info();
-                            let route_guard = setup_tun_routes(&route_info, &proxy_server_ips)?;
-                            Ok((tun_proxy, route_guard))
-                        }),
-                    )
-                    .await;
-
-                    match tun_result {
-                        Ok(Ok(inner)) => inner,
-                        Ok(Err(e)) => Err(anyhow::anyhow!("TUN setup task failed: {}", e)),
-                        Err(_) => Err(anyhow::anyhow!(
-                            "TUN startup timed out after 30s — the driver may still be \
-                             initializing in the background; wait a moment and try again."
-                        )),
-                    }
+                    #[cfg(target_os = "windows")]
+                    sockrocket_core::ensure_wintun_dll().await?;
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        let check = || -> anyhow::Result<()> {
+                            anyhow::ensure!(
+                                matches!(cancellation.has_changed(), Ok(false)),
+                                "TUN cancelled"
+                            );
+                            anyhow::ensure!(
+                                std::time::Instant::now() < deadline,
+                                "TUN preparation timed out"
+                            );
+                            Ok(())
+                        };
+                        check()?;
+                        ensure_network_guardian()?;
+                        let mut ips = proxy_server_host
+                            .as_deref()
+                            .map(resolve_to_ips)
+                            .unwrap_or_default();
+                        anyhow::ensure!(!ips.is_empty(), "TUN could not resolve the active node");
+                        let targets = if manual_mtu.is_none() {
+                            ips.as_slice()
+                        } else {
+                            &[]
+                        };
+                        let mtu = sockrocket_core::proxy::tun::mtu::select(
+                            node.as_ref(),
+                            targets,
+                            manual_mtu,
+                            mtu_cache.as_deref(),
+                        )?;
+                        for host in group_proxy_hosts
+                            .into_iter()
+                            .collect::<std::collections::HashSet<_>>()
+                        {
+                            check()?;
+                            ips.extend(resolve_to_ips(&host));
+                        }
+                        check()?;
+                        let tun = TunProxy::start_with_mtu_and_stats(
+                            tun_outbound,
+                            None,
+                            None,
+                            tun_stats,
+                            mtu,
+                        )?;
+                        check()?;
+                        let guard = setup_tun_routes(&tun.route_info(), &ips)?;
+                        Ok((tun, guard))
+                    })
+                    .await?
                 })
                 .await;
 
-            match result {
-                Ok(Ok((tun_proxy, route_guard))) => {
-                    weak.update(cx, |this: &mut AppState, cx| {
-                        this.tun_starting = false;
-                        if !this.proxy_running
-                            || this.proxy_session_id != session_id
-                            || this.tun_stop_tx.is_none()
-                        {
-                            this.stop_tun(cx);
-                            return;
-                        }
-                        this.tun_enabled = true;
-                        // Node edits and failovers can complete while TUN starts.
-                        if !this.sync_tun_with_live(cx) {
-                            return;
-                        }
-                        this.tun_status = "✅ TUN active — all traffic proxied".to_string();
-                        // Persist tun_was_enabled=true for the next launch.
-                        this.schedule_persist(cx);
-                        cx.notify();
-                    })
-                    .ok();
-
-                    // Hold TUN alive until stop signal
-                    let _ = stop_rx.await;
-
-                    // Clean up: restore routes then stop TUN
-                    route_guard.restore();
-                    tun_proxy.stop().await;
-
-                    weak.update(cx, |this: &mut AppState, cx| {
-                        this.tun_enabled = false;
-                        this.tun_status = "Disabled".to_string();
-                        // Drop the swappable handle: no TUN is running, so
-                        // nothing should be redirected through it anymore.
-                        this.tun_swappable = None;
-                        // Persist tun_was_enabled=false.
-                        this.schedule_persist(cx);
-                        cx.notify();
-                    })
-                    .ok();
+            let failure = match result {
+                Ok(Ok((mut tun, guard))) => {
+                    let mut unexpected = tun.take_unexpected_exit();
+                    let accepted = weak
+                        .update(cx, |this, cx| {
+                            if !this.proxy_running
+                                || this.proxy_session_id != session_id
+                                || this.tun_stop_tx.is_none()
+                            {
+                                return false;
+                            }
+                            this.tun_starting = false;
+                            this.tun_enabled = true;
+                            if !this.sync_tun_with_live(cx) {
+                                return false;
+                            }
+                            this.tun_status = "✅ TUN active".into();
+                            this.schedule_persist(cx);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    let failed = accepted
+                        && tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => false,
+                            _ = async {
+                                if let Some(rx) = unexpected.take() {
+                                    let _ = rx.await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => true,
+                        };
+                    // Restore first. Closing the adapter first can lose the
+                    // original gateway on macOS.
+                    let _ = handle.spawn_blocking(move || guard.restore()).await;
+                    tun.stop().await;
+                    failed.then(|| t("connection.tun_exit").to_string())
                 }
-                Ok(Err(e)) => {
-                    weak.update(cx, |this: &mut AppState, cx| {
-                        this.tun_starting = false;
-                        this.tun_stop_tx = None;
-                        this.tun_status = format!("❌ {:#}", e);
-                        cx.notify();
-                    })
-                    .ok();
-                }
-                Err(e) => {
-                    weak.update(cx, |this: &mut AppState, cx| {
-                        this.tun_starting = false;
-                        this.tun_stop_tx = None;
-                        this.tun_status = format!("❌ {:#}", e);
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
+                Ok(Err(error)) => Some(format!("✗ {error:#}")),
+                Err(_) => Some(t("connection.tun_exit").to_string()),
+            };
+            weak.update(cx, |this, cx| {
+                let cancelled = this.tun_stop_tx.take().is_none();
+                this.tun_starting = false;
+                this.tun_enabled = false;
+                this.tun_swappable = None;
+                this.tun_status = failure
+                    .filter(|_| !cancelled)
+                    .unwrap_or_else(|| "Disabled".into());
+                // A new request received while the old session was stopping
+                // belongs to the new session, even if the old setup failed.
+                this.start_requested_tun(cx);
+                this.schedule_persist(cx);
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
 
     pub(crate) fn stop_tun(&mut self, cx: &mut Context<Self>) {
+        self.tun_requested = false;
         if let Some(tx) = self.tun_stop_tx.take() {
             let _ = tx.send(());
+            self.tun_status = "Stopping TUN...".into();
+        } else if !self.elevation_pending {
+            self.tun_status = "Disabled".into();
         }
-        self.tun_status = "Stopping TUN...".to_string();
+        self.schedule_persist(cx);
         cx.notify();
     }
 
     // === Node Management ===
 
-    fn clear_node_indices(&mut self) {
+    pub(crate) fn clear_node_indices(&mut self) {
+        self.editing_node_index = None;
+        self.qr_expanded_node = None;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
         self.latency_testing.clear();
         self.latency_failed.clear();
         self.latency_fail_reason.clear();
@@ -3247,6 +2653,10 @@ impl AppState {
             self.stop_proxy(cx);
         }
         self.nodes.remove(index);
+        self.editing_node_index = None;
+        self.qr_expanded_node = None;
+        self.auto_select_best = false;
+        self.group_test_pending = None;
         // Adjust selected/active indices
         if let Some(sel) = self.selected_node {
             if sel == index {
@@ -3291,73 +2701,7 @@ impl AppState {
     }
 
     pub(crate) fn delete_all_nodes(&mut self, cx: &mut Context<Self>) {
-        if self.nodes.is_empty() {
-            return;
-        }
-        if self.proxy_running {
-            self.stop_proxy(cx);
-        }
-        self.nodes.clear();
-        self.selected_node = None;
-        self.active_proxy_node = None;
-        self.schedule_persist(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn add_node_from_uri(&mut self, cx: &mut Context<Self>) {
-        let uri = self.node_uri_input.read(cx).value().trim().to_string();
-        if uri.is_empty() {
-            self.import_status = "⚠ Please paste a proxy share link".to_string();
-            cx.notify();
-            return;
-        }
-
-        // Support pasting multiple URIs separated by newlines
-        let uris: Vec<&str> = uri
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect();
-        let _edit = self.begin_live_catalog_edit();
-        let mut added = 0u32;
-        let mut errors = Vec::new();
-        for u in &uris {
-            match parse_proxy_uri(u) {
-                Ok(mut node) => {
-                    let normalized =
-                        sockrocket_core::config::model::decode_display_name(&node.name);
-                    node.name = normalized;
-                    self.nodes.push(node);
-                    added += 1;
-                }
-                Err(e) => {
-                    let _ = e;
-                    errors
-                        .push("Invalid node URI; check its format and required fields".to_string());
-                }
-            }
-        }
-
-        self.import_status = if errors.is_empty() {
-            format!("✓ Added {} node(s) from URI", added)
-        } else if added > 0 {
-            format!(
-                "✓ Added {} node(s), {} failed: {}",
-                added,
-                errors.len(),
-                errors[0]
-            )
-        } else {
-            format!("✗ Failed: {}", errors[0])
-        };
-
-        if added > 0 {
-            if self.active_proxy_node.is_some() {
-                self.refresh_live_catalog(cx);
-            }
-            self.schedule_persist(cx);
-        }
-        cx.notify();
+        self.clear_nodes(cx);
     }
 
     pub(crate) fn sort_nodes_by_latency(&mut self, cx: &mut Context<Self>) {
@@ -3365,6 +2709,8 @@ impl AppState {
         let remap = sockrocket_gui::node_list::sort_by_latency(&mut self.nodes);
         let map = |i: usize| remap.get(i).copied();
         self.selected_node = self.selected_node.and_then(map);
+        self.editing_node_index = self.editing_node_index.and_then(map);
+        self.qr_expanded_node = self.qr_expanded_node.and_then(map);
         self.active_proxy_node = self.active_proxy_node.and_then(map);
         self.selected_node_indices = self.selected_node_indices.drain().filter_map(map).collect();
         self.latency_failed = self.latency_failed.drain().filter_map(map).collect();
@@ -3391,6 +2737,9 @@ impl AppState {
     /// Mirrors the construction in `start_proxy` so node switches can produce
     /// the same outbound without going through a full restart.
     fn build_current_outbound(&self) -> Option<SharedOutbound> {
+        if self.proxy_mode == ProxyMode::Direct {
+            return Some(SharedOutbound::direct());
+        }
         let node = self.selected_node.and_then(|i| self.nodes.get(i))?;
         let outbound = match create_outbound(node) {
             Ok(o) => o,
@@ -3485,17 +2834,7 @@ impl AppState {
         let mut swapped = false;
         if let Some(swappable) = &self.proxy_swappable {
             swappable.publish(final_outbound.clone(), dns_config.clone());
-            if self.health_check.enabled
-                && let Some(tx) = &self.proxy_health_tx
-                && tx
-                    .send(HealthCheckSetup::for_live_proxy(
-                        self.health_check.clone(),
-                        self.nodes.clone(),
-                        self.selected_node,
-                        swappable.clone(),
-                    ))
-                    .is_err()
-            {
+            if !self.send_health_policy(self.selected_node) {
                 return false;
             }
             swapped = true;
@@ -3508,6 +2847,7 @@ impl AppState {
         }
         if swapped {
             self.active_proxy_node = self.selected_node;
+            self.retry_validation(cx);
             tracing::info!(
                 "hot-swapped outbound to {:?} (tun_enabled={})",
                 self.selected_node.map(|i| self.nodes[i].name.clone()),
@@ -3520,31 +2860,13 @@ impl AppState {
 
     pub(crate) fn select_node(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected_node = Some(index);
+        self.auto_select_best = false;
         self.schedule_persist(cx);
         cx.notify();
     }
 
-    /// Double-click on a node row: select it and, when the proxy is running,
-    /// restart it on the new node (listeners rebound after a short gap).
     pub(crate) fn switch_to_node(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.nodes.len() {
-            return;
-        }
-        self.selected_node = Some(index);
-        self.schedule_persist(cx);
-        if self.proxy_running {
-            // Prefer swapping the live outbound: it keeps the local listeners
-            // bound and, crucially, keeps TUN up — a full restart would drop
-            // the default route on every node change.
-            if !self.apply_outbound_hot_swap(cx) {
-                self.restart_proxy_with_current_state(cx);
-            }
-        } else {
-            // Proxy not running: double-click means "use this node now" —
-            // start the proxy on it.
-            self.start_proxy(cx);
-        }
-        cx.notify();
+        self.activate_node(index, cx);
     }
 
     pub(crate) fn set_proxy_mode(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
@@ -3554,9 +2876,8 @@ impl AppState {
         self.proxy_mode = mode;
         self.schedule_persist(cx);
 
-        // If proxy is running, restart with new mode
         if self.proxy_running {
-            self.restart_proxy_with_current_state(cx);
+            self.refresh_live_catalog(cx);
         }
         cx.notify();
     }
@@ -3571,7 +2892,11 @@ impl AppState {
     }
 
     pub(crate) fn activate_node(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.nodes.len() {
+            return;
+        }
         self.selected_node = Some(index);
+        self.auto_select_best = false;
 
         // Already connected to this node — nothing to do.
         if self.proxy_running && self.active_proxy_node == Some(index) {
@@ -3582,7 +2907,10 @@ impl AppState {
         if self.proxy_running {
             // Same as switch_to_node: swap in place so TUN stays up.
             if !self.apply_outbound_hot_swap(cx) {
+                self.active_proxy_node = Some(index);
                 self.restart_proxy_with_current_state(cx);
+            } else {
+                self.schedule_persist(cx);
             }
             return;
         }
@@ -3598,11 +2926,11 @@ impl AppState {
             self.persistence_error = Some("Saved configuration must be reloaded before changes can be saved. Existing data has been preserved.".to_string());
             return;
         }
-        let config = self.snapshot_config();
+        let config = self.storage_snapshot();
 
         // Keep the LAN share server (if running) serving the latest list.
         if let Ok(mut state) = self.share_state.write() {
-            state.nodes = self.export_scope_nodes();
+            state.nodes = self.shared_nodes();
         }
 
         let generation = crate::persistence::enqueue(config, self.config_watch.clone());
@@ -3681,7 +3009,7 @@ impl AppState {
             cx.notify();
             return;
         }
-        if self.tun_starting || self.proxy_validation_cancel_tx.is_some() {
+        if self.tun_starting || self.proxy_verifying {
             self.settings_status =
                 "⚠ Wait for the current connection attempt before applying DNS.".into();
             cx.notify();
@@ -3689,7 +3017,11 @@ impl AppState {
         }
         let previous = self.dns.clone();
         self.dns = Some(settings.clone());
-        if (self.proxy_running || self.tun_enabled) && !self.apply_outbound_hot_swap(cx) {
+        let highlighted = self.selected_node;
+        self.selected_node = self.active_proxy_node;
+        let applied = !self.proxy_running || self.apply_outbound_hot_swap(cx);
+        self.selected_node = highlighted;
+        if !applied {
             self.dns = previous;
             self.settings_status =
                 "✗ DNS could not be applied. Current saved settings were retained.".into();
@@ -3724,8 +3056,10 @@ impl AppState {
             paused_device_sources: self.paused_device_sources.clone(),
             device_rule_groups: self.device_rule_groups.clone(),
             remote_rules: self.remote_rules.clone(),
-            auto_connect: self.proxy_running,
-            tun_was_enabled: self.tun_enabled,
+            auto_system_proxy: self.auto_system_proxy,
+            resume_on_launch: self.resume_on_launch,
+            auto_connect: self.proxy_running || self.reconnect_pending,
+            tun_was_enabled: self.tun_requested || self.tun_stop_tx.is_some(),
             health_check: self.health_check.clone(),
             // User-defined proxy groups (Groups page); members are node
             // fingerprints, so the list round-trips through restarts and
@@ -3734,6 +3068,14 @@ impl AppState {
             locale: sockrocket_gui::i18n::current_locale().id().to_string(),
             theme: current_theme().name().to_owned(),
         }
+    }
+
+    /// A highlighted row is independent of the connected exit. Restore the
+    /// latter after a relaunch, while catalog edits still remap both indices.
+    fn storage_snapshot(&self) -> AppConfig {
+        let mut config = self.snapshot_config();
+        config.active_node = self.active_proxy_node.or(self.selected_node);
+        config
     }
 
     /// Commit user edits before returning to the event loop, so an immediate
@@ -3745,9 +3087,9 @@ impl AppState {
             return;
         }
         if let Ok(mut state) = self.share_state.write() {
-            state.nodes = self.export_scope_nodes();
+            state.nodes = self.shared_nodes();
         }
-        crate::persistence::enqueue(self.snapshot_config(), self.config_watch.clone());
+        crate::persistence::enqueue(self.storage_snapshot(), self.config_watch.clone());
         if self.persistence_waiting {
             return;
         }
@@ -3820,106 +3162,100 @@ impl AppState {
         let revision = sub.refresh_revision.clone();
         let socks = self.subscription_proxy_addr();
 
-        tracing::info!("Auto-refreshing a subscription");
         cx.spawn(async move |weak, cx| {
-            let last_err = match handle
+            let result = handle
                 .spawn(async move { fetch_subscription_report_with(&sub, socks).await })
-                .await
-            {
-                Ok(Ok(report)) if report.nodes.is_empty() => "No usable nodes".to_string(),
-                Ok(Ok(report)) => {
-                    weak.update(cx, |this: &mut AppState, cx| {
-                        let Some(current_index) = this
-                            .subscriptions
-                            .iter()
-                            .position(|s| s.url == url && s.refresh_revision == revision)
-                        else {
-                            this.refreshing_subscriptions.remove(&url);
-                            cx.notify();
-                            return;
-                        };
-                        let mut new_nodes = report.nodes;
-                        normalize_node_names(&mut new_nodes);
-                        let count = new_nodes.len();
-                        let snapshot = SubscriptionRefreshSnapshot {
-                            url: url.clone(),
-                            revision,
-                            skipped_entries: report.skipped_entries,
-                        };
-                        snapshot.retain_unparsed_nodes(&this.nodes, &mut new_nodes);
-                        let retained = new_nodes.len() - count;
-                        let _edit = this.begin_live_catalog_edit();
-                        let mut config = this.snapshot_config();
-                        let migrations =
-                            sockrocket_core::config::dedup::refresh_with_dns_migrations(
-                                &mut config,
-                                vec![(url.clone(), new_nodes)],
-                            )
-                            .unwrap_or_default();
-                        let catalog_changed = node_catalog_identity(&this.nodes)
-                            != node_catalog_identity(&config.nodes);
-                        let previous = this.active_proxy_node;
-                        if catalog_changed {
-                            this.active_proxy_node =
-                                previous.and_then(|i| this.nodes.get(i)).and_then(|node| {
-                                    refreshed_node_index(node, &config.nodes, &migrations)
-                                });
-                            this.clear_node_indices();
-                        }
-                        // Unlike the router, the desktop supports no selection at all.
-                        this.selected_node = this.selected_node.and(config.active_node);
-                        this.nodes = config.nodes;
-                        this.subscriptions = config.subscriptions;
-                        this.groups = config.groups;
-                        this.paused_device_sources = config.paused_device_sources;
-                        this.listeners = config.listeners;
-                        this.device_rule_groups = config.device_rule_groups;
-                        this.remote_rules = config.remote_rules;
-                        (this.rules, this.router_rules) =
-                            sockrocket_gui::desktop_rules::split(config.rules);
-                        if catalog_changed && previous.is_some() {
-                            this.refresh_live_catalog(cx);
-                        }
-
-                        this.refreshing_subscriptions.remove(&url);
-                        this.import_status = format!(
-                            "✓ Refreshed '{}': {} nodes",
-                            this.subscriptions
-                                .get(current_index)
-                                .map(|s| s.name.as_str())
-                                .unwrap_or("subscription"),
-                            count
-                        );
-                        if retained > 0 {
-                            this.import_status.push_str(&format!(
-                                " (partial import, kept {retained} previous nodes)"
-                            ));
-                        }
-                        this.schedule_persist(cx);
-                        cx.notify();
-                    })
-                    .ok();
-                    return;
-                }
-                Ok(Err(e)) => format!("{:#}", e),
-                Err(e) => format!("task: {:#}", e),
-            };
-            tracing::warn!(
-                "Auto-refresh of subscription {} failed: {}",
-                sub_index,
-                last_err
-            );
-            // Show failure in the import status bar so the user sees it in the Config tab.
-            weak.update(cx, |this: &mut AppState, cx| {
-                let name = this
+                .await;
+            weak.update(cx, |this, cx| {
+                this.refreshing_subscriptions.remove(&url);
+                cx.notify();
+                let Some(current_index) = this
                     .subscriptions
                     .iter()
-                    .find(|s| s.url == url)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| "subscription".to_string());
-                this.refreshing_subscriptions.remove(&url);
-                this.import_status = format!("⚠ Refresh failed for '{}': {}", name, last_err);
-                cx.notify();
+                    .position(|s| s.url == url && s.refresh_revision == revision)
+                else {
+                    return;
+                };
+                let report = match result {
+                    Ok(Ok(report)) if !report.nodes.is_empty() => report,
+                    _ => {
+                        tracing::warn!("Subscription {} refresh failed", current_index);
+                        this.import_status = format!(
+                            "{} · {}",
+                            t("config.subscription_failed"),
+                            sockrocket_gui::node_actions::subscription_name(
+                                &this.subscriptions[current_index],
+                                current_index
+                            )
+                        );
+                        return;
+                    }
+                };
+                let first_import = this.nodes.is_empty();
+                let mut new_nodes = report.nodes;
+                normalize_node_names(&mut new_nodes);
+                let count = new_nodes.len();
+                let snapshot = SubscriptionRefreshSnapshot {
+                    url: url.clone(),
+                    revision,
+                    skipped_entries: report.skipped_entries,
+                };
+                snapshot.retain_unparsed_nodes(&this.nodes, &mut new_nodes);
+                let retained = new_nodes.len() - count;
+                let _edit = this.begin_live_catalog_edit();
+                let mut config = this.snapshot_config();
+                let migrations = sockrocket_core::config::dedup::refresh_with_dns_migrations(
+                    &mut config,
+                    vec![(url.clone(), new_nodes)],
+                )
+                .unwrap_or_default();
+                let catalog_changed =
+                    node_catalog_identity(&this.nodes) != node_catalog_identity(&config.nodes);
+                let previous = this.active_proxy_node;
+                if catalog_changed {
+                    this.active_proxy_node = previous
+                        .and_then(|i| this.nodes.get(i))
+                        .and_then(|node| refreshed_node_index(node, &config.nodes, &migrations));
+                    this.clear_node_indices();
+                }
+                // Unlike the router, the desktop supports no selection at all.
+                this.selected_node = if first_import && !config.nodes.is_empty() {
+                    Some(0)
+                } else {
+                    this.selected_node.and(config.active_node)
+                };
+                this.nodes = config.nodes;
+                this.subscriptions = config.subscriptions;
+                this.groups = config.groups;
+                this.paused_device_sources = config.paused_device_sources;
+                this.listeners = config.listeners;
+                this.device_rule_groups = config.device_rule_groups;
+                this.remote_rules = config.remote_rules;
+                (this.rules, this.router_rules) =
+                    sockrocket_gui::desktop_rules::split(config.rules);
+                if catalog_changed && previous.is_some() {
+                    this.refresh_live_catalog(cx);
+                }
+
+                this.import_status = format!(
+                    "✓ {} · {} {}",
+                    sockrocket_gui::node_actions::subscription_name(
+                        &this.subscriptions[current_index],
+                        current_index
+                    ),
+                    count,
+                    t("nav.nodes")
+                );
+                if report.skipped_entries > 0 {
+                    this.import_status.push_str(&format!(
+                        " · {} {} · {} {}",
+                        report.skipped_entries,
+                        t("subscription.skipped"),
+                        retained,
+                        t("subscription.retained")
+                    ));
+                }
+                this.schedule_persist(cx);
             })
             .ok();
         })
@@ -3952,67 +3288,6 @@ impl AppState {
         for i in stale {
             self.refresh_subscription(i, cx);
         }
-    }
-
-    /// Start the periodic auto-refresh background task.
-    /// Called once at startup; checks for stale subscriptions every 30 minutes.
-    pub(crate) fn auto_connect_on_startup(&mut self, cx: &mut Context<Self>, restore_tun: bool) {
-        let handle = self.tokio_handle.clone();
-        cx.spawn(async move |weak, cx| {
-            // Short delay to let the UI fully initialize before connecting.
-            handle
-                .spawn(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                })
-                .await
-                .ok();
-
-            let proxy_started = weak
-                .update(cx, |this: &mut AppState, cx| {
-                    tracing::info!("Auto-reconnecting to last active node...");
-                    this.start_proxy(cx);
-                    true
-                })
-                .unwrap_or(false);
-
-            if !restore_tun || !proxy_started {
-                return;
-            }
-
-            // Wait for proxy to finish starting before re-enabling TUN.
-            // See the note in restart_proxy_with_current_state: the old TUN
-            // needs to finish tearing down (routes restored + wintun adapter
-            // closed) before a new one can be built, otherwise the new node's
-            // IP is missing from the bypass routes. Allow 20s.
-            for _ in 0..133 {
-                handle
-                    .spawn(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                    })
-                    .await
-                    .ok();
-
-                let tun_started = weak
-                    .update(cx, |this: &mut AppState, cx| {
-                        if this.tun_enabled || !this.proxy_running {
-                            false
-                        } else {
-                            tracing::info!("Restoring TUN mode after auto-reconnect...");
-                            // No window handle available here; only reachable
-                            // when privileged, so start_tun's UAC path (the
-                            // only `window` user) is never taken.
-                            this.start_tun(cx);
-                            true
-                        }
-                    })
-                    .unwrap_or(false);
-
-                if tun_started {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn start_auto_refresh(&mut self, cx: &mut Context<Self>) {
@@ -4149,7 +3424,15 @@ impl AppState {
                 self.ipv6_mode = new_config.ipv6_mode;
                 self.tun_mtu = new_config.tun_mtu;
                 self.proxy_mode = new_config.proxy_mode.clone();
-                let health_was_enabled = self.health_check.enabled;
+                self.resume_on_launch = new_config.resume_on_launch;
+                self.auto_system_proxy = new_config.auto_system_proxy;
+                sockrocket_gui::i18n::set_locale(sockrocket_gui::i18n::parse_locale(
+                    &new_config.locale,
+                ));
+                if !self.auto_system_proxy {
+                    self.reconcile_system_proxy(cx);
+                }
+                self.sync_share_state();
                 self.health_check = new_config.health_check.clone();
                 // External group edits apply immediately; clamp index-keyed
                 // Groups page UI state against the new list.
@@ -4191,16 +3474,11 @@ impl AppState {
                     );
                 }
 
-                if self.proxy_running && restart_fields.is_empty() {
-                    if self.health_check.enabled || health_was_enabled {
-                        // The health monitor holds a node/rules snapshot;
-                        // restart the proxy so it rebuilds from fresh state.
-                        self.restart_proxy_with_current_state(cx);
-                    } else {
-                        if !self.apply_outbound_hot_swap(cx) {
-                            self.restart_proxy_with_current_state(cx);
-                        }
-                    }
+                if self.proxy_running {
+                    // Keep the actually bound ports until the next restart. Apply
+                    // the new catalog now so an old index never points at a new row.
+                    self.active_proxy_node = self.selected_node;
+                    self.refresh_live_catalog(cx);
                 }
                 cx.notify();
             }
@@ -4243,13 +3521,28 @@ impl AppState {
         self.health_config_changed(cx);
     }
 
+    fn send_health_policy(&self, index: Option<usize>) -> bool {
+        let (Some(live), Some(tx)) = (&self.proxy_swappable, &self.proxy_health_tx) else {
+            return false;
+        };
+        let setup =
+            (self.health_check.enabled && self.proxy_mode != ProxyMode::Direct).then(|| {
+                HealthCheckSetup::for_live_proxy(
+                    self.health_check.clone(),
+                    self.nodes.clone(),
+                    index,
+                    live.clone(),
+                )
+            });
+        tx.send(setup).is_ok()
+    }
+
     pub(crate) fn health_config_changed(&mut self, cx: &mut Context<Self>) {
-        self.schedule_persist(cx);
-        // The monitor takes its config at spawn time — restart the proxy so
-        // the running monitor picks up the new settings.
-        if self.proxy_running {
+        self.health_status.clear();
+        if self.proxy_running && !self.send_health_policy(self.active_proxy_node) {
             self.restart_proxy_with_current_state(cx);
         }
+        self.schedule_persist(cx);
         cx.notify();
     }
 }
@@ -4955,7 +4248,7 @@ impl AppState {
             format!(
                 "{}{}",
                 msg,
-                sockrocket_gui::i18n::t("rules.status.restarted")
+                sockrocket_gui::i18n::t("rules.status.reloaded")
             )
         } else {
             msg.to_string()
@@ -4964,7 +4257,7 @@ impl AppState {
         self.pending_persist = false;
         self.schedule_persist(cx);
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
-            self.restart_proxy_with_current_state(cx);
+            self.refresh_live_catalog(cx);
         }
         self.schedule_rules_status_clear(cx);
         cx.notify();
@@ -5270,8 +4563,8 @@ impl AppState {
         self.rules_status = sockrocket_gui::i18n::t("rules.status.removed").to_string();
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             self.rules_status
-                .push_str(sockrocket_gui::i18n::t("rules.status.restarted"));
-            self.restart_proxy_with_current_state(cx);
+                .push_str(sockrocket_gui::i18n::t("rules.status.reloaded"));
+            self.refresh_live_catalog(cx);
         }
         self.pending_persist = false;
         self.schedule_persist(cx);
@@ -5445,13 +4738,13 @@ impl AppState {
         self.prune_rule_group_links();
         normalize_rule_priorities(&mut self.rules);
         self.rules_status = if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
-            "✓ China Direct preset loaded. Restarting Rule mode to apply changes.".to_string()
+            "✓ China Direct preset loaded. Rule mode updated.".to_string()
         } else {
             "✓ China Direct preset loaded (geoip:CN uses built-in mainland CIDRs)".to_string()
         };
         self.schedule_persist(cx);
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
-            self.restart_proxy_with_current_state(cx);
+            self.refresh_live_catalog(cx);
         }
         cx.notify();
     }
@@ -5464,8 +4757,8 @@ impl AppState {
         self.rules_status = sockrocket_gui::i18n::t("rules.status.cleared").to_string();
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             self.rules_status
-                .push_str(sockrocket_gui::i18n::t("rules.status.restarted"));
-            self.restart_proxy_with_current_state(cx);
+                .push_str(sockrocket_gui::i18n::t("rules.status.reloaded"));
+            self.refresh_live_catalog(cx);
         }
         self.pending_persist = false;
         self.schedule_persist(cx);
@@ -5547,8 +4840,8 @@ impl AppState {
         );
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             self.rules_status
-                .push_str(sockrocket_gui::i18n::t("rules.status.restarted"));
-            self.restart_proxy_with_current_state(cx);
+                .push_str(sockrocket_gui::i18n::t("rules.status.reloaded"));
+            self.refresh_live_catalog(cx);
         }
         self.pending_persist = false;
         self.schedule_persist(cx);
@@ -5596,8 +4889,8 @@ impl AppState {
         );
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             self.rules_status
-                .push_str(sockrocket_gui::i18n::t("rules.status.restarted"));
-            self.restart_proxy_with_current_state(cx);
+                .push_str(sockrocket_gui::i18n::t("rules.status.reloaded"));
+            self.refresh_live_catalog(cx);
         }
         self.pending_persist = false;
         self.schedule_persist(cx);
@@ -5637,8 +4930,8 @@ impl AppState {
         );
         if self.proxy_running && self.proxy_mode == ProxyMode::Rule {
             self.rules_status
-                .push_str(sockrocket_gui::i18n::t("rules.status.restarted"));
-            self.restart_proxy_with_current_state(cx);
+                .push_str(sockrocket_gui::i18n::t("rules.status.reloaded"));
+            self.refresh_live_catalog(cx);
         }
         self.pending_persist = false;
         self.schedule_persist(cx);
@@ -5695,7 +4988,15 @@ pub(crate) fn ui_font() -> Font {
             "PingFang SC".to_string(),
         ]));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Noto Sans CJK SC".into(),
+            "WenQuanYi Micro Hei".into(),
+            "DejaVu Sans".into(),
+        ]));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         // Windows-only fallbacks (gpui errors on missing names).
         font.fallbacks = Some(FontFallbacks::from_fonts(vec![
@@ -5710,158 +5011,6 @@ pub(crate) fn ui_font() -> Font {
 
 pub(crate) fn localized_font() -> Font {
     ui_font()
-}
-
-pub(crate) async fn verify_local_http_proxy(
-    listen_addr: &str,
-    http_port: u16,
-    timeout: std::time::Duration,
-    direct_mode: bool,
-) -> anyhow::Result<String> {
-    // Brief startup delay: let the proxy finish route table setup and any
-    // per-protocol handshaking before we start probing.  800ms is enough for
-    // the local listener to be ready; further latency is absorbed by the probe
-    // timeout itself.
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-
-    // Quick liveness check: verify the local port is accepting connections
-    // before sending any external CONNECT requests.  This avoids wasting the
-    // full probe timeout when the proxy failed to bind.
-    let local_ok = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tokio::net::TcpStream::connect((listen_addr, http_port)),
-    )
-    .await;
-    if !matches!(local_ok, Ok(Ok(_))) {
-        anyhow::bail!(
-            "local proxy not accepting connections on {}:{}",
-            listen_addr,
-            http_port
-        );
-    }
-
-    // Direct mode has no remote node: the local relay forwarding straight to
-    // the internet IS the whole outbound. Probing gstatic/cloudflare/dns.google
-    // is meaningless here — on a censored network they are unreachable directly,
-    // which previously made Direct mode always fail validation and left the
-    // system proxy unset ("cannot access anything"). The liveness check above
-    // is all the confidence Direct mode needs.
-    if direct_mode {
-        return Ok("Direct relay responding".to_string());
-    }
-
-    // Per-probe timeout: use a shorter first-attempt timeout so we can
-    // iterate to the retry faster when the node is temporarily slow.
-    let first_timeout = std::cmp::min(timeout, std::time::Duration::from_secs(5));
-
-    // Three well-known CONNECT-friendly endpoints.  They are probed in
-    // parallel; a single success is sufficient to declare the proxy healthy.
-    let mut errors = Vec::new();
-
-    for attempt in 1..=2u32 {
-        let probe_timeout = if attempt == 1 { first_timeout } else { timeout };
-        let (r1, r2, r3) = tokio::join!(
-            verify_local_http_proxy_once(listen_addr, http_port, probe_timeout, "www.gstatic.com",),
-            verify_local_http_proxy_once(
-                listen_addr,
-                http_port,
-                probe_timeout,
-                "cp.cloudflare.com",
-            ),
-            verify_local_http_proxy_once(listen_addr, http_port, probe_timeout, "dns.google",),
-        );
-        match (r1, r2, r3) {
-            // Any single success counts: proxy is reachable.
-            (Ok(s), _, _) | (_, Ok(s), _) | (_, _, Ok(s)) => {
-                return if attempt == 1 {
-                    Ok(format!("Connected — {}", s))
-                } else {
-                    Ok(format!("Connected — {} (after retry)", s))
-                };
-            }
-            (Err(e1), Err(e2), Err(e3)) => {
-                errors.push(format!(
-                    "attempt {}: gstatic: {}; cloudflare: {}; dns.google: {}",
-                    attempt, e1, e2, e3
-                ));
-                if attempt < 2 {
-                    // Wait briefly before retrying — lets transient proxy
-                    // warm-up issues resolve without a long global timeout.
-                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                }
-            }
-        }
-    }
-
-    anyhow::bail!(
-        "internet reachability check failed after retries: {}",
-        errors.join(" | ")
-    );
-}
-
-pub(crate) async fn verify_local_http_proxy_once(
-    listen_addr: &str,
-    http_port: u16,
-    timeout: std::time::Duration,
-    target_host: &str,
-) -> anyhow::Result<String> {
-    // Use a short timeout for the local TCP connect (proxy should be on localhost)
-    let connect_timeout = std::cmp::min(timeout, std::time::Duration::from_secs(2));
-    let mut stream = tokio::time::timeout(
-        connect_timeout,
-        tokio::net::TcpStream::connect((listen_addr, http_port)),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "local proxy not responding on {}:{}",
-            listen_addr,
-            http_port
-        )
-    })??;
-
-    let connect_request = format!(
-        "CONNECT {0}:443 HTTP/1.1\r\nHost: {0}:443\r\nProxy-Connection: keep-alive\r\n\r\n",
-        target_host
-    );
-    stream.write_all(connect_request.as_bytes()).await?;
-
-    let mut buf = vec![0u8; 4096];
-    let read = tokio::time::timeout(timeout, stream.read(&mut buf))
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "proxy did not respond within {}s — node may be unreachable or slow",
-                timeout.as_secs()
-            )
-        })??;
-    if read == 0 {
-        anyhow::bail!("proxy closed connection without a response");
-    }
-
-    let response = String::from_utf8_lossy(&buf[..read]);
-    let status_line = response
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !status_line.starts_with("HTTP/1.") {
-        anyhow::bail!("unexpected proxy response: {}", status_line);
-    }
-    // Accept "200" anywhere after the HTTP version — some proxies omit
-    // the trailing space (e.g. "HTTP/1.1 200" without a reason phrase).
-    let code = status_line.split(' ').nth(1).unwrap_or_default().trim();
-    if code != "200" {
-        anyhow::bail!("tunnel establishment failed: {}", status_line);
-    }
-
-    // CONNECT 200 means the local proxy successfully connected to the upstream
-    // node and established a tunnel.  That is sufficient proof the proxy is
-    // routing traffic.  A full TLS handshake through the tunnel is skipped
-    // because many VPN nodes perform TLS interception or have stricter TLS
-    // policies for outbound verification probes, causing false negatives.
-    Ok(format!("tunnel established via {}", target_host))
 }
 
 /// One-shot migrate of `gui-state.yaml` from a legacy Windows path
@@ -5987,11 +5136,11 @@ pub(crate) fn save_gui_state(
     // If the primary is corrupt, preserve the valid backup used for recovery.
     let backup_existing = if path.exists() {
         let existing = std::fs::read_to_string(&path)?;
-        if serde_yaml::from_str::<AppConfig>(&existing).is_ok() {
+        if AppConfig::from_yaml_str(&existing).is_ok() {
             true
         } else {
             let backup = std::fs::read_to_string(path.with_extension("yaml.bak"))?;
-            serde_yaml::from_str::<AppConfig>(&backup)?;
+            AppConfig::from_yaml_str(&backup)?;
             false
         }
     } else {
@@ -6009,24 +5158,25 @@ pub(crate) fn save_gui_state(
 /// Directory holding `gui-state.yaml` and other persistent app data.
 ///
 /// Resolution is **platform-first**:
-/// - Windows -> %APPDATA% (fallback HOME if APPDATA is missing)
+/// - Windows -> %APPDATA% (fall back to HOME then USERPROFILE)
 /// - macOS   -> ~/Library/Application Support
 /// - Linux   -> $XDG_CONFIG_HOME or ~/.config
 pub(crate) fn gui_state_path() -> Option<PathBuf> {
-    let base: PathBuf = if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA")
+    let absolute = |key: &str| {
+        std::env::var_os(key)
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?
+            .filter(|p| p.is_absolute())
+    };
+    let base = if cfg!(target_os = "windows") {
+        absolute("APPDATA")
+            .or_else(|| absolute("HOME"))
+            .or_else(|| absolute("USERPROFILE").map(|p| p.join("AppData").join("Roaming")))?
     } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-        })?
+        absolute("HOME")?
+            .join("Library")
+            .join("Application Support")
     } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?
+        absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|p| p.join(".config")))?
     };
     Some(base.join("sockrocket").join("gui-state.yaml"))
 }
@@ -6136,18 +5286,6 @@ pub(crate) fn auth_summary(protocol: &ProxyProtocol) -> String {
         ProxyProtocol::Mieru { .. } => "Username and password".into(),
         ProxyProtocol::AnyTls { .. } => "Password auth".to_string(),
         ProxyProtocol::Wireguard { .. } => "WireGuard key pair".to_string(),
-    }
-}
-
-pub(crate) fn protocol_note(protocol: &ProxyProtocol) -> &'static str {
-    match protocol {
-        ProxyProtocol::Tuic { .. } => {
-            "Activating a TUIC node points the system proxy at the local HTTP proxy port so desktop traffic is captured."
-        }
-        ProxyProtocol::VMess { .. } | ProxyProtocol::VLess { .. } => {
-            "Transport and TLS details for VMess / VLESS are shown under Transport."
-        }
-        _ => "Select a node to activate it; once active the real Active state is shown.",
     }
 }
 

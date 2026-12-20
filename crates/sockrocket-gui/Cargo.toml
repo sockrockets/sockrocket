@@ -21,7 +21,7 @@ test = false
 winresource = "0.1"
 
 [dependencies]
-sockrocket-core = { workspace = true }
+sockrocket-core = { workspace = true, features = ["desktop-system-proxy"] }
 gpui = { workspace = true }
 gpui-component = { workspace = true }
 tokio = { workspace = true }

@@ -1,4 +1,13 @@
-use anyhow::{Context, Result, bail};
+#[cfg(all(target_os = "linux", feature = "desktop-system-proxy"))]
+use crate::managed_proxy::linux as backend;
+#[cfg(target_os = "windows")]
+use crate::managed_proxy::windows as backend;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(feature = "desktop-system-proxy"))
+))]
+use anyhow::Context;
+use anyhow::{Result, bail};
 
 pub const DEFAULT_BYPASS: &str = "localhost,127.0.0.1,::1";
 
@@ -45,34 +54,58 @@ pub fn system_proxy_supported() -> bool {
 
 pub fn get_system_proxy() -> Result<SystemProxyConfig> {
     ensure_supported()?;
-    match sysproxy::Sysproxy::get_system_proxy() {
-        Ok(proxy) => Ok(proxy.into()),
-        Err(sysproxy::Error::ParseStr) => {
-            // sysproxy only understands a bare "IP:port" ProxyServer value.
-            // Windows commonly stores other formats instead — a per-protocol
-            // list ("http=host:port;https=host:port"), a hostname
-            // ("localhost:8080"), or an empty/stale value. None of these are
-            // permission problems; read the registry ourselves and parse it
-            // tolerantly.
-            #[cfg(target_os = "windows")]
-            {
-                windows::get_system_proxy_tolerant()
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                tracing::warn!(
-                    "get_system_proxy: unparseable system proxy value, treating as disabled"
-                );
+    #[cfg(target_os = "windows")]
+    {
+        windows::get_system_proxy_tolerant()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::managed_proxy::macos::current()
+    }
+    #[cfg(all(target_os = "linux", feature = "desktop-system-proxy"))]
+    {
+        backend::get_system_proxy()
+    }
+    #[cfg(all(target_os = "linux", not(feature = "desktop-system-proxy")))]
+    {
+        // Keep the non-desktop build's historical behavior on headless hosts.
+        match sysproxy::Sysproxy::get_system_proxy() {
+            Ok(proxy) => Ok(proxy.into()),
+            Err(sysproxy::Error::ParseStr) => Ok(SystemProxyConfig::disabled()),
+            Err(sysproxy::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 Ok(SystemProxyConfig::disabled())
             }
+            Err(e) => Err(e.into()),
         }
-        Err(sysproxy::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            // ProxyEnable / ProxyServer may simply not exist yet (fresh
-            // system, or proxy never configured). That means "disabled",
-            // not an error.
-            Ok(SystemProxyConfig::disabled())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(SystemProxyConfig::disabled())
+    }
+}
+
+/// Use a connectable loopback address in the listener's own address family.
+/// Only WinINet combines host and port and thus needs brackets on output.
+pub(crate) fn proxy_host(host: &str, port: u16) -> Result<String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let host = host.trim();
+    anyhow::ensure!(port != 0 && !host.is_empty(), "Invalid proxy endpoint");
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        anyhow::ensure!(inner.parse::<Ipv6Addr>().is_ok(), "Invalid bracketed host");
+        return proxy_host(inner, port);
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) if ip.is_unspecified() => Ok(Ipv4Addr::LOCALHOST.to_string()),
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() => Ok(Ipv6Addr::LOCALHOST.to_string()),
+        Ok(ip) => Ok(ip.to_string()),
+        Err(_)
+            if host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_')) =>
+        {
+            Ok(host.into())
         }
-        Err(e) => Err(anyhow::anyhow!("failed to read system proxy: {}", e)),
+        Err(_) => bail!("Invalid system proxy host"),
     }
 }
 
@@ -82,70 +115,70 @@ pub fn set_system_proxy(host: &str, port: u16) -> Result<()> {
 
 pub fn set_system_proxy_with_bypass(host: &str, port: u16, bypass: &str) -> Result<()> {
     ensure_supported()?;
-
-    let host = host.trim();
-    if host.is_empty() {
-        bail!("system proxy host cannot be empty");
+    let host = proxy_host(host, port)?;
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", feature = "desktop-system-proxy")
+    ))]
+    {
+        let desired = backend::desired(&SystemProxyConfig {
+            enabled: true,
+            host,
+            port,
+            bypass: bypass.into(),
+        });
+        crate::managed_proxy::write_verified(&backend::capture()?, &desired)
     }
-    // A wildcard listen address is not a usable proxy destination — clients
-    // cannot connect to 0.0.0.0 / ::. Point them at loopback instead.
-    let host = if host == "0.0.0.0" || host == "::" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-
-    // WinINet prefers a configured PAC URL ("AutoConfigURL") over the manual
-    // proxy. Clear any leftover PAC URL first, otherwise the manual proxy
-    // written below is silently ignored by browsers.
-    #[cfg(target_os = "windows")]
-    windows::clear_pac_url();
-
-    // WinINet stores the proxy as "host:port" (sysproxy's Windows set path
-    // does `format!("{}:{}", host, port)`), so an IPv6 literal must be
-    // bracketed or the registry value becomes unparsable. Other platforms
-    // pass the host as a separate argument and expect it bare.
-    #[cfg(target_os = "windows")]
-    let host = windows::bracket_ipv6_host(host);
-
-    let proxy = sysproxy::Sysproxy {
-        enable: true,
-        host: host.to_string(),
-        port,
-        bypass: bypass.to_string(),
-    };
-
-    // NOTE: sysproxy's Windows set path only writes registry values; the
-    // "failed to parse string" error can only come from *reading* the proxy
-    // (handled in get_system_proxy above), never from setting it. Errors
-    // here are registry write failures, so only permission-related ones get
-    // the Administrator hint.
-    proxy.set_system_proxy().map_err(|e| {
-        let msg = format!("{}", e);
-        if msg.contains("denied") || msg.contains("permission") || msg.contains("access") {
-            anyhow::anyhow!(
-                "failed to set system proxy ({}:{}) — {}\nTry running as Administrator.",
-                host,
-                port,
-                e
-            )
-        } else {
-            anyhow::anyhow!("failed to set system proxy ({}:{}) — {}", host, port, e)
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(feature = "desktop-system-proxy"))
+    ))]
+    {
+        sysproxy::Sysproxy {
+            enable: true,
+            host,
+            port,
+            bypass: bypass.into(),
         }
-    })
+        .set_system_proxy()
+        .context("failed to set system proxy")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (host, bypass);
+        bail!("system proxy is not supported on this platform")
+    }
 }
 
 pub fn clear_system_proxy() -> Result<()> {
     ensure_supported()?;
-
-    sysproxy::Sysproxy {
-        enable: false,
-        host: String::new(),
-        port: 0,
-        bypass: String::new(),
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", feature = "desktop-system-proxy")
+    ))]
+    {
+        // Disable manual mode without erasing the user's saved server, PAC
+        // or exclusions, even if no managed journal exists.
+        let current = backend::capture()?;
+        let mut desired = current.clone();
+        #[cfg(target_os = "windows")]
+        desired.insert(
+            "ProxyEnable".into(),
+            backend::desired(&SystemProxyConfig::disabled())["ProxyEnable"].clone(),
+        );
+        #[cfg(target_os = "linux")]
+        if current["mode"].as_deref() == Some("'manual'") {
+            desired.insert("mode".into(), Some("'none'".into()));
+        }
+        crate::managed_proxy::write_verified(&current, &desired)?;
     }
-    .set_system_proxy()
-    .context("failed to clear system proxy")?;
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(feature = "desktop-system-proxy"))
+    ))]
+    sysproxy::Sysproxy::default()
+        .set_system_proxy()
+        .context("failed to clear system proxy")?;
     if let Err(error) = flush_system_dns_cache() {
         tracing::warn!("DNS cache invalidation after clearing system proxy failed: {error}");
     }
@@ -203,7 +236,7 @@ fn ensure_supported() -> Result<()> {
     }
 }
 
-/// Windows helpers: tolerant registry reading and PAC cleanup.
+/// Tolerant WinINet registry reading for the desktop status display.
 ///
 /// The sysproxy crate (0.3.0) parses `ProxyServer` with
 /// `SocketAddr::from_str`, which rejects every format except a bare
@@ -211,11 +244,11 @@ fn ensure_supported() -> Result<()> {
 /// and other proxy clients routinely store per-protocol or hostname values,
 /// so we read and parse the registry directly instead.
 #[cfg(target_os = "windows")]
-mod windows {
+pub(crate) mod windows {
     use super::SystemProxyConfig;
     use anyhow::{Context, Result};
     use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 
     const SUB_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -224,16 +257,20 @@ mod windows {
             .open_subkey_with_flags(SUB_KEY, KEY_READ)
             .context("failed to open Internet Settings registry key")?;
 
-        let enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0) == 1;
-        let server: String = key.get_value("ProxyServer").unwrap_or_default();
-        let bypass: String = key.get_value("ProxyOverride").unwrap_or_default();
+        fn read<T: winreg::types::FromRegValue + Default>(key: &RegKey, name: &str) -> Result<T> {
+            match key.get_value(name) {
+                Ok(value) => Ok(value),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+                Err(e) => Err(e).with_context(|| format!("Cannot read {name}")),
+            }
+        }
+        let enabled = read::<u32>(&key, "ProxyEnable")? == 1;
+        let server: String = read(&key, "ProxyServer")?;
+        let bypass: String = read(&key, "ProxyOverride")?;
 
         let (host, port) = parse_proxy_server(&server).unwrap_or_default();
         if enabled && host.is_empty() {
-            tracing::warn!(
-                "system proxy is enabled but ProxyServer {:?} could not be parsed",
-                server
-            );
+            anyhow::bail!("The Windows manual proxy is enabled but has no readable endpoint");
         }
         Ok(SystemProxyConfig {
             enabled,
@@ -295,24 +332,6 @@ mod windows {
         }
     }
 
-    /// Remove any PAC ("AutoConfigURL") value so the manual proxy actually
-    /// takes effect. Best-effort: a missing value is fine, other failures
-    /// are only logged.
-    pub fn clear_pac_url() {
-        let Ok(key) =
-            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(SUB_KEY, KEY_SET_VALUE)
-        else {
-            return;
-        };
-        match key.delete_value("AutoConfigURL") {
-            Ok(()) => {
-                tracing::info!("cleared AutoConfigURL (PAC) so the manual proxy takes effect")
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!("failed to clear AutoConfigURL (PAC): {}", e),
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -370,6 +389,17 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_hosts_respect_address_families_and_reject_server_lists() {
+        assert_eq!(proxy_host(" 0.0.0.0 ", 1087).unwrap(), "127.0.0.1");
+        assert_eq!(proxy_host("::", 1087).unwrap(), "::1");
+        assert_eq!(proxy_host("[::1]", 1087).unwrap(), "::1");
+        assert_eq!(proxy_host("[2001:db8::9]", 1087).unwrap(), "2001:db8::9");
+        assert_eq!(proxy_host("localhost", 1087).unwrap(), "localhost");
+        assert!(proxy_host("http=example;https=example", 1087).is_err());
+        assert!(proxy_host("127.0.0.1", 0).is_err());
+    }
 
     #[test]
     fn default_bypass_has_local_targets() {

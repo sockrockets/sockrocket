@@ -27,6 +27,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "16777216"
 
 jobs:
   desktop:
@@ -123,9 +124,7 @@ jobs:
         run: cargo build --package sockrocket-cli --release --target ${{ matrix.target }}
 
       - name: Build GUI (release)
-        # Linux GUI may fail in headless CI; still upload CLI.
-        continue-on-error: ${{ runner.os == 'Linux' }}
-        run: cargo build --package sockrocket-gui --release --target ${{ matrix.target }}
+        run: cargo build --locked --package sockrocket-gui --release --target ${{ matrix.target }}
 
       - name: Stage artifacts
         shell: bash
@@ -134,32 +133,32 @@ jobs:
           mkdir -p dist
           VERSION=$(grep -m1 -E '^version\s*=' Cargo.toml | sed -E 's/^version\s*=\s*"([^"]+)".*/\1/')
           cp "target/${{ matrix.target }}/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_out }}"
-          if [ -f "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" ]; then
-            if [ "${{ runner.os }}" = "macOS" ]; then
-              chmod +x tools/macos_dmg.sh
-              ./tools/macos_dmg.sh \
-                "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" \
-                "$VERSION" \
-                "${{ matrix.arch_label }}" \
-                "dist/${{ matrix.gui_out }}" \
-                "${{ runner.temp }}/Sockrocket.app"
-              rm -rf "${{ runner.temp }}/Sockrocket.app"
-            elif [ "${{ runner.os }}" = "Linux" ]; then
-              chmod +x tools/linux_package.sh
-              ./tools/linux_package.sh \
-                "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" \
-                "$VERSION" \
-                "${{ matrix.arch_label }}" \
-                "dist/${{ matrix.gui_out }}"
-            elif [ "${{ runner.os }}" = "Windows" ]; then
-              pwsh -File tools/windows_package.ps1 \
-                -Binary "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" \
-                -Version "$VERSION" \
-                -Out "dist/${{ matrix.gui_out }}"
-            else
-              cp "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" "dist/${{ matrix.gui_out }}"
-            fi
+          test -s "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            chmod +x tools/macos_dmg.sh
+            ./tools/macos_dmg.sh \
+              "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" \
+              "$VERSION" \
+              "${{ matrix.arch_label }}" \
+              "dist/${{ matrix.gui_out }}" \
+              "${{ runner.temp }}/Sockrocket.app"
+            rm -rf "${{ runner.temp }}/Sockrocket.app"
+          elif [ "${{ runner.os }}" = "Linux" ]; then
+            chmod +x tools/linux_package.sh
+            ./tools/linux_package.sh \
+              "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" \
+              "$VERSION" \
+              "${{ matrix.arch_label }}" \
+              "dist/${{ matrix.gui_out }}"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            pwsh -File tools/windows_package.ps1 \
+              -Binary "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" \
+              -Version "$VERSION" \
+              -Out "dist/${{ matrix.gui_out }}"
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" "dist/${{ matrix.gui_out }}"
           fi
+          test -s "dist/${{ matrix.gui_out }}"
           cd dist
           SUMS="SHA256SUMS.txt"
           : > "$SUMS"

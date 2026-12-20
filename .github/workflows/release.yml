@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "16777216"
 
 permissions:
   contents: write
@@ -151,9 +152,7 @@ jobs:
         run: cargo build --package sockrocket-cli --release --target ${{ matrix.target }}
 
       - name: Build release (GUI)
-        # GUI may not build headlessly on Linux; continue so CLI still uploads
-        continue-on-error: ${{ runner.os == 'Linux' }}
-        run: cargo build --package sockrocket-gui --release --target ${{ matrix.target }}
+        run: cargo build --locked --package sockrocket-gui --release --target ${{ matrix.target }}
 
       # ── Prepare artifacts (Unix) ───────────────────────────────────────────
       - name: Prepare artifacts (Unix)
@@ -162,10 +161,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           cp target/${{ matrix.target }}/release/${{ matrix.cli_artifact }} \
              ${{ matrix.cli_asset }}
-          if [ ! -f "target/${{ matrix.target }}/release/${{ matrix.gui_artifact }}" ]; then
-            echo "GUI binary missing; skipping GUI asset"
-            exit 0
-          fi
+          test -s "target/${{ matrix.target }}/release/${{ matrix.gui_artifact }}"
           if [ "${{ runner.os }}" = "macOS" ]; then
             chmod +x tools/macos_dmg.sh
             ./tools/macos_dmg.sh \
@@ -193,12 +189,10 @@ jobs:
           $version = "${{ github.ref_name }}".TrimStart('v')
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.cli_artifact }}" `
                     "${{ matrix.cli_asset }}"
-          if (Test-Path "target\${{ matrix.target }}\release\${{ matrix.gui_artifact }}") {
-            & .\tools\windows_package.ps1 `
-              -Binary "target\${{ matrix.target }}\release\${{ matrix.gui_artifact }}" `
-              -Version $version `
-              -Out "${{ matrix.gui_asset }}"
-          }
+          & .\tools\windows_package.ps1 `
+            -Binary "target\${{ matrix.target }}\release\${{ matrix.gui_artifact }}" `
+            -Version $version `
+            -Out "${{ matrix.gui_asset }}"
 
       # ── macOS Code Signing ─────────────────────────────────────────────────
       # Required secrets:
@@ -334,7 +328,8 @@ jobs:
             fi
           }
           for f in "${{ matrix.cli_asset }}" "${{ matrix.gui_asset }}"; do
-            [ -f "$f" ] && hash "$f" >> "$SUMS"
+            test -s "$f"
+            hash "$f" >> "$SUMS"
           done
           cat "$SUMS"
 
@@ -346,7 +341,7 @@ jobs:
             ${{ matrix.cli_asset }}
             ${{ matrix.gui_asset }}
             SHA256SUMS-${{ matrix.cli_asset }}.txt
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           body_path: docs/releases/${{ github.ref_name }}.md
           generate_release_notes: false
 

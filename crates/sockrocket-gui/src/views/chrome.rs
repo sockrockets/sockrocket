@@ -1,6 +1,6 @@
 // === Chrome (macOS-leaning): title bar, labeled sidebar, status bar ===
-// TitleBar ~44px: brand | drag | mode segmented control · node.
-// Sidebar ~168px with icon + label (System Settings style).
+// Title bar holds the brand, drag strip, mode segmented control and node.
+// Sidebar shows localized names and native shortcuts.
 // StatusBar 28px: quiet meta, hairline top.
 
 use crate::app::*;
@@ -10,26 +10,15 @@ use gpui::*;
 use gpui_component::{Icon, Sizable as _, Size, TitleBar};
 use sockrocket_core::ProxyMode;
 
-/// Map the single connection state machine onto a [`StatusKind`] for the
-/// status bar pill (design-system §5.1). Pure display derivation.
-fn connection_status_kind(running: bool, status: &str) -> StatusKind {
-    if running {
-        if status.starts_with("Connected") {
-            StatusKind::Connected
-        } else if status.starts_with("Verifying") {
-            StatusKind::Verifying
-        } else if status.starts_with('⚠') {
-            StatusKind::Unreachable
-        } else {
-            // Listeners bound, service still starting ("Connecting...").
-            StatusKind::Connecting
-        }
-    } else if status.starts_with('✗') {
-        StatusKind::Error
-    } else if status.starts_with("Connecting") || status.starts_with("Disconnecting") {
-        StatusKind::Connecting
+use gpui_component::InteractiveElementExt as _;
+use sockrocket_gui::i18n::{self, t};
+
+/// Only bindings actually registered with Cmd in main.rs use this formatter.
+pub(super) fn shortcut_label(shortcut: &str) -> String {
+    if cfg!(target_os = "macos") {
+        shortcut.replace("Ctrl+Shift+", "⇧⌘").replace("Ctrl+", "⌘")
     } else {
-        StatusKind::Stopped
+        shortcut.to_string()
     }
 }
 
@@ -50,10 +39,35 @@ fn statusbar_item(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// Never advertise a configured wildcard as an endpoint. Only a listener
+/// that actually bound its socket can be copied into another application.
+fn listener_item(
+    label: &'static str,
+    scheme: &'static str,
+    configured: u16,
+    active: Option<std::net::SocketAddr>,
+) -> Stateful<Div> {
+    let port = active.map_or(configured, |address| address.port());
+    statusbar_item(format!("{label} {port}"))
+        .id(scheme)
+        .when_some(active, |d, address| {
+            let url = format!("{scheme}://{address}");
+            let tip = format!("{} · {url}", t("chrome.copy_listener"));
+            d.cursor_pointer()
+                .hover(|s| s.text_color(rgb(TEXT_ACCENT())))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                })
+        })
+}
+
 /// Nav entries of the v2 icon sidebar: (label, shortcut, icon svg path, view).
 /// Icon artwork is the heroicon set from ui-prototype-v2.
 /// Shortcut labels must match the key bindings in main.rs.
-const NAV_ITEMS: &[(&str, &str, &str, ActiveView)] = &[
+pub(super) const NAV_ITEMS: &[(&str, &str, &str, ActiveView)] = &[
     (
         "nav.dashboard",
         "Ctrl+1",
@@ -69,7 +83,7 @@ const NAV_ITEMS: &[(&str, &str, &str, ActiveView)] = &[
     (
         "nav.subscriptions",
         "Ctrl+8",
-        "icons/nav-nodes.svg",
+        "icons/globe.svg",
         ActiveView::Config,
     ),
     (
@@ -117,8 +131,6 @@ fn window_control_button(
     area: WindowControlArea,
     is_close: bool,
 ) -> impl IntoElement {
-    #[cfg(not(target_os = "windows"))]
-    let _ = is_close;
     let btn = div()
         .id(SharedString::from(id.to_string()))
         .w(px(46.0))
@@ -133,14 +145,15 @@ fn window_control_button(
                 .path(SharedString::from(icon_path.to_string()))
                 .with_size(Size::Size(px(14.0))),
         );
-    #[cfg(target_os = "windows")]
-    let btn = btn.window_control_area(area).hover(|s| {
+    let btn = btn.hover(|s| {
         if is_close {
             s.bg(rgba(0xe81123ff)).text_color(rgba(0xffffffff))
         } else {
             s.bg(rgb(BG_HOVER())).text_color(rgb(TEXT_PRIMARY()))
         }
     });
+    #[cfg(target_os = "windows")]
+    let btn = btn.window_control_area(area);
     #[cfg(not(target_os = "windows"))]
     let btn = btn
         .cursor_pointer()
@@ -159,6 +172,11 @@ fn window_control_buttons(window: &mut Window) -> impl IntoElement {
     {
         let _ = window;
         div().id("window-controls")
+    }
+    // X11 and some Wayland compositors draw their own caption controls.
+    #[cfg(target_os = "linux")]
+    if matches!(window.window_decorations(), Decorations::Server) {
+        return div().id("window-controls");
     }
     #[cfg(not(target_os = "macos"))]
     div()
@@ -199,7 +217,64 @@ fn window_control_buttons(window: &mut Window) -> impl IntoElement {
 
 impl AppState {
     pub fn titlebar_options() -> TitlebarOptions {
-        TitleBar::title_bar_options()
+        TitlebarOptions {
+            title: Some("Sockrocket".into()),
+            ..TitleBar::title_bar_options()
+        }
+    }
+
+    // Binding the listeners is not proof that the selected outbound works.
+    // The overview, node badge and footer must always show the same result.
+    pub(super) fn connection_status_kind(&self) -> StatusKind {
+        if self.proxy_running {
+            if self.proxy_verifying {
+                if self.live_listeners.is_none() {
+                    StatusKind::Connecting
+                } else {
+                    StatusKind::Verifying
+                }
+            } else if self.proxy_verified {
+                StatusKind::Connected
+            } else {
+                StatusKind::Unreachable
+            }
+        } else if self.proxy_stopping {
+            StatusKind::Disconnecting
+        } else if self.proxy_status.starts_with('✗')
+            || self.proxy_status.starts_with("Invalid DNS")
+            || self.proxy_status.starts_with("DNS configuration error")
+        {
+            StatusKind::Error
+        } else {
+            StatusKind::Stopped
+        }
+    }
+
+    pub(super) fn change_language(
+        &mut self,
+        locale: i18n::Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if locale == i18n::current_locale() {
+            return;
+        }
+        i18n::set_locale(locale);
+        // Update existing input entities without replacing their text or focus.
+        for (input, key) in [
+            (&self.palette_input, "palette.search"),
+            (&self.rule_filter_input, "rules.filter"),
+            (&self.rule_group_input, "rules.group.new"),
+            (
+                &self.rule_pattern_input,
+                rule_type_placeholder_key(&self.rule_type_sel, false),
+            ),
+            (&self.rule_batch_input, "rules.ph.bulk.clash"),
+        ] {
+            input.update(cx, |state, cx| state.set_placeholder(t(key), window, cx));
+        }
+        self.schedule_persist(cx);
+        cx.notify();
     }
 
     pub(crate) fn render_titlebar(
@@ -207,6 +282,7 @@ impl AppState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let direct = self.proxy_running && self.proxy_mode == ProxyMode::Direct;
         let active_node_info = self
             .active_proxy_node
             .or(self.selected_node)
@@ -216,19 +292,27 @@ impl AppState {
                     .latency_ms
                     .map(|ms| format!("{}ms", ms))
                     .unwrap_or_default();
-                (n.name.clone(), latency)
+                if direct {
+                    (t("status.direct").to_owned(), String::new())
+                } else {
+                    (n.name.clone(), latency)
+                }
             });
 
         div()
             .id("title-bar")
             .h(px(52.0))
+            .flex_shrink_0()
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             // macOS traffic lights sit over the title bar; keep brand clear.
-            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
-            .when(!cfg!(target_os = "macos"), |el| el.pl_3())
+            .pl(if cfg!(target_os = "macos") && !window.is_fullscreen() {
+                px(80.0)
+            } else {
+                px(12.0)
+            })
             .bg(rgb(BG_SIDEBAR()))
             .border_b_1()
             .border_color(rgba(with_alpha(BORDER(), 0xcc)))
@@ -261,7 +345,7 @@ impl AppState {
                             .text_size(px(PAGE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT_PRIMARY()))
-                            .child(sockrocket_gui::i18n::t("chrome.brand")),
+                            .child(t("chrome.brand")),
                     ),
             )
             // ── Middle: the ONLY window-drag strip. gpui-component's
@@ -273,8 +357,36 @@ impl AppState {
                 div()
                     .id("title-bar-drag")
                     .flex_1()
+                    .min_w(px(36.0))
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.on_double_click(|_, window, _| window.titlebar_double_click())
+                    })
+                    .when(cfg!(target_os = "linux"), |d| {
+                        // A selection dragged out of an input must not move
+                        // the window merely because it crosses this strip.
+                        let pending = window.use_state(cx, |_, _| false);
+                        let press = pending.clone();
+                        let clear = pending.clone();
+                        d.on_double_click(|_, window, _| window.zoom_window())
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                press.update(cx, |armed, _| *armed = true);
+                            })
+                            .on_mouse_down_out(move |_, _, cx| {
+                                clear.update(cx, |armed, _| *armed = false);
+                            })
+                            .on_mouse_down(MouseButton::Right, |event, window, _| {
+                                window.show_window_menu(event.position);
+                            })
+                            .on_mouse_move(move |event, window, cx| {
+                                if event.dragging()
+                                    && pending.update(cx, |armed, _| std::mem::take(armed))
+                                {
+                                    window.start_window_move();
+                                }
+                            })
+                    }),
             )
             // ── Right: mode capsule + active node badge ─────────────────
             .child(
@@ -285,13 +397,15 @@ impl AppState {
                     .gap_2()
                     .h_full()
                     .pr_2()
+                    .min_w_0()
                     // Mode: NSSegmentedControl-style
                     .child(
                         seg_group()
+                            .flex_shrink_0()
                             .child(
                                 seg_button(
                                     "mode-rule",
-                                    sockrocket_gui::i18n::t("chrome.mode.rule"),
+                                    t("chrome.mode.rule"),
                                     self.proxy_mode == ProxyMode::Rule,
                                 )
                                 .on_click(cx.listener(
@@ -303,7 +417,7 @@ impl AppState {
                             .child(
                                 seg_button(
                                     "mode-global",
-                                    sockrocket_gui::i18n::t("chrome.mode.global"),
+                                    t("chrome.mode.global"),
                                     self.proxy_mode == ProxyMode::Global,
                                 )
                                 .on_click(cx.listener(
@@ -315,7 +429,7 @@ impl AppState {
                             .child(
                                 seg_button(
                                     "mode-direct",
-                                    sockrocket_gui::i18n::t("chrome.mode.direct"),
+                                    t("chrome.mode.direct"),
                                     self.proxy_mode == ProxyMode::Direct,
                                 )
                                 .on_click(cx.listener(
@@ -325,9 +439,9 @@ impl AppState {
                                 )),
                             ),
                     )
-                    .child(vsep().h(px(14.0)))
+                    .when(active_node_info.is_some(), |d| d.child(vsep().h(px(14.0))))
                     .children(active_node_info.map(|(name, latency)| {
-                        let connected = self.proxy_running;
+                        let kind = self.connection_status_kind();
                         div()
                             .id("titlebar-node-badge")
                             .max_w(px(260.0))
@@ -343,15 +457,17 @@ impl AppState {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER())))
                             .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new(sockrocket_gui::i18n::t(
-                                    "chrome.node_tip",
+                                gpui_component::tooltip::Tooltip::new(format!(
+                                    "{} · {}",
+                                    t("chrome.node_tip"),
+                                    shortcut_label("Ctrl+2")
                                 ))
                                 .build(window, cx)
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_view(ActiveView::Nodes, cx);
                             }))
-                            .child(status_dot(if connected { SUCCESS() } else { TEXT_MUTED() }))
+                            .child(status_dot(kind.color()))
                             .child(
                                 div()
                                     .text_size(px(MICRO))
@@ -377,7 +493,7 @@ impl AppState {
     }
 
     pub(crate) fn render_statusbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let kind = connection_status_kind(self.proxy_running, &self.proxy_status);
+        let kind = self.connection_status_kind();
 
         let (up, down) = if self.proxy_running {
             (
@@ -397,13 +513,18 @@ impl AppState {
                     .latency_ms
                     .map(|ms| format!(" · {}ms", ms))
                     .unwrap_or_default();
-                format!("{}{}", n.name, latency)
+                if self.proxy_running && self.proxy_mode == ProxyMode::Direct {
+                    t("status.direct").to_owned()
+                } else {
+                    format!("{}{}", n.name, latency)
+                }
             })
-            .unwrap_or_else(|| sockrocket_gui::i18n::t("chrome.no_node").to_string());
+            .unwrap_or_else(|| t("chrome.no_node").to_string());
 
         div()
             .w_full()
             .h(px(28.0))
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
@@ -424,22 +545,18 @@ impl AppState {
                     .child(
                         div()
                             .id("statusbar-language")
+                            .flex_shrink_0()
                             .text_size(px(MICRO))
                             .text_color(rgb(TEXT_MUTED()))
                             .cursor_pointer()
                             .hover(|s| s.text_color(rgb(TEXT_SECONDARY())))
                             .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new(sockrocket_gui::i18n::t(
-                                    "settings.language",
-                                ))
-                                .build(window, cx)
+                                gpui_component::tooltip::Tooltip::new(t("settings.language"))
+                                    .build(window, cx)
                             })
                             .child(sockrocket_gui::i18n::current_locale().id().to_uppercase())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = sockrocket_gui::i18n::current_locale().next();
-                                sockrocket_gui::i18n::set_locale(next);
-                                this.schedule_persist(cx);
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.change_language(i18n::current_locale().next(), window, cx);
                             })),
                     )
                     .child(
@@ -448,6 +565,7 @@ impl AppState {
                             .flex_row()
                             .items_center()
                             .gap_1p5()
+                            .flex_shrink_0()
                             .child(status_dot(kind.color()))
                             .child(
                                 div()
@@ -462,6 +580,7 @@ impl AppState {
                             .min_w_0()
                             .text_size(px(MICRO))
                             .text_color(rgb(TEXT_SECONDARY()))
+                            .truncate()
                             .child(node_summary),
                     ),
             )
@@ -473,11 +592,25 @@ impl AppState {
                     .items_center()
                     .gap_3()
                     .flex_shrink_0()
-                    .child(statusbar_item(format!("SOCKS {}", self.socks_port)))
-                    .child(statusbar_item(format!("HTTP {}", self.http_port)))
+                    .child(listener_item(
+                        "SOCKS5",
+                        "socks5h",
+                        self.socks_port,
+                        self.live_listeners.map(|ports| ports.socks()),
+                    ))
+                    .child(listener_item(
+                        "HTTP",
+                        "http",
+                        self.http_port,
+                        self.live_listeners.map(|ports| ports.http()),
+                    ))
                     .child(statusbar_item(format!("↑ {up}")))
                     .child(statusbar_item(format!("↓ {down}")))
-                    .child(statusbar_item(format!("{} nodes", self.nodes.len())))
+                    .child(statusbar_item(format!(
+                        "{} {}",
+                        t("nav.nodes"),
+                        self.nodes.len()
+                    )))
                     .child(statusbar_item(format!("v{}", env!("CARGO_PKG_VERSION")))),
             )
     }
@@ -498,13 +631,14 @@ impl AppState {
                         .bg(rgba(with_alpha(BORDER(), 0xaa))),
                 );
             }
-            let label = sockrocket_gui::i18n::t(key);
+            let label = t(key);
             nav =
                 nav.child(self.nav_row_item(key, label, shortcut, icon, view.clone(), &active, cx));
         }
 
         div()
-            .w(px(224.0))
+            .w(px(208.0))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
@@ -533,17 +667,13 @@ impl AppState {
                             .flex_1()
                             .text_size(px(SMALL))
                             .text_color(rgb(TEXT_SECONDARY()))
-                            .child(sockrocket_gui::i18n::t("chrome.search")),
+                            .child(t("chrome.search")),
                     )
                     .child(
                         div()
                             .text_size(px(MICRO))
                             .text_color(rgb(TEXT_MUTED()))
-                            .child(if cfg!(target_os = "macos") {
-                                "⌘K"
-                            } else {
-                                "Ctrl K"
-                            }),
+                            .child(shortcut_label("Ctrl+K")),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
             )
@@ -563,11 +693,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_active = *active == view;
-        let shortcut = if cfg!(target_os = "macos") {
-            shortcut.replace("Ctrl+", "⌘")
-        } else {
-            shortcut.to_string()
-        };
+        let shortcut = shortcut_label(shortcut);
         let tooltip_text = SharedString::from(format!("{} · {}", label, shortcut));
 
         div()
@@ -616,7 +742,21 @@ impl AppState {
                         FontWeight::NORMAL
                     })
                     .text_color(rgb(if is_active { 0xffffff } else { TEXT_PRIMARY() }))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(TINY))
+                    .text_color(if is_active {
+                        rgba(0xffffffcc)
+                    } else {
+                        rgb(TEXT_MUTED())
+                    })
+                    .child(shortcut),
             )
     }
 }

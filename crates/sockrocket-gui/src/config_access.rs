@@ -1,6 +1,64 @@
-//! Compatibility repair for private files created by an older elevated GUI.
+//! Configuration access and transfer between normal and elevated sessions.
 use anyhow::Result;
 use std::path::Path;
+
+/// Hold the lock through process shutdown, including the final config write,
+/// proxy restoration and listener teardown. Cancellation releases it at once.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub fn with_handoff(path: &Path, launch: impl FnOnce() -> Result<()>) -> Result<()> {
+    static OWNER: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_file_name("gui-elevation.lock"))?;
+    file.try_lock()?;
+    launch()?;
+    anyhow::ensure!(OWNER.set(file).is_ok(), "Handoff already in progress");
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub fn wait_for_handoff(path: &Path) -> Result<()> {
+    use std::time::{Duration, Instant};
+    // The elevated instance never creates or writes the user's lock file.
+    let file = match std::fs::File::open(path.with_file_name("gui-elevation.lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[test]
+fn cancelled_elevation_releases_the_session_without_changing_config() {
+    let dir = std::env::temp_dir().join(format!("sockrocket-handoff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gui-state.yaml");
+    wait_for_handoff(&path).unwrap();
+    let result = with_handoff(&path, || {
+        let contender = std::fs::File::open(dir.join("gui-elevation.lock"))?;
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        anyhow::bail!("cancelled")
+    });
+    assert_eq!(result.unwrap_err().to_string(), "cancelled");
+    wait_for_handoff(&path).unwrap();
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 #[cfg(target_os = "macos")]
 pub fn repair_owned_files() -> Result<()> {

@@ -1,15 +1,4 @@
-// === Settings View (v2) ===
-// Split impl block of `AppState` (moved from app.rs; behavior unchanged).
-//
-// Layout per ui-prototype-v2 §page-settings: vertical flow of three cards
-// (PROXY / SYSTEM / ABOUT), each opened by a `section_label`. Form rows are
-// label-left (SMALL TEXT_SECONDARY()) / control-right; zones inside a card are
-// separated by a 1px BORDER() hairline (no nested cards).
-//
-// v2 elements intentionally omitted (unsupported by this app, no fakes):
-//   - "Auto-start on login" / "Minimize to tray" toggles
-//   - Keyboard Shortcuts card (shortcuts live in tooltips)
-
+//! Desktop preferences and shared overview controls.
 use crate::app::*;
 use crate::theme::*;
 use gpui::prelude::FluentBuilder as _;
@@ -17,6 +6,7 @@ use gpui::*;
 use gpui_component::Sizable as _;
 use gpui_component::input::InputState;
 use gpui_component::{Icon, Size as ComponentSize};
+use sockrocket_gui::i18n::{self, t};
 
 /// Map a legacy status-message prefix to an [`AlertKind`] (mirrors the
 /// `status_text_color` mapping in app.rs).
@@ -47,7 +37,219 @@ fn dns_button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div>
         .text_color(rgb(ACCENT()))
 }
 
+/// Keep the toggle at the edge even when permission errors wrap.
+fn preference_row(
+    title: &'static str,
+    description: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .w_full()
+        .py_1()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(BODY))
+                        .text_color(rgb(TEXT_PRIMARY()))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(SMALL))
+                        .text_color(rgb(TEXT_SECONDARY()))
+                        .child(description.into()),
+                ),
+        )
+        .child(control)
+}
+
+fn tun_requirements() -> &'static str {
+    t(match std::env::consts::OS {
+        "macos" => "settings.tun.mac",
+        "windows" => "settings.tun.windows",
+        "linux" => "settings.tun.linux",
+        _ => "settings.tun.unsupported",
+    })
+}
+
 impl AppState {
+    /// The toggle is the user's preference. The second line describes the
+    /// observed OS setting, which might belong to another application.
+    pub(super) fn system_proxy_row(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
+        let state = self.system_proxy_status.as_str();
+        let status = if self.system_proxy_pending {
+            t("settings.os_proxy_pending").to_owned()
+        } else if state.starts_with("Error:") {
+            state
+                .split(" (bypass:")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        } else if self.system_proxy_enabled {
+            let owner = if self.system_proxy_managed_by_app {
+                t("settings.os_proxy_owned")
+            } else {
+                t("settings.os_proxy_external")
+            };
+            let endpoint = state.strip_prefix("Enabled: ").unwrap_or(state);
+            let endpoint = endpoint.split(" (bypass:").next().unwrap_or_default();
+            format!("{owner} · {endpoint}")
+        } else if state == "Disabled" {
+            t("settings.os_proxy_off").to_string()
+        } else {
+            state.to_string()
+        };
+        let detail = self.system_proxy_status.clone();
+        preference_row(
+            t("settings.auto_proxy"),
+            format!("{}\n{status}", t("settings.auto_proxy_hint")),
+            toggle_switch(id, self.auto_system_proxy)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_auto_system_proxy(!this.auto_system_proxy, cx);
+                })),
+        )
+    }
+
+    pub(super) fn tun_row(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
+        let pending = self.tun_mode_on() && !self.tun_enabled && !self.tun_starting;
+        let caption = match self.tun_status.as_str() {
+            _ if self.elevation_pending => t("settings.tun.approval"),
+            _ if pending => t("settings.tun.pending"),
+            "Disabled" | "" => tun_requirements(),
+            "Starting TUN..." | "Preparing TUN driver..." => t("settings.tun.starting"),
+            "Checking WinTun driver..." => t("settings.tun.driver"),
+            "Stopping TUN..." => t("settings.tun.stopping"),
+            status if self.tun_enabled && status.starts_with('✅') => t("settings.tun.active"),
+            status => status,
+        };
+        let switch = toggle_switch(id, self.tun_mode_on());
+        let switch = if sockrocket_core::tun_supported() && !self.elevation_pending {
+            switch.on_click(cx.listener(|this, _, _, cx| this.toggle_tun(cx)))
+        } else {
+            switch.opacity(0.45).cursor_default()
+        };
+        preference_row(t("settings.tun"), caption.to_owned(), switch)
+    }
+
+    fn language_row(&self, cx: &mut Context<Self>) -> Div {
+        let controls = i18n::Locale::available().iter().map(|&locale| {
+            seg_button(
+                SharedString::from(format!("language-{}", locale.id())),
+                locale.display_name(),
+                i18n::current_locale() == locale,
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.change_language(locale, window, cx)),
+            )
+        });
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .py_1()
+            .child(
+                div()
+                    .text_size(px(SMALL))
+                    .text_color(rgb(TEXT_SECONDARY()))
+                    .child(t("settings.language")),
+            )
+            .child(seg_group().children(controls))
+    }
+
+    fn dns_card(&self, cx: &mut Context<Self>) -> Div {
+        use sockrocket_core::config::dns::AddressStrategy::*;
+        let strategies = [
+            (PreferIpv4, "settings.dns.prefer4"),
+            (PreferIpv6, "settings.dns.prefer6"),
+            (Ipv4Only, "settings.dns.only4"),
+            (Ipv6Only, "settings.dns.only6"),
+        ]
+        .into_iter()
+        .map(|(strategy, key)| {
+            seg_button(key, t(key), self.dns_draft.strategy == strategy).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.dns_draft.strategy = strategy;
+                    cx.notify();
+                },
+            ))
+        });
+        card()
+            .child(section_label("DNS"))
+            .child(
+                div()
+                    .text_size(px(SMALL))
+                    .text_color(rgb(TEXT_SECONDARY()))
+                    .child(t("settings.dns.hint")),
+            )
+            .child(div().text_size(px(SMALL)).child(t("settings.dns.direct")))
+            .child(gpui_component::input::Input::new(&self.dns_direct_input).xsmall())
+            .child(div().text_size(px(SMALL)).child(t("settings.dns.proxy")))
+            .child(gpui_component::input::Input::new(&self.dns_proxy_input).xsmall())
+            .child(
+                div()
+                    .text_size(px(SMALL))
+                    .child(t("settings.dns.bootstrap")),
+            )
+            .child(gpui_component::input::Input::new(&self.dns_bootstrap_input).xsmall())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(seg_group().flex_wrap().children(strategies))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_size(px(SMALL)).child(t("settings.dns.cache")))
+                            .child(
+                                toggle_switch("dns-cache", self.dns_draft.cache_enabled).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.dns_draft.cache_enabled =
+                                            !this.dns_draft.cache_enabled;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        primary_button("dns-save", t("settings.dns.save"))
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_dns_settings(cx))),
+                    )
+                    .child(dns_button("dns-reload", t("settings.dns.reload")).on_click(
+                        cx.listener(|this, _, window, cx| this.reload_dns_form(window, cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(MICRO))
+                    .text_color(rgb(TEXT_MUTED()))
+                    .child(t("settings.dns.policy")),
+            )
+    }
+
     pub(crate) fn set_theme(&mut self, theme: AppTheme, cx: &mut Context<Self>) {
         if current_theme() == theme {
             return;
@@ -62,8 +264,6 @@ impl AppState {
         let socks_port_input = self.socks_port_input.clone();
         let http_port_input = self.http_port_input.clone();
         let settings_status = self.settings_status.clone();
-        let system_proxy_on = self.system_proxy_enabled;
-        let system_proxy_status = self.system_proxy_status.clone();
 
         div()
             .flex()
@@ -72,37 +272,27 @@ impl AppState {
             .child(self.page_header_v3(
                 "icons/nav-settings.svg",
                 ACCENT(),
-                sockrocket_gui::i18n::t("settings.title"),
-                sockrocket_gui::i18n::t("settings.section.system"),
+                t("settings.title"),
+                t("settings.section.system"),
             ))
             // === PROXY card (v2: three label/input rows + Apply Changes) ===
             .child(
                 card()
-                    .child(section_label(sockrocket_gui::i18n::t(
-                        "settings.section.proxy",
-                    )))
-                    .child(self.setting_row(
-                        sockrocket_gui::i18n::t("settings.listen_address"),
-                        &listen_addr_input,
-                    ))
-                    .child(self.setting_row(
-                        sockrocket_gui::i18n::t("settings.socks_port"),
-                        &socks_port_input,
-                    ))
-                    .child(self.setting_row(
-                        sockrocket_gui::i18n::t("settings.http_port"),
-                        &http_port_input,
-                    ))
+                    .child(section_label(t("settings.section.proxy")))
+                    .child(self.setting_row(t("settings.listen_address"), &listen_addr_input))
+                    .child(self.setting_row(t("settings.socks_port"), &socks_port_input))
+                    .child(self.setting_row(t("settings.http_port"), &http_port_input))
                     .child(alert_strip(
                         AlertKind::Warning,
-                        sockrocket_gui::i18n::t("settings.listeners_restart_hint"),
+                        t("settings.listeners_restart_hint"),
                     ))
                     .child(hairline())
                     .child(
-                        primary_button("apply-settings", sockrocket_gui::i18n::t("settings.apply"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        primary_button("apply-settings", t("settings.apply")).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.apply_settings(cx);
-                            })),
+                            }),
+                        ),
                     )
                     .when(!settings_status.is_empty(), |d| {
                         d.child(alert_strip(
@@ -111,115 +301,25 @@ impl AppState {
                         ))
                     }),
             )
-            .child(card().child(section_label("DNS"))
-                .child(div().text_size(px(SMALL)).text_color(rgb(TEXT_SECONDARY())).child("One endpoint per line. Direct: UDP / TCP / TLS / HTTPS. Proxy: TCP / TLS / HTTPS."))
-                .child(div().text_size(px(SMALL)).child("Direct DNS (required)"))
-                .child(gpui_component::input::Input::new(&self.dns_direct_input).xsmall())
-                .child(div().text_size(px(SMALL)).child("Proxy DNS (required)"))
-                .child(gpui_component::input::Input::new(&self.dns_proxy_input).xsmall())
-                .child(div().text_size(px(SMALL)).child("Bootstrap and node DNS (required IP:port)"))
-                .child(gpui_component::input::Input::new(&self.dns_bootstrap_input).xsmall())
-                .child(div().flex().flex_row().flex_wrap().gap_2()
-                    .child(dns_button("dns-strategy",format!("Address policy: {:?}",self.dns_draft.strategy)).on_click(cx.listener(|this,_,_,cx|{
-                        use sockrocket_core::config::dns::AddressStrategy::*;
-                        this.dns_draft.strategy=match this.dns_draft.strategy{PreferIpv4=>PreferIpv6,PreferIpv6=>Ipv4Only,Ipv4Only=>Ipv6Only,Ipv6Only=>PreferIpv4};cx.notify();
-                    })))
-                    .child(dns_button("dns-cache",if self.dns_draft.cache_enabled{"Cache: On"}else{"Cache: Off"}).on_click(cx.listener(|this,_,_,cx|{this.dns_draft.cache_enabled = !this.dns_draft.cache_enabled;cx.notify();})))
-                    .child(primary_button("dns-save","Apply DNS").on_click(cx.listener(|this,_,_,cx|{this.apply_dns_settings(cx);})))
-                    .child(dns_button("dns-reload","Reload saved DNS").on_click(cx.listener(|this,_,window,cx|{this.reload_dns_form(window,cx);}))))
-                .child(div().text_size(px(MICRO)).text_color(rgb(TEXT_MUTED())).child("Encrypted DNS verifies certificates. Applying DNS preserves the current proxy and TUN state; new lookups use the saved policy.")))
-            // === SYSTEM card (v2: System Proxy toggle + Theme picker) ===
+            .child(self.dns_card(cx))
             .child(
                 card()
-                    .child(section_label(sockrocket_gui::i18n::t(
-                        "settings.section.system",
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .py(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_SECONDARY()))
-                                            .child(sockrocket_gui::i18n::t(
-                                                "settings.system_proxy",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(MICRO))
-                                            .text_color(rgb(TEXT_MUTED()))
-                                            .child(system_proxy_status.clone()),
-                                    ),
-                            )
-                            .child(
-                                toggle_switch("system-proxy-toggle", system_proxy_on).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        if this.system_proxy_enabled {
-                                            this.disable_system_proxy(cx);
-                                        } else {
-                                            this.enable_system_proxy(cx);
-                                        }
-                                    }),
-                                ),
-                            ),
-                    )
+                    .child(section_label(t("settings.section.system")))
+                    .child(self.system_proxy_row("system-proxy-toggle", cx))
                     .child(hairline())
-                    // TUN is a whole-app mode: one switch that routes all traffic
-                    // through the virtual adapter and stays on across node changes.
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .py(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(SMALL))
-                                            .text_color(rgb(TEXT_SECONDARY()))
-                                            .child("TUN Mode"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(MICRO))
-                                            .text_color(rgb(TEXT_MUTED()))
-                                            .child(self.tun_status.clone()),
-                                    ),
-                            )
-                            .child(
-                                toggle_switch(
-                                    "tun-mode-toggle",
-                                    self.tun_enabled || self.tun_starting,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_tun_mode(
-                                            !(this.tun_enabled || this.tun_starting),
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            ),
-                    )
+                    .child(self.tun_row("tun-mode-toggle", cx))
+                    .child(hairline())
+                    .child(preference_row(
+                        t("settings.resume"),
+                        t("settings.resume_hint"),
+                        toggle_switch("resume-on-launch", self.resume_on_launch).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.set_resume_on_launch(!this.resume_on_launch, cx)
+                            }),
+                        ),
+                    ))
+                    .child(hairline())
+                    .child(self.language_row(cx))
                     .child(hairline())
                     .child(
                         div()
@@ -233,7 +333,7 @@ impl AppState {
                                 div()
                                     .text_size(px(SMALL))
                                     .text_color(rgb(TEXT_SECONDARY()))
-                                    .child(sockrocket_gui::i18n::t("settings.theme")),
+                                    .child(t("settings.theme")),
                             )
                             // Interactive Light/Dark picker (v2 theme selector).
                             .child(
@@ -241,37 +341,50 @@ impl AppState {
                                     .child(
                                         seg_button(
                                             "theme-light",
-                                            sockrocket_gui::i18n::t("settings.theme.light"),
+                                            t("settings.theme.light"),
                                             current_theme() == AppTheme::Light,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_theme(AppTheme::Light, cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_theme(AppTheme::Light, cx);
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         seg_button(
                                             "theme-dark",
-                                            sockrocket_gui::i18n::t("settings.theme.dark"),
+                                            t("settings.theme.dark"),
                                             current_theme() == AppTheme::Dark,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_theme(AppTheme::Dark, cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_theme(AppTheme::Dark, cx);
+                                            }),
+                                        ),
                                     ),
                             ),
                     ),
             )
-            .child(card().child(section_label("Network capabilities"))
-                .child(div().text_size(px(SMALL)).text_color(rgb(TEXT_SECONDARY()))
-                    .child("HTTP/HTTPS · SOCKS5 TCP and UDP · TUN TCP and UDP"))
-                .child(div().text_size(px(MICRO)).text_color(rgb(TEXT_MUTED()))
-                    .child("UDP requires a compatible node. SOCKS BIND is unsupported. Merlin offers IPv4 compatibility and opt-in dual-stack routing. Firmware and LAN acceptance checks are required for IPv6.")))
+            .child(
+                card()
+                    .child(section_label(t("settings.network")))
+                    .child(
+                        div()
+                            .text_size(px(SMALL))
+                            .text_color(rgb(TEXT_SECONDARY()))
+                            .child("HTTP/HTTPS · SOCKS5 TCP and UDP · TUN TCP and UDP"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(MICRO))
+                            .text_color(rgb(TEXT_MUTED()))
+                            .child(t("settings.network.details")),
+                    ),
+            )
             // === ABOUT card (v2: gradient logo + name/version + GitHub) ===
             .child(
                 card()
-                    .child(section_label(sockrocket_gui::i18n::t(
-                        "settings.section.about",
-                    )))
+                    .child(section_label(t("settings.section.about")))
                     .child(
                         div()
                             .flex()
@@ -305,7 +418,7 @@ impl AppState {
                                             .text_size(px(BODY))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(TEXT_PRIMARY()))
-                                            .child(sockrocket_gui::i18n::t("settings.about.name")),
+                                            .child(t("settings.about.name")),
                                     )
                                     .child(
                                         div()
@@ -339,7 +452,7 @@ impl AppState {
                                     .text_color(rgb(TEXT_SECONDARY()))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(BG_HOVER())))
-                                    .child(sockrocket_gui::i18n::t("settings.about.github"))
+                                    .child(t("settings.about.github"))
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.open_url("https://github.com/sockrockets/sockrocket");
                                     })),
@@ -358,7 +471,7 @@ impl AppState {
                                     .text_color(rgb(TEXT_SECONDARY()))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(BG_HOVER())))
-                                    .child(sockrocket_gui::i18n::t("settings.about.check_update"))
+                                    .child(t("settings.about.check_update"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.check_for_updates(cx);
                                     })),
@@ -378,7 +491,7 @@ impl AppState {
                                     .text_color(rgb(TEXT_ACCENT()))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgba(with_alpha(ACCENT(), 0x33))))
-                                    .child(sockrocket_gui::i18n::t("settings.about.open_download"))
+                                    .child(t("settings.about.open_download"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_update_download(cx);
                                     }))
@@ -400,7 +513,7 @@ impl AppState {
                             .mt_1()
                             .text_size(px(TINY))
                             .text_color(rgb(TEXT_MUTED()))
-                            .child(sockrocket_gui::i18n::t("settings.about.update_keep_config"))
+                            .child(t("settings.about.update_keep_config"))
                     })),
             )
     }

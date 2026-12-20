@@ -1483,7 +1483,7 @@ impl AppState {
                         }
                         this.schedule_persist(cx);
                         if this.proxy_running && this.proxy_mode == ProxyMode::Rule {
-                            this.restart_proxy_with_current_state(cx);
+                            this.refresh_live_catalog(cx);
                         }
                         cx.notify();
                     },

@@ -23,6 +23,8 @@ const GROUPS: &[&[&str]] = &[
     &["HTTPSEnable", "HTTPSProxy", "HTTPSPort"],
     &["SOCKSEnable", "SOCKSProxy", "SOCKSPort"],
     &["ExceptionsList"],
+    &["ProxyAutoConfigEnable"],
+    &["ProxyAutoDiscoveryEnable"],
 ];
 #[cfg(any(target_os = "macos", test))]
 fn restoration(
@@ -45,6 +47,7 @@ fn restoration(
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
+    use crate::system_proxy::SystemProxyConfig;
     use anyhow::{Context, Result, ensure};
     use core_foundation::{
         array::CFArray,
@@ -64,6 +67,7 @@ mod native {
     type Dict = CFDictionary<CFString, CFType>;
     #[link(name = "SystemConfiguration", kind = "framework")]
     unsafe extern "C" {
+        fn SCDynamicStoreCopyProxies(store: Raw) -> Raw;
         fn SCPreferencesCreate(a: Raw, n: Raw, p: Raw) -> Raw;
         fn SCPreferencesCreateWithAuthorization(a: Raw, n: Raw, p: Raw, auth: Raw) -> Raw;
         fn SCPreferencesPathGetValue(p: Raw, path: Raw) -> Raw;
@@ -261,6 +265,65 @@ mod native {
     fn field(d: &Dict, key: &str) -> Option<CFType> {
         d.find(CFString::new(key)).map(|v| (*v).clone())
     }
+    /// Read the currently effective proxy without guessing a service name
+    /// from a hardware label or parsing networksetup's localized output.
+    pub(crate) fn current() -> Result<SystemProxyConfig> {
+        // SAFETY: NULL selects the default session. The Copy function returns
+        // a retained dictionary, whose ownership is transferred to CFType.
+        let raw = unsafe { SCDynamicStoreCopyProxies(ptr::null()) };
+        ensure!(!raw.is_null(), "Cannot read macOS network proxy settings");
+        let settings = as_dict(unsafe { CFType::wrap_under_create_rule(raw) })
+            .context("Invalid macOS proxy settings")?;
+        summary(&settings)
+    }
+    fn summary(settings: &Dict) -> Result<SystemProxyConfig> {
+        let number = |key: &str| {
+            field(settings, key).and_then(|v| {
+                v.downcast::<CFNumber>()
+                    .and_then(|n| n.to_i32())
+                    .or_else(|| {
+                        v.downcast::<core_foundation::boolean::CFBoolean>()
+                            .map(|v| i32::from(bool::from(v)))
+                    })
+            })
+        };
+        for prefix in ["HTTPS", "HTTP", "SOCKS"] {
+            if number(&format!("{prefix}Enable")).unwrap_or_default() == 0 {
+                continue;
+            }
+            let host = field(settings, &format!("{prefix}Proxy"))
+                .and_then(|v| v.downcast::<CFString>())
+                .context("Missing macOS proxy host")?
+                .to_string();
+            let port = number(&format!("{prefix}Port"))
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+                .context("Invalid macOS proxy port")?;
+            let bypass = field(settings, "ExceptionsList")
+                .and_then(|v| v.downcast::<CFArray>())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            // SAFETY: this SystemConfiguration property list array
+                            // contains retained CF objects, borrowed for this read.
+                            unsafe { CFType::wrap_under_get_rule(*item) }
+                                .downcast::<CFString>()
+                                .map(|text| text.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            return Ok(SystemProxyConfig {
+                enabled: true,
+                host,
+                port,
+                bypass,
+            });
+        }
+        Ok(SystemProxyConfig::disabled())
+    }
     fn encode(v: &CFType) -> Result<String> {
         let data = propertylist::create_data(
             v.as_CFTypeRef(),
@@ -332,10 +395,15 @@ mod native {
         // This API receives the HTTP listener port, which cannot speak SOCKS.
         // Disable SOCKS while owning the proxy; the journal restores its exact
         // previous values on exit.
-        d.insert(
-            "SOCKSEnable".into(),
-            Some(encode(&CFNumber::from(0i32).as_CFType())?),
-        );
+        // Temporarily suspend automatic configuration too. Leave PAC URLs
+        // untouched, restoring their original switches on disconnect.
+        for key in [
+            "SOCKSEnable",
+            "ProxyAutoConfigEnable",
+            "ProxyAutoDiscoveryEnable",
+        ] {
+            d.insert(key.into(), Some(encode(&CFNumber::from(0i32).as_CFType())?));
+        }
         d.insert("SOCKSProxy".into(), None);
         d.insert("SOCKSPort".into(), None);
         let bypass = CFArray::from_CFTypes(&[
@@ -346,37 +414,7 @@ mod native {
         d.insert("ExceptionsList".into(), Some(encode(&bypass.as_CFType())?));
         Ok(d)
     }
-    #[cfg(test)]
-    mod native_tests {
-        use super::*;
-
-        #[test]
-        fn verification_reads_without_an_authorized_write_lock() {
-            let prefs = Prefs::open(false, false).unwrap();
-            assert!(!prefs.1);
-            assert!(prefs.get("/NetworkServices").is_some());
-        }
-
-        #[test]
-        fn http_listener_is_not_advertised_as_a_socks_proxy() {
-            let fields = desired("127.0.0.1", 1088).unwrap();
-            for key in ["HTTPEnable", "HTTPSEnable"] {
-                let value = decode(fields[key].as_ref().unwrap()).unwrap();
-                assert_eq!(value.downcast::<CFNumber>().unwrap().to_i32(), Some(1));
-            }
-            let enabled = decode(fields["SOCKSEnable"].as_ref().unwrap()).unwrap();
-            assert_eq!(enabled.downcast::<CFNumber>().unwrap().to_i32(), Some(0));
-            assert_eq!(fields["SOCKSProxy"], None);
-            assert_eq!(fields["SOCKSPort"], None);
-        }
-    }
     pub(crate) fn enable(path_journal: &std::path::Path, host: &str, port: u16) -> Result<()> {
-        let host = if matches!(host, "0.0.0.0" | "::") {
-            "127.0.0.1"
-        } else {
-            host.trim()
-        };
-        ensure!(!host.is_empty() && port != 0, "Invalid proxy endpoint");
         let old = super::super::read(path_journal)?;
         if let Some(old) = &old {
             ensure!(
@@ -456,6 +494,8 @@ mod native {
                 bypass: crate::system_proxy::PLATFORM_BYPASS.into(),
             },
             macos: Some(snapshot),
+            #[cfg(test)]
+            desktop: None,
         };
         crate::config::storage::atomic_write_private(
             path_journal,
@@ -515,9 +555,47 @@ mod native {
         let _ = crate::system_proxy::flush_system_dns_cache();
         Ok(())
     }
+    #[cfg(test)]
+    mod native_tests {
+        use super::*;
+
+        #[test]
+        fn verification_reads_without_an_authorized_write_lock() {
+            let prefs = Prefs::open(false, false).unwrap();
+            assert!(!prefs.1);
+            assert!(prefs.get("/NetworkServices").is_some());
+        }
+
+        #[test]
+        fn status_uses_active_http_endpoint_and_exact_exclusions() {
+            assert!(!summary(&empty()).unwrap().enabled);
+            let fields = desired("::1", 1087).unwrap();
+            let config = summary(&overlay(&empty(), &fields).unwrap()).unwrap();
+            assert!(config.enabled);
+            assert_eq!(config.host, "::1");
+            assert_eq!(config.port, 1087);
+            assert_eq!(config.bypass, "localhost,127.0.0.1,::1");
+            for key in ["ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"] {
+                let enabled = decode(fields[key].as_ref().unwrap()).unwrap();
+                assert_eq!(enabled.downcast::<CFNumber>().unwrap().to_i32(), Some(0));
+            }
+        }
+        #[test]
+        fn http_listener_is_not_advertised_as_a_socks_proxy() {
+            let fields = desired("127.0.0.1", 1088).unwrap();
+            for key in ["HTTPEnable", "HTTPSEnable"] {
+                let value = decode(fields[key].as_ref().unwrap()).unwrap();
+                assert_eq!(value.downcast::<CFNumber>().unwrap().to_i32(), Some(1));
+            }
+            let enabled = decode(fields["SOCKSEnable"].as_ref().unwrap()).unwrap();
+            assert_eq!(enabled.downcast::<CFNumber>().unwrap().to_i32(), Some(0));
+            assert_eq!(fields["SOCKSProxy"], None);
+            assert_eq!(fields["SOCKSPort"], None);
+        }
+    }
 }
 #[cfg(target_os = "macos")]
-pub(crate) use native::import;
+pub(crate) use native::{current, import};
 #[cfg(target_os = "macos")]
 pub(super) use native::{enable, restore};
 

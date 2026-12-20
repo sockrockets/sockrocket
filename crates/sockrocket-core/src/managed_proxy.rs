@@ -7,7 +7,79 @@ use serde::{Deserialize, Serialize};
 
 use crate::system_proxy::{self, SystemProxyConfig};
 
+#[cfg(any(test, all(feature = "desktop-system-proxy", target_os = "linux")))]
+pub(crate) mod linux;
 pub(crate) mod macos;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows;
+#[cfg(all(feature = "desktop-system-proxy", target_os = "linux"))]
+use linux as backend;
+#[cfg(target_os = "windows")]
+use windows as backend;
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(feature = "desktop-system-proxy", target_os = "linux")
+))]
+pub(crate) type Fields = std::collections::BTreeMap<String, Option<String>>;
+
+/// The portable UI summary loses per-protocol hosts, disabled settings and PAC.
+/// Keep the exact settings we touch in the same private, atomic ownership record.
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(feature = "desktop-system-proxy", target_os = "linux")
+))]
+#[derive(Serialize, Deserialize)]
+struct DesktopSnapshot {
+    platform: String,
+    before: Fields,
+    applied: Fields,
+}
+
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(feature = "desktop-system-proxy", target_os = "linux")
+))]
+impl DesktopSnapshot {
+    fn restoration(&self, current: &Fields) -> Result<Fields> {
+        anyhow::ensure!(
+            self.platform == std::env::consts::OS
+                && self.before.keys().eq(current.keys())
+                && self.applied.keys().eq(current.keys()),
+            "Incompatible system proxy recovery record"
+        );
+        // A failed write can leave a mix of original and applied values.
+        // Restore only fields still owned. Keep host/port pairs together if
+        // another app edited one component, and leave its mode switch alone.
+        let mut restored = current.clone();
+        let external = |key: &str| {
+            current.get(key) != self.applied.get(key) && current.get(key) != self.before.get(key)
+        };
+        let external_endpoint = current
+            .keys()
+            .any(|key| !matches!(key.as_str(), "ignore-hosts" | "ProxyOverride") && external(key));
+        for (key, value) in &self.before {
+            let changed = match key.as_str() {
+                "http.host" | "http.port" | "http.use-authentication" => {
+                    external("http.host")
+                        || external("http.port")
+                        || external("http.use-authentication")
+                }
+                "https.host" | "https.port" => external("https.host") || external("https.port"),
+                "mode" | "ProxyEnable" => external_endpoint,
+                "AutoConfigURL" => external("ProxyServer") || external("AutoConfigURL"),
+                _ => external(key),
+            };
+            if !changed && current[key] == self.applied[key] {
+                restored.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(restored)
+    }
+}
 
 static TRANSACTION: Mutex<()> = Mutex::new(());
 
@@ -18,6 +90,13 @@ struct Journal {
     applied: SystemProxyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     macos: Option<macos::Snapshot>,
+    #[cfg(any(
+        test,
+        target_os = "windows",
+        all(feature = "desktop-system-proxy", target_os = "linux")
+    ))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desktop: Option<DesktopSnapshot>,
 }
 
 fn read(path: &Path) -> Result<Option<Journal>> {
@@ -53,11 +132,61 @@ pub fn enable(path: &Path, host: &str, port: u16) -> Result<()> {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let _process_lock = journal_lock(path)?;
+    let host = system_proxy::proxy_host(host, port)?;
+    let host = host.as_str();
     #[cfg(target_os = "macos")]
     {
         macos::enable(path, host, port)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(
+        target_os = "windows",
+        all(feature = "desktop-system-proxy", target_os = "linux")
+    ))]
+    {
+        let applied = SystemProxyConfig {
+            enabled: true,
+            host: host.into(),
+            port,
+            bypass: system_proxy::PLATFORM_BYPASS.into(),
+        };
+        let old = read(path)?;
+        if let Some(old) = &old {
+            anyhow::ensure!(
+                old.owner_pid == std::process::id() && old.desktop.is_some(),
+                "An existing system proxy must be restored before taking ownership"
+            );
+        }
+        let current = backend::capture()?;
+        let before = match old.as_ref().and_then(|record| record.desktop.as_ref()) {
+            Some(snapshot) => snapshot.restoration(&current)?,
+            None => current.clone(),
+        };
+        let desired = backend::desired(&applied);
+        let journal = Journal {
+            owner_pid: std::process::id(),
+            previous: old
+                .map(|j| j.previous)
+                .unwrap_or_else(SystemProxyConfig::disabled),
+            applied,
+            macos: None,
+            desktop: Some(DesktopSnapshot {
+                platform: std::env::consts::OS.into(),
+                before,
+                applied: desired.clone(),
+            }),
+        };
+        crate::config::storage::atomic_write_private(
+            path,
+            &serde_yaml::to_string(&journal)?,
+            false,
+        )?;
+        write_verified(&current, &desired)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(feature = "desktop-system-proxy", target_os = "linux")
+    )))]
     {
         let current = system_proxy::get_system_proxy()?;
         let previous = match read(path)? {
@@ -70,14 +199,10 @@ pub fn enable(path: &Path, host: &str, port: u16) -> Result<()> {
             }
             _ => current,
         };
-        let host = if matches!(host, "0.0.0.0" | "::") {
-            "127.0.0.1"
-        } else {
-            host.trim()
-        };
-        anyhow::ensure!(!host.is_empty() && port != 0, "Invalid proxy endpoint");
         let journal = Journal {
             macos: None,
+            #[cfg(test)]
+            desktop: None,
             owner_pid: std::process::id(),
             previous,
             applied: SystemProxyConfig {
@@ -104,6 +229,19 @@ pub fn enable(path: &Path, host: &str, port: u16) -> Result<()> {
         );
         Ok(())
     }
+}
+
+#[cfg(any(
+    target_os = "windows",
+    all(feature = "desktop-system-proxy", target_os = "linux")
+))]
+pub(crate) fn write_verified(current: &Fields, desired: &Fields) -> Result<()> {
+    backend::write(current, desired)?;
+    anyhow::ensure!(
+        backend::capture()? == *desired,
+        "System proxy change could not be confirmed"
+    );
+    Ok(())
 }
 
 /// Restore only while the observed settings still match our recorded values.
@@ -136,6 +274,20 @@ fn restore_owned(path: &Path, expected_owner: Option<u32>) -> Result<()> {
             anyhow::bail!("Recovery journal belongs to a different platform");
         }
     }
+    #[cfg(any(
+        target_os = "windows",
+        all(feature = "desktop-system-proxy", target_os = "linux")
+    ))]
+    if let Some(snapshot) = &journal.desktop {
+        let current = backend::capture()?;
+        write_verified(&current, &snapshot.restoration(&current)?)?;
+        std::fs::remove_file(path)?;
+        if let Err(error) = system_proxy::flush_system_dns_cache() {
+            tracing::warn!("DNS invalidation after proxy restoration failed: {error}");
+        }
+        return Ok(());
+    }
+    // Journals from versions before per-field recovery.
     let current = system_proxy::get_system_proxy()?;
     restore_record(path, &current, journal, |previous| {
         if previous.enabled {
@@ -184,13 +336,15 @@ pub(crate) fn restore_after_exit(path: &Path, owner: u32) -> Result<()> {
 
 fn listener_alive(journal: &Journal) -> bool {
     let host = journal.applied.host.as_str();
-    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-        return true;
-    }
-    let ip = if host == "::1" {
-        std::net::Ipv6Addr::LOCALHOST.into()
-    } else {
+    let ip = if host.eq_ignore_ascii_case("localhost") {
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && ip.is_loopback()
+    {
+        ip
+    } else {
+        // Never probe arbitrary network destinations from a recovery file.
+        return true;
     };
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::new(ip, journal.applied.port),
@@ -266,6 +420,7 @@ mod tests {
         let path = dir.join("owner.yaml");
         let journal = Journal {
             macos: None,
+            desktop: None,
             owner_pid: std::process::id(),
             previous: proxy(8080),
             applied: proxy(1088),
@@ -278,6 +433,76 @@ mod tests {
         .unwrap();
         (path, journal)
     }
+    #[test]
+    fn partial_writes_restore_pac_missing_values_and_protocol_lists() {
+        let before = Fields::from([
+            ("ProxyServer".into(), Some("http=a:80;https=b:81".into())),
+            ("ProxyOverride".into(), None),
+            ("ProxyEnable".into(), Some("0".into())),
+            ("AutoConfigURL".into(), Some("file:///config.pac".into())),
+        ]);
+        let applied = Fields::from([
+            ("ProxyServer".into(), Some("[::1]:1087".into())),
+            ("ProxyOverride".into(), Some("<local>".into())),
+            ("ProxyEnable".into(), Some("1".into())),
+            ("AutoConfigURL".into(), None),
+        ]);
+        let snapshot = DesktopSnapshot {
+            platform: std::env::consts::OS.into(),
+            before: before.clone(),
+            applied: applied.clone(),
+        };
+        let encoded = serde_yaml::to_string(&snapshot).unwrap();
+        let snapshot: DesktopSnapshot = serde_yaml::from_str(&encoded).unwrap();
+        for mask in 0..16 {
+            let mut current = before.clone();
+            for (index, (key, value)) in applied.iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    current.insert(key.clone(), value.clone());
+                }
+            }
+            assert_eq!(snapshot.restoration(&current).unwrap(), before);
+        }
+        let mut external = applied;
+        external.insert("ProxyServer".into(), Some("external:8080".into()));
+        let restored = snapshot.restoration(&external).unwrap();
+        assert_eq!(restored["ProxyEnable"], external["ProxyEnable"]);
+        assert_eq!(restored["ProxyServer"], external["ProxyServer"]);
+        assert_eq!(restored["AutoConfigURL"], None);
+        assert!(snapshot.restoration(&Fields::new()).is_err());
+    }
+
+    #[test]
+    fn linux_manual_endpoints_restore_independently_and_keep_external_changes() {
+        let applied = linux::desired(&proxy(1087));
+        let mut before = linux::desired(&proxy(8888));
+        before.insert("mode".into(), Some("'auto'".into()));
+        before.insert("socks.host".into(), Some("'internal'".into()));
+        before.insert("http.use-authentication".into(), Some("true".into()));
+        let snapshot = DesktopSnapshot {
+            platform: std::env::consts::OS.into(),
+            before: before.clone(),
+            applied: applied.clone(),
+        };
+        assert_eq!(snapshot.restoration(&applied).unwrap(), before);
+        let mut current = applied;
+        current.insert("http.host".into(), Some("'custom'".into()));
+        current.insert("ignore-hosts".into(), Some("['corp.invalid']".into()));
+        let restored = snapshot.restoration(&current).unwrap();
+        for key in [
+            "http.host",
+            "http.port",
+            "http.use-authentication",
+            "ignore-hosts",
+            "mode",
+        ] {
+            assert_eq!(restored[key], current[key]);
+        }
+        for key in ["https.host", "https.port", "socks.host"] {
+            assert_eq!(restored[key], before[key]);
+        }
+    }
+
     #[test]
     fn restores_prior_proxy_and_removes_record_only_after_success() {
         let (path, journal) = fixture();
