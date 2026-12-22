@@ -9,6 +9,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "16777216"
 
 jobs:
   build:
@@ -119,15 +120,13 @@ jobs:
           python3 tests/integration/merlin_speedtest_jobs_test.py "$cli"
 
       - name: Build (GUI)
-        # GUI may not build headlessly on Linux CI; mark as allowed to fail
-        continue-on-error: ${{ runner.os == 'Linux' || runner.os == 'macOS' }}
-        run: cargo build --package sockrocket-gui ${{ runner.os == 'Windows' && '--release' || '' }} --target ${{ matrix.target }}
+        run: cargo build --locked --package sockrocket-gui ${{ runner.os == 'Windows' && '--release' || '' }} --target ${{ matrix.target }}
 
       # ── Tests ──────────────────────────────────────────────────────────────
       - name: Run tests
         env:
           RUST_BACKTRACE: 1
-        run: cargo test --workspace ${{ runner.os == 'Windows' && '--release' || '' }} --target ${{ matrix.target }}
+        run: cargo test --locked --workspace ${{ runner.os == 'Windows' && '--release' || '' }} --target ${{ matrix.target }}
 
       # ── Collect artifacts ──────────────────────────────────────────────────
       - name: Collect CLI binary
@@ -141,12 +140,32 @@ jobs:
           cp target/${{ matrix.target }}/${BUILD_PROFILE}/sockrocket-cli${EXT} \
              dist/sockrocket-cli-${{ matrix.artifact }}${EXT}
 
-      - name: Collect GUI binary (Windows only)
-        if: runner.os == 'Windows'
+      - name: Package desktop app
         shell: bash
         run: |
-          cp target/${{ matrix.target }}/release/sockrocket.exe \
-             dist/sockrocket-${{ matrix.artifact }}.exe
+          set -euo pipefail
+          version=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -1)
+          target="${{ matrix.target }}"
+          arch="${target%%-*}"
+          output="dist/sockrocket-${{ matrix.artifact }}"
+          case "${{ runner.os }}" in
+            Windows)
+              cp "target/$target/release/sockrocket.exe" "$output.exe"
+              pwsh -File tools/windows_package.ps1 -Binary "$output.exe" -Version "$version" -Out "$output.zip"
+              test -s "$output.zip"
+              ;;
+            macOS)
+              bash tools/macos_dmg.sh "target/$target/debug/sockrocket" "$version" "$arch" "dist/Sockrocket.app"
+              ditto -c -k --keepParent dist/Sockrocket.app "$output.zip"
+              ;;
+            Linux)
+              bash tools/linux_package.sh "target/$target/debug/sockrocket" "$version" "$arch" "$output.tar.gz"
+              ;;
+          esac
+
+      - name: Exercise Linux installation and removal
+        if: runner.os == 'Linux'
+        run: bash tests/integration/desktop_linux_package_test.sh
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v4
@@ -155,12 +174,12 @@ jobs:
           path: dist/sockrocket-cli-${{ matrix.artifact }}*
           retention-days: 7
 
-      - name: Upload GUI artifact (Windows only)
-        if: runner.os == 'Windows'
+      - name: Upload GUI artifact
         uses: actions/upload-artifact@v4
         with:
           name: sockrocket-${{ matrix.artifact }}
-          path: dist/sockrocket-${{ matrix.artifact }}.exe
+          path: dist/sockrocket-${{ matrix.artifact }}.*
+          if-no-files-found: error
           retention-days: 7
 
   clippy:

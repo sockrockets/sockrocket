@@ -121,6 +121,11 @@ pub struct AppConfig {
     /// Whether the proxy was running when the app was last closed (auto-reconnect on next start)
     #[serde(default)]
     pub auto_connect: bool,
+    /// Desktop preferences, independent of whether the last session was connected.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub resume_on_launch: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_system_proxy: bool,
     /// Whether TUN mode was active when the app was last closed
     #[serde(default)]
     pub tun_was_enabled: bool,
@@ -170,6 +175,8 @@ impl Default for AppConfig {
             explicit_group_bindings: false,
             builtin_route: BuiltinRoute::default(),
             auto_connect: false,
+            resume_on_launch: true,
+            auto_system_proxy: true,
             tun_was_enabled: false,
             tun_mtu: None,
             health_check: HealthCheckConfig::default(),
@@ -983,6 +990,10 @@ fn deserialize_rule_source<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     crate::router::normalize_rule_source(&value).map_err(serde::de::Error::custom)
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn default_true() -> bool {

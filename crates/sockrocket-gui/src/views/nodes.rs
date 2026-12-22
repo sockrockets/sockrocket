@@ -1,16 +1,19 @@
 // === Nodes View ===
-// Split impl block of `AppState` (moved from app.rs; behavior unchanged).
 
 use crate::app::*;
-use crate::components::qr::render_qr;
+use crate::components::qr::{render_qr, render_qr_fitted};
 use crate::theme::*;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{Disableable as _, Sizable as _};
 use gpui_component::{Icon, Size as ComponentSize};
 use sockrocket_core::SubscriptionFormat;
+use sockrocket_core::config::dedup::subscription_sources;
 use sockrocket_core::config::model::{Node, ProxyProtocol};
+use sockrocket_core::config::v2ray::node_to_share_uri;
+use sockrocket_gui::i18n::t;
+use sockrocket_gui::node_actions;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,9 +36,6 @@ fn v3_chip(
 // === Destructive-action two-step confirm (design-system §5.2) ===
 // Pure UI state: epoch millis when the action was armed, 0 = disarmed.
 // Module-level statics keep this out of the business state in `AppState`.
-
-static DELETE_ALL_ARMED_AT: AtomicU64 = AtomicU64::new(0);
-static DELETE_SELECTED_ARMED_AT: AtomicU64 = AtomicU64::new(0);
 
 /// How long a destructive action stays armed before it auto-reverts.
 const CONFIRM_WINDOW_MS: u64 = 3_000;
@@ -67,8 +67,8 @@ fn tint_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
 }
 
 /// Sidebar + content horizontal padding (must stay in sync with chrome / content).
-const NODES_SIDEBAR_W: f32 = 168.0;
-const NODES_CONTENT_PAD_X: f32 = 40.0; // px_5 × 2
+const NODES_SIDEBAR_W: f32 = 208.0;
+const NODES_CONTENT_PAD_X: f32 = 56.0;
 
 /// How the Nodes page splits list vs detail for the current window width.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,7 +84,7 @@ fn nodes_layout(window: &Window) -> NodesLayout {
         (f32::from(window.viewport_size().width) - NODES_SIDEBAR_W - NODES_CONTENT_PAD_X).max(0.0);
     if content_w >= 780.0 {
         NodesLayout::Split { detail_w: 240 }
-    } else if content_w >= 600.0 {
+    } else if content_w >= 580.0 {
         NodesLayout::Split { detail_w: 200 }
     } else {
         NodesLayout::Stack
@@ -105,7 +105,121 @@ fn status_alert_kind(message: &str) -> AlertKind {
     }
 }
 
+fn node_checkbox(id: impl Into<ElementId>, checked: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(15.0))
+        .h(px(15.0))
+        .rounded(px(3.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if checked { ACCENT() } else { TEXT_MUTED() }))
+        .when(checked, |d| {
+            d.bg(rgb(ACCENT()))
+                .text_size(px(MICRO))
+                .text_color(control_mark())
+                .child("✓")
+        })
+}
+
 impl AppState {
+    pub(crate) fn shared_nodes(&self) -> Vec<Node> {
+        node_actions::shared_nodes(&self.nodes, &self.lan_share_scope)
+    }
+
+    fn copy_node_links(&mut self, indices: &[usize], cx: &mut Context<Self>) {
+        let mut links = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let link = self
+                .nodes
+                .get(index)
+                .map(node_to_share_uri)
+                .unwrap_or_default();
+            if link.is_empty() {
+                self.nodes_action_status = t("nodes.copy_error").into();
+                cx.notify();
+                return;
+            }
+            links.push(link);
+        }
+        if !links.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(links.join("\n")));
+            self.nodes_action_status = t("nodes.copied").into();
+            cx.notify();
+        }
+    }
+
+    fn delete_checked(&mut self, cx: &mut Context<Self>) {
+        let _edit = self.begin_live_catalog_edit();
+        if self.proxy_running
+            && self
+                .active_proxy_node
+                .is_some_and(|i| self.selected_node_indices.contains(&i))
+        {
+            self.stop_proxy(cx);
+        }
+        node_actions::remove_checked(
+            &mut self.nodes,
+            &self.selected_node_indices,
+            &mut self.selected_node,
+            &mut self.active_proxy_node,
+        );
+        self.clear_node_indices();
+        if self.active_proxy_node.is_some() {
+            self.refresh_live_catalog(cx);
+        }
+        self.schedule_persist(cx);
+        cx.notify();
+    }
+
+    /// A refresh can reorder the catalog while the native prompt is open.
+    /// Never delete from a different snapshot or selection.
+    fn confirm_removal(
+        &mut self,
+        title: &str,
+        detail: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        remove: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let generation = self.nodes_content_generation;
+        let selection = self.selected_node_indices.clone();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some(detail),
+            &[
+                PromptButton::cancel(t("rules.cancel")),
+                PromptButton::new(t("nodes.delete")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |weak, cx| {
+            if let Ok(1) = answer.await {
+                weak.update(cx, |this, cx| {
+                    if generation != this.nodes_content_generation
+                        || selection != this.selected_node_indices
+                    {
+                        if this.active_view == ActiveView::Config {
+                            this.import_status = t("nodes.delete_changed").into();
+                        } else {
+                            this.nodes_action_status = t("nodes.delete_changed").into();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    remove(this, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Arm a destructive action for its 3 s confirm window and schedule the
     /// auto-revert repaint. UI-only; the actual action runs on the 2nd click.
     /// Shared with the Config page ("Clear Nodes").
@@ -131,8 +245,44 @@ impl AppState {
         .detach();
     }
 
-    #[allow(clippy::let_and_return)]
     pub(crate) fn render_nodes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.show_share_panel {
+            return div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .min_h_0()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(self.page_header_v3(
+                            "icons/nav-nodes.svg",
+                            ACCENT(),
+                            t("nodes.share"),
+                            t("nodes.share_private"),
+                        ))
+                        .child(
+                            tint_button("share-back", t("nav.nodes")).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.show_share_panel = false;
+                                    this.lan_qr_visible = false;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("share-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.render_share_panel(cx)),
+                );
+        }
         let layout = nodes_layout(window);
         let compact = matches!(layout, NodesLayout::Stack);
         let node_count = self.nodes.len();
@@ -164,10 +314,13 @@ impl AppState {
 
         let cur_tag_filter = self.tag_filter.clone();
 
-        let delete_all_armed = confirm_armed(&DELETE_ALL_ARMED_AT);
-        let delete_selected_armed = confirm_armed(&DELETE_SELECTED_ARMED_AT);
+        let all_visible_checked = !filtered_indices.is_empty()
+            && self.selected_node_indices.len() >= filtered_indices.len()
+            && filtered_indices
+                .iter()
+                .all(|i| self.selected_node_indices.contains(i));
 
-        let content = div()
+        div()
             .flex()
             .flex_col()
             .gap_3()
@@ -181,13 +334,9 @@ impl AppState {
             ))
             // --- Subscription bar (v3): collapsible glass panel ---
             .child(self.render_subs_bar(cx))
-            .when(self.show_share_panel, |d| {
-                d.child(self.render_share_panel(cx))
-            })
             // --- Batch action bar (v3): visible when nodes are checked ---
             .when(!self.selected_node_indices.is_empty(), |d| {
                 let sel_count = self.selected_node_indices.len();
-                let fi = filtered_indices.clone();
                 d.child(
                     div()
                         .flex()
@@ -204,130 +353,66 @@ impl AppState {
                                 .text_size(px(SMALL))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(TEXT_PRIMARY()))
-                                .child(format!("{sel_count} selected")),
+                                .child(format!("{} {sel_count}", t("nodes.selected"))),
                         )
                         .child(div().flex_1().min_w(px(8.0)))
                         .child(
                             Button::new("batch-test-btn")
                                 .xsmall()
-                                .label("Test".to_string())
-                                .tooltip("Test latency for selected nodes")
+                                .label(t("rules.test"))
+                                .tooltip(t("nodes.test_tip"))
+                                .disabled(!self.latency_testing.is_empty())
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    // Test only the selected nodes, not the whole list.
-                                    let mut indices: Vec<usize> = this
-                                        .selected_node_indices
-                                        .iter()
-                                        .copied()
-                                        .filter(|&i| i < this.nodes.len())
-                                        .collect();
-                                    indices.sort_unstable();
-                                    this.pending_latency_batch = indices.len();
-                                    this.auto_select_best = false;
-                                    this.auto_select_scope = None;
-                                    for i in indices {
-                                        this.test_node_latency(i, cx);
+                                    if this.latency_testing.is_empty() {
+                                        for i in this.selected_node_indices.clone() {
+                                            this.test_node_latency(i, cx);
+                                        }
                                     }
                                 })),
                         )
                         .child(
                             Button::new("copy-share-btn")
                                 .xsmall()
-                                .label("Export".to_string())
-                                .tooltip("Copy share URIs for selected nodes to clipboard")
+                                .label(t("nodes.copy_uri"))
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let links: Vec<String> = this
-                                        .selected_node_indices
-                                        .iter()
-                                        .filter(|&&i| i < this.nodes.len())
-                                        .map(|&i| {
-                                            sockrocket_core::config::v2ray::node_to_share_uri(
-                                                &this.nodes[i],
-                                            )
-                                        })
-                                        .collect();
-                                    let text = links.join("\n");
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    let mut indices: Vec<_> =
+                                        this.selected_node_indices.iter().copied().collect();
+                                    indices.sort_unstable();
+                                    this.copy_node_links(&indices, cx);
                                 })),
                         )
                         .child(
-                            Button::new("select-all-btn")
+                            Button::new("copy-export-btn")
                                 .xsmall()
-                                .label(if compact { "All" } else { "Select All" }.to_string())
-                                .tooltip("Select all visible nodes")
+                                .label(t("rules.export"))
                                 .ghost()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    for &i in fi.iter() {
-                                        this.selected_node_indices.insert(i);
-                                    }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_share_panel = true;
                                     cx.notify();
                                 })),
                         )
                         .child(
                             Button::new("delete-selected-btn")
                                 .xsmall()
-                                .label(if delete_selected_armed {
-                                    "Confirm?".to_string()
-                                } else {
-                                    format!("Delete ({})", sel_count)
-                                })
-                                .tooltip(if delete_selected_armed {
-                                    "Click again within 3 s to delete the selected nodes"
-                                } else {
-                                    "Delete selected nodes"
-                                })
+                                .label(format!("{} ({sel_count})", t("nodes.delete")))
+                                .tooltip(t("nodes.delete_tip"))
                                 .danger()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if confirm_armed(&DELETE_SELECTED_ARMED_AT) {
-                                        DELETE_SELECTED_ARMED_AT.store(0, Ordering::Relaxed);
-                                        let _edit = this.begin_live_catalog_edit();
-                                        // Stop the proxy first if the active node is
-                                        // being deleted (same rule as delete_node).
-                                        if this.proxy_running
-                                            && this.active_proxy_node.is_some_and(|a| {
-                                                this.selected_node_indices.contains(&a)
-                                            })
-                                        {
-                                            this.stop_proxy(cx);
-                                        }
-                                        let mut indices: Vec<usize> =
-                                            this.selected_node_indices.drain().collect();
-                                        if let Some(active) = this.active_proxy_node {
-                                            let shift =
-                                                indices.iter().filter(|&&i| i < active).count();
-                                            this.active_proxy_node = Some(active - shift);
-                                        }
-                                        indices.sort_unstable_by(|a, b| b.cmp(a));
-                                        for idx in indices {
-                                            if idx < this.nodes.len() {
-                                                this.nodes.remove(idx);
-                                            }
-                                        }
-                                        this.selected_node = None;
-                                        if this.active_proxy_node.is_some() {
-                                            this.refresh_live_catalog(cx);
-                                        }
-                                        // Index-keyed latency state is invalid after
-                                        // the reshuffle.
-                                        this.latency_testing.clear();
-                                        this.latency_failed.clear();
-                                        this.latency_fail_reason.clear();
-                                        this.pending_latency_batch = 0;
-                                        this.auto_select_best = false;
-                                        this.auto_select_scope = None;
-                                        this.schedule_persist(cx);
-                                        cx.notify();
-                                    } else {
-                                        this.arm_destructive_confirm(&DELETE_SELECTED_ARMED_AT, cx);
-                                    }
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_removal(
+                                        t("nodes.delete_tip"),
+                                        &format!("{} {sel_count}", t("nodes.selected")),
+                                        window,
+                                        cx,
+                                        Self::delete_checked,
+                                    );
                                 })),
                         )
                         .child(
                             Button::new("deselect-all-btn")
                                 .xsmall()
-                                .label("Clear".to_string())
-                                .tooltip("Clear selection")
+                                .label(t("rules.clear"))
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.selected_node_indices.clear();
@@ -338,24 +423,46 @@ impl AppState {
             })
             // --- Toolbar action feedback: alert strip, no popups (design-system §5.3) ---
             .when(!self.nodes_action_status.is_empty(), |d| {
-                d.child(alert_strip(
-                    status_alert_kind(&self.nodes_action_status),
-                    self.nodes_action_status.clone(),
-                ))
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(alert_strip(
+                            status_alert_kind(&self.nodes_action_status),
+                            self.nodes_action_status.clone(),
+                        )))
+                        .child(
+                            Button::new("node-action-dismiss")
+                                .xsmall()
+                                .label("×")
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.nodes_action_status.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
             })
             .child({
                 // Filter chips (v3 bordered chips): protocol + tag
-                let mut row = div().flex().flex_row().gap_1p5().flex_wrap().items_center();
+                let mut row = div()
+                    .id("node-filters")
+                    .flex()
+                    .flex_row()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .items_center()
+                    .max_h(px(72.0))
+                    .overflow_y_scroll();
                 if !present_protocols.is_empty() {
                     let all_active = proto_filter.is_none();
-                    row = row.child(
-                        v3_chip("proto-all", "All", all_active).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.protocol_filter = None;
-                                cx.notify();
-                            },
-                        )),
-                    );
+                    row = row.child(v3_chip("proto-all", t("nodes.all"), all_active).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.protocol_filter = None;
+                            cx.notify();
+                        }),
+                    ));
                     for proto_key in present_protocols.iter() {
                         let key: &'static str = proto_key;
                         let active = proto_filter == Some(key);
@@ -389,12 +496,12 @@ impl AppState {
                             .mx_1(),
                     );
                     let no_tag = cur_tag_filter.is_none();
-                    row = row.child(v3_chip("tag-all", "All Tags", no_tag).on_click(cx.listener(
-                        |this, _, _, cx| {
+                    row = row.child(v3_chip("tag-all", t("nodes.all_tags"), no_tag).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.tag_filter = None;
                             cx.notify();
-                        },
-                    )));
+                        }),
+                    ));
                     for tag in all_tags.iter() {
                         let tag_clone = tag.clone();
                         let active = cur_tag_filter.as_deref() == Some(tag.as_str());
@@ -444,13 +551,13 @@ impl AppState {
                                         div()
                                             .text_size(px(SMALL))
                                             .text_color(rgb(TEXT_SECONDARY()))
-                                            .child("No node selected"),
+                                            .child(t("chrome.no_node")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(SMALL))
                                             .text_color(rgb(TEXT_MUTED()))
-                                            .child("Click a node to view details"),
+                                            .child(t("nodes.select")),
                                     ),
                             )
                             .into_any_element(),
@@ -502,94 +609,85 @@ impl AppState {
                                     ),
                             )
                             .child(
-                                tint_button(
-                                    "test-all-btn",
-                                    if self.latency_testing.is_empty() {
-                                        if compact { "TCP" } else { "Quick Test" }
+                                Button::new("test-all-btn")
+                                    .xsmall()
+                                    .label(if self.latency_testing.is_empty() {
+                                        t("nodes.quick")
                                     } else {
-                                        "Testing…"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.auto_select_best = false;
-                                        this.test_all_latency(cx);
-                                    },
-                                )),
+                                        t("nodes.loading")
+                                    })
+                                    .tooltip(t("nodes.quick_tip"))
+                                    .disabled(!self.latency_testing.is_empty() || node_count == 0)
+                                    .ghost()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.test_all_latency(cx)),
+                                    ),
                             )
                             .child(
                                 Button::new("real-latency-btn")
                                     .xsmall()
-                                    .label("HTTP Test")
-                                    .tooltip("Verify proxy connectivity and measure HTTP latency")
+                                    .label(t("nodes.http"))
+                                    .tooltip(t("nodes.test_http_tip"))
+                                    .disabled(!self.latency_testing.is_empty() || node_count == 0)
                                     .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.test_all_real_latency(cx);
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.test_all_real_latency(cx)
+                                        }),
+                                    ),
                             )
                             .child(
                                 Button::new("sort-latency-btn")
                                     .xsmall()
-                                    .label("Sort ↓".to_string())
-                                    .tooltip("Sort nodes by latency (fastest first)")
+                                    .label(t("nodes.sort"))
+                                    .disabled(node_count < 2 || !self.latency_testing.is_empty())
                                     .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sort_nodes_by_latency(cx);
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sort_nodes_by_latency(cx)
+                                        }),
+                                    ),
                             )
                             .child(
                                 Button::new("dedup-nodes-btn")
                                     .xsmall()
-                                    .label("Dedup".to_string())
-                                    .tooltip("Remove duplicate nodes (same server + credentials)")
+                                    .label(t("nodes.dedup"))
+                                    .tooltip(t("nodes.dedup_tip"))
+                                    .disabled(node_count < 2)
                                     .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dedup_nodes_action(cx);
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.dedup_nodes_action(cx)),
+                                    ),
                             )
-                            .child(div().flex_1().min_w(px(4.0)))
                             .child(
                                 Button::new("share-panel-btn")
                                     .xsmall()
-                                    .label(
-                                        if compact { "Share" } else { "Share / Export" }
-                                            .to_string(),
-                                    )
-                                    .tooltip("Export a subscription or share nodes on the LAN")
-                                    .ghost()
+                                    .label(t("nodes.share"))
+                                    .when(self.lan_share_on, |b| b.primary())
+                                    .when(!self.lan_share_on, |b| b.ghost())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_share_panel = !this.show_share_panel;
+                                        this.show_share_panel = true;
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 Button::new("delete-all-btn")
                                     .xsmall()
-                                    .label(if delete_all_armed {
-                                        "Confirm?".to_string()
-                                    } else if compact {
-                                        "Delete".to_string()
-                                    } else {
-                                        "Delete All".to_string()
-                                    })
-                                    .tooltip(if delete_all_armed {
-                                        "Click again within 3 s to delete all nodes"
-                                    } else {
-                                        "Delete all nodes"
-                                    })
-                                    .when(delete_all_armed, |b| b.danger())
-                                    .when(!delete_all_armed, |b| b.ghost())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if confirm_armed(&DELETE_ALL_ARMED_AT) {
-                                            DELETE_ALL_ARMED_AT.store(0, Ordering::Relaxed);
-                                            this.delete_all_nodes(cx);
-                                        } else {
-                                            this.arm_destructive_confirm(&DELETE_ALL_ARMED_AT, cx);
-                                        }
+                                    .label(t("nodes.delete_all"))
+                                    .disabled(node_count == 0)
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_removal(
+                                            t("nodes.delete_all"),
+                                            &format!("{} {node_count}", t("nav.nodes")),
+                                            window,
+                                            cx,
+                                            Self::delete_all_nodes,
+                                        );
                                     })),
                             ),
                     )
-                    .child(row)
+                    .when(node_count > 0, |d| d.child(row))
                     .child({
                         let hcell = |text: &str| {
                             div()
@@ -600,7 +698,9 @@ impl AppState {
                                 .text_color(rgb(TEXT_MUTED()))
                                 .child(text.to_string())
                         };
-                        let show_type = !compact;
+                        let show_type =
+                            !compact && matches!(layout, NodesLayout::Split { detail_w: 240 });
+                        let visible = filtered_indices.clone();
                         let header = div()
                             .flex()
                             .flex_row()
@@ -610,40 +710,69 @@ impl AppState {
                             .py_2()
                             .border_b_1()
                             .border_color(rgba(with_alpha(BORDER(), 0x99)))
-                            .child(div().w(px(20.0)).flex_shrink_0())
-                            .child(hcell("NODE"))
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        node_checkbox("select-all-btn", all_visible_checked)
+                                            .tooltip(|window, cx| {
+                                                gpui_component::tooltip::Tooltip::new(t(
+                                                    "nodes.select_tip",
+                                                ))
+                                                .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if all_visible_checked {
+                                                    for i in visible.iter() {
+                                                        this.selected_node_indices.remove(i);
+                                                    }
+                                                } else {
+                                                    this.selected_node_indices
+                                                        .extend(visible.iter().copied());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(hcell(&format!(
+                                "{} ({}/{node_count})",
+                                t("rules.group.node"),
+                                filtered_indices.len()
+                            )))
                             .when(show_type, |d| {
                                 d.child(
                                     div()
-                                        .w(px(40.0))
+                                        .w(px(62.0))
                                         .flex_shrink_0()
                                         .text_size(px(MICRO))
                                         .font_family(MONO_FONT)
                                         .text_color(rgb(TEXT_MUTED()))
                                         .text_center()
-                                        .child("TYPE"),
+                                        .child(t("nodes.protocol")),
                                 )
                             })
                             .child(
                                 div()
-                                    .w(if compact { px(56.0) } else { px(64.0) })
+                                    .w(if show_type { px(64.0) } else { px(56.0) })
                                     .flex_shrink_0()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
                                     .text_color(rgb(TEXT_MUTED()))
                                     .text_right()
-                                    .child("LATENCY"),
+                                    .child(t("nodes.latency")),
                             )
                             .child(div().w(px(48.0)).flex_shrink_0());
 
                         let body = if node_count == 0 {
                             empty_state(
-                                "No nodes yet",
+                                t("nodes.empty"),
                                 Some(
                                     Button::new("empty-add-subscription-btn")
                                         .xsmall()
-                                        .label("Add Subscription".to_string())
-                                        .tooltip("Go to the Config tab to import a subscription")
+                                        .label(t("home.import"))
                                         .primary()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.active_view = ActiveView::Config;
@@ -655,11 +784,25 @@ impl AppState {
                             )
                             .into_any_element()
                         } else if filtered_indices.is_empty() {
-                            empty_state("No nodes match the current filter", None)
-                                .into_any_element()
+                            empty_state(
+                                t("nodes.no_match"),
+                                Some(
+                                    tint_button("reset-filters", t("nodes.reset"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.protocol_filter = None;
+                                            this.tag_filter = None;
+                                            this.node_filter_input.update(cx, |state, cx| {
+                                                state.set_value("", window, cx)
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                ),
+                            )
+                            .into_any_element()
                         } else {
                             let indices = filtered_indices.clone();
-                            let hide_type = compact;
+                            let hide_type = !show_type;
                             uniform_list(
                                 "node-uniform-list",
                                 indices.len(),
@@ -730,9 +873,7 @@ impl AppState {
                             d.child(div().w_full().flex_shrink_0().child(detail_panel))
                         }),
                 }
-            });
-
-        content
+            })
     }
 
     /// Export & LAN share panel (toggled from the Nodes toolbar).
@@ -744,7 +885,11 @@ impl AppState {
         let lan_format = self.lan_share_format;
         let lan_status = self.lan_share_status.clone();
         let lan_url = self.lan_share_url();
-        let lan_token = self.lan_share_token.clone();
+        let shared_count = self
+            .share_state
+            .read()
+            .map(|state| state.nodes.len())
+            .unwrap_or(0);
         let lan_ip_missing = self.lan_ip.is_none();
         let port_input = self.lan_share_port_input.clone();
 
@@ -762,7 +907,7 @@ impl AppState {
                             .items_center()
                             .flex_wrap()
                             .gap_2()
-                            .child(section_label("Export Subscription"))
+                            .child(section_label(t("nodes.export")))
                             .child(
                                 div()
                                     .text_size(px(MICRO))
@@ -784,10 +929,12 @@ impl AppState {
                                     "V2Ray base64",
                                     export_format == SubscriptionFormat::V2ray,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_format = SubscriptionFormat::V2ray;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.export_format = SubscriptionFormat::V2ray;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 tab_button(
@@ -795,32 +942,47 @@ impl AppState {
                                     "Clash YAML",
                                     export_format == SubscriptionFormat::Clash,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_format = SubscriptionFormat::Clash;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.export_format = SubscriptionFormat::Clash;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
-                                Button::new("export-copy-btn").xsmall()
-                                    .label("Copy".to_string())
-                                    .tooltip("Copy the subscription to the clipboard")
+                                Button::new("export-copy-btn")
+                                    .xsmall()
+                                    .label(t("nodes.copy"))
+                                    .tooltip(t("nodes.copy"))
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.copy_export_to_clipboard(cx);
                                     })),
                             )
                             .child(
-                                Button::new("export-save-btn").xsmall()
-                                    .label("Save to File".to_string())
-                                    .tooltip("Save next to the app config file; full path is shown below")
+                                Button::new("export-save-btn")
+                                    .xsmall()
+                                    .label(t("nodes.save_file"))
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_export_to_file(cx);
                                     })),
                             ),
                     )
+                    .when_some(self.export_saved_path.clone(), |d, path| {
+                        d.child(
+                            Button::new("export-reveal")
+                                .xsmall()
+                                .label(t("nodes.reveal"))
+                                .ghost()
+                                .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&path))),
+                        )
+                    })
                     .when(!export_status.is_empty(), |d| {
-                        d.child(alert_strip(status_alert_kind(&export_status), export_status))
+                        d.child(alert_strip(
+                            status_alert_kind(&export_status),
+                            export_status,
+                        ))
                     }),
             )
             // --- Divider ---
@@ -838,11 +1000,16 @@ impl AppState {
                             .items_center()
                             .flex_wrap()
                             .gap_2()
-                            .child(section_label("LAN Share"))
+                            .child(section_label(t("nodes.lan")))
                             .child(
-                                Button::new("lan-share-toggle-btn").xsmall()
-                                    .label(if lan_on { "Stop" } else { "Start" }.to_string())
-                                    .tooltip("Serve selected nodes (or all, when none are selected) as a subscription on the LAN")
+                                Button::new("lan-share-toggle-btn")
+                                    .xsmall()
+                                    .label(if lan_on {
+                                        t("nodes.stop")
+                                    } else {
+                                        t("nodes.start")
+                                    })
+                                    .tooltip(t("nodes.share_hint"))
                                     .when(lan_on, |b| b.danger())
                                     .when(!lan_on, |b| b.primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -853,11 +1020,14 @@ impl AppState {
                                 div()
                                     .text_size(px(SMALL))
                                     .text_color(rgb(TEXT_MUTED()))
-                                    .child("Port"),
+                                    .child(t("nodes.port")),
                             )
                             .child(
                                 div().w(px(72.0)).child(
-                                    gpui_component::input::Input::new(&port_input).xsmall().w_full(),
+                                    gpui_component::input::Input::new(&port_input)
+                                        .xsmall()
+                                        .w_full()
+                                        .disabled(lan_on),
                                 ),
                             )
                             .child(
@@ -866,9 +1036,11 @@ impl AppState {
                                     "Clash",
                                     lan_format == SubscriptionFormat::Clash,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_lan_share_format(SubscriptionFormat::Clash, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_lan_share_format(SubscriptionFormat::Clash, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 tab_button(
@@ -876,77 +1048,104 @@ impl AppState {
                                     "V2Ray",
                                     lan_format == SubscriptionFormat::V2ray,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_lan_share_format(SubscriptionFormat::V2ray, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_lan_share_format(SubscriptionFormat::V2ray, cx);
+                                    },
+                                )),
                             ),
                     )
                     .when(!lan_status.is_empty(), |d| {
                         d.child(alert_strip(status_alert_kind(&lan_status), lan_status))
                     })
+                    .child(
+                        div()
+                            .text_size(px(SMALL))
+                            .text_color(rgb(TEXT_SECONDARY()))
+                            .child(t("nodes.share_hint")),
+                    )
                     .when_some(lan_url, |d, url| {
-                        let qr = render_qr(&url, 3.0);
-                        let url_copy = url.clone();
                         d.child(
                             div()
                                 .flex()
-                                .flex_col()
+                                .flex_wrap()
+                                .items_center()
                                 .gap_2()
+                                .child(mini_badge(
+                                    format!("{} {shared_count}", t("nodes.share_scope")),
+                                    ACCENT(),
+                                ))
                                 .child(
+                                    Button::new("lan-copy-url-btn")
+                                        .xsmall()
+                                        .label(t("nodes.copy_url"))
+                                        .ghost()
+                                        .on_click(cx.listener({
+                                            let url = url.clone();
+                                            move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url.clone(),
+                                                ));
+                                                this.lan_share_status = t("nodes.copied").into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("lan-show-qr-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if self.lan_qr_visible {
+                                            t("nodes.hide_qr")
+                                        } else {
+                                            t("nodes.show_qr")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.lan_qr_visible = !this.lan_qr_visible;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(lan_ip_missing, |d| {
+                            d.child(alert_strip(AlertKind::Warning, t("nodes.share_local")))
+                        })
+                        .when(self.lan_qr_visible, |d| {
+                            if let Some(qr) = render_qr(&url, 3.0) {
+                                d.child(
                                     div()
                                         .flex()
-                                        .flex_row()
+                                        .flex_col()
                                         .items_center()
                                         .gap_2()
+                                        .child(qr)
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
                                                 .text_size(px(MICRO))
-                                                .font_family(MONO_FONT)
-                                                .text_color(rgb(ACCENT()))
-                                                .child(url),
-                                        )
-                                        .child(
-                                            Button::new("lan-copy-url-btn").xsmall()
-                                                .label("Copy URL".to_string())
-                                                .tooltip("Copy the subscription URL")
-                                                .ghost()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(url_copy.clone()),
-                                                    );
-                                                    this.lan_share_status =
-                                                        "✓ URL copied to clipboard".to_string();
-                                                    cx.notify();
-                                                })),
+                                                .text_color(rgb(TEXT_MUTED()))
+                                                .child(t("nodes.share_scan")),
                                         ),
                                 )
-                                .child(kv_row("Token", lan_token))
-                                .when(lan_ip_missing, |d| {
-                                    d.child(alert_strip(
-                                        AlertKind::Warning,
-                                        "No LAN IP detected — URL uses 127.0.0.1 (this machine only)",
-                                    ))
-                                })
-                                .when_some(qr, |d, qr| {
-                                    d.child(
-                                        div()
-                                            .pt_1()
-                                            .child(qr)
-                                            .child(
-                                                div()
-                                                    .pt_1()
-                                                    .text_size(px(MICRO))
-                                                    .font_family(MONO_FONT)
-                                                    .text_color(rgb(TEXT_MUTED()))
-                                                    .child("Scan with a phone to subscribe"),
-                                            ),
-                                    )
-                                }),
-                        )
+                            } else {
+                                d.child(alert_strip(AlertKind::Warning, t("nodes.qr_error")))
+                            }
+                        })
                     }),
             )
+    }
+
+    fn node_status(&self, index: usize) -> Option<(&'static str, u32)> {
+        if !self.proxy_running || self.active_proxy_node != Some(index) {
+            return None;
+        }
+        Some(if self.proxy_verifying {
+            (t("status.verifying"), ACCENT())
+        } else if self.proxy_verified && self.proxy_mode == sockrocket_core::ProxyMode::Direct {
+            (t("chrome.mode.direct"), TEXT_MUTED())
+        } else if self.proxy_verified {
+            (t("status.connected"), SUCCESS())
+        } else {
+            (t("nodes.failed"), DANGER())
+        })
     }
 
     pub(crate) fn render_node_item(
@@ -957,7 +1156,7 @@ impl AppState {
     ) -> impl IntoElement {
         let node = &self.nodes[index];
         let is_selected = self.selected_node == Some(index);
-        let is_active = self.proxy_running && self.active_proxy_node == Some(index);
+        let is_active = self.node_status(index).is_some();
         let name = node.name.clone();
         let proto_short = protocol_short_name(&node.protocol);
         let is_testing = self.latency_testing.contains(&index);
@@ -1005,10 +1204,14 @@ impl AppState {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(BG_HOVER())))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.select_node(index, cx);
-                // Double-click switches the proxy onto this node (v2 UX).
+                if this.selected_node != Some(index) {
+                    this.qr_expanded_node = None;
+                    this.editing_node_index = None;
+                }
                 if event.click_count() == 2 {
                     this.switch_to_node(index, cx);
+                } else {
+                    this.select_node(index, cx);
                 }
             }))
             // Column 1: selection checkbox (v3: w-5 centered)
@@ -1020,40 +1223,20 @@ impl AppState {
                     .flex_row()
                     .justify_center()
                     .child({
-                        let is_checked = self.selected_node_indices.contains(&index);
-                        let checkbox_bg = if is_checked {
-                            rgb(ACCENT())
-                        } else {
-                            rgba(0x00000000u32)
-                        };
-                        let checkbox_border = if is_checked {
-                            rgb(ACCENT())
-                        } else if current_theme() == AppTheme::Dark {
-                            rgb(TEXT_MUTED())
-                        } else {
-                            rgba(with_alpha(BORDER(), 0x99))
-                        };
-                        div()
-                            .id(SharedString::from(format!("node-check-{}", index)))
-                            .w(px(13.0))
-                            .h(px(13.0))
-                            .rounded(px(3.0))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(checkbox_border)
-                            .bg(checkbox_bg)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.selected_node_indices.contains(&index) {
-                                    this.selected_node_indices.remove(&index);
-                                } else {
-                                    this.selected_node_indices.insert(index);
-                                }
-                                cx.notify();
-                            }))
+                        node_checkbox(
+                            ("node-check", index),
+                            self.selected_node_indices.contains(&index),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.selected_node_indices.remove(&index) {
+                                this.selected_node_indices.insert(index);
+                            }
+                            cx.notify();
+                        }))
                     }),
             )
-            // Column 2: node name (+ "in use" badge when active; v3)
+            // Keep the row height fixed for the virtualized list.
             .child(
                 div()
                     .flex_1()
@@ -1073,10 +1256,12 @@ impl AppState {
                                 FontWeight::NORMAL
                             })
                             .text_color(rgb(if is_active { ACCENT() } else { TEXT_PRIMARY() }))
-                            .overflow_x_hidden()
+                            .truncate()
                             .child(name),
                     )
-                    .when(is_active, |d| d.child(mini_badge("in use", ACCENT())))
+                    .when_some(self.node_status(index), |d, (label, color)| {
+                        d.child(mini_badge(label, color))
+                    })
                     // Narrow layout: fold TYPE into the name row as a small badge.
                     .when(hide_type, |d| {
                         d.child(mini_badge(proto_short, proto_badge_color(proto_short)))
@@ -1086,7 +1271,7 @@ impl AppState {
             .when(!hide_type, |d| {
                 d.child(
                     div()
-                        .w(px(40.0))
+                        .w(px(62.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_row()
@@ -1094,7 +1279,7 @@ impl AppState {
                         .child(mini_badge(proto_short, proto_badge_color(proto_short))),
                 )
             })
-            // Column 5: latency (v3: w-16 right-aligned, value + small "ms")
+            // Latency and failure details
             .child(
                 div()
                     .w(if hide_type { px(56.0) } else { px(64.0) })
@@ -1156,15 +1341,14 @@ impl AppState {
                                 .into_any_element(),
                             None => {
                                 if is_failed {
-                                    // Failed probe: red "Unreachable" badge in
-                                    // place of any latency figure; tooltip
-                                    // carries the classified reason.
+                                    // Keep the badge short on narrow windows.
                                     div()
                                         .id(SharedString::from(format!("node-fail-{}", index)))
-                                        .child(mini_badge("Unreachable", DANGER()))
+                                        .child(mini_badge(t("nodes.failed"), DANGER()))
                                         .tooltip(move |window, cx| {
                                             gpui_component::tooltip::Tooltip::new(format!(
-                                                "Unreachable: {}",
+                                                "{} · {}",
+                                                t("nodes.failed"),
                                                 fail_reason
                                             ))
                                             .build(window, cx)
@@ -1207,7 +1391,8 @@ impl AppState {
                             )
                             .hover(|s| s.text_color(rgb(ACCENT())))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.use_node_by_index(index, cx);
+                                cx.stop_propagation();
+                                this.switch_to_node(index, cx);
                             })),
                     )
                     .child(
@@ -1224,11 +1409,8 @@ impl AppState {
                             )
                             .hover(|s| s.text_color(rgb(ACCENT())))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(node) = this.nodes.get(index) {
-                                    let uri =
-                                        sockrocket_core::config::v2ray::node_to_share_uri(node);
-                                    cx.write_to_clipboard(ClipboardItem::new_string(uri));
-                                }
+                                cx.stop_propagation();
+                                this.copy_node_links(&[index], cx);
                             })),
                     )
                     .child(
@@ -1244,8 +1426,17 @@ impl AppState {
                                     .text_color(rgb(TEXT_MUTED())),
                             )
                             .hover(|s| s.text_color(rgb(DANGER())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_node(index, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(name) = this.nodes.get(index).map(|n| n.name.clone()) {
+                                    this.confirm_removal(
+                                        t("nodes.delete_confirm"),
+                                        &name,
+                                        window,
+                                        cx,
+                                        move |this, cx| this.delete_node(index, cx),
+                                    );
+                                }
                             })),
                     ),
             )
@@ -1287,14 +1478,14 @@ impl AppState {
                         .text_size(px(SMALL))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(TEXT_PRIMARY()))
-                        .child("Subscriptions"),
+                        .child(t("nav.subscriptions")),
                 )
                 .child(
                     div()
                         .text_size(px(TINY))
                         .font_family(MONO_FONT)
                         .text_color(rgb(TEXT_MUTED()))
-                        .child(format!("{} subs · {} nodes", sub_count, node_count)),
+                        .child(format!("{sub_count} · {} {node_count}", t("nav.nodes"))),
                 )
                 .child(div().flex_1())
                 .child(
@@ -1304,8 +1495,9 @@ impl AppState {
                         .text_size(px(TINY))
                         .text_color(rgb(ACCENT()))
                         .hover(|s| s.text_color(rgb(TEXT_ACCENT())))
-                        .child("Manage →")
+                        .child(t("nodes.manage"))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.active_view = ActiveView::Config;
                             this.config_tab = ConfigTab::ImportSubscription;
                             cx.notify();
@@ -1327,18 +1519,15 @@ impl AppState {
                     div()
                         .text_size(px(SMALL))
                         .text_color(rgb(TEXT_MUTED()))
-                        .child("No subscriptions — add one on the Config page."),
+                        .child(t("nodes.no_subs")),
                 );
             }
+            let counts = node_actions::subscription_counts(&self.nodes);
             for (i, sub) in self.subscriptions.iter().enumerate() {
                 let last_updated = Self::format_last_updated(sub.last_updated);
-                let name = sub.name.clone();
+                let name = node_actions::subscription_name(sub, i);
                 let sub_url = sub.url.clone();
-                let sub_nodes = self
-                    .nodes
-                    .iter()
-                    .filter(|n| n.extra.get("sub_url") == Some(&sub.url))
-                    .count();
+                let sub_nodes = counts.get(&sub.url).copied().unwrap_or(0);
                 let is_refreshing = self.refreshing_subscriptions.contains(&sub.url);
                 body = body.child(
                     div()
@@ -1352,7 +1541,13 @@ impl AppState {
                         .bg(rgba(with_alpha(BG_HOVER(), 0x80)))
                         .border_1()
                         .border_color(rgba(with_alpha(BORDER(), 0x99)))
-                        .child(status_dot(if is_refreshing { ACCENT() } else { SUCCESS() }))
+                        .child(status_dot(if is_refreshing {
+                            ACCENT()
+                        } else if sub_nodes == 0 {
+                            TEXT_MUTED()
+                        } else {
+                            SUCCESS()
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -1373,29 +1568,31 @@ impl AppState {
                                         .text_size(px(TINY))
                                         .font_family(MONO_FONT)
                                         .text_color(rgb(TEXT_MUTED()))
-                                        .child(format!("{} nodes · {}", sub_nodes, last_updated)),
+                                        .child(format!(
+                                            "{} {sub_nodes} · {last_updated}",
+                                            t("nav.nodes")
+                                        )),
                                 ),
                         )
                         .child(
                             Button::new(("subs-bar-copy", i))
                                 .xsmall()
-                                .label("Copy".to_string())
-                                .tooltip("Copy subscription URL to the clipboard")
+                                .label(t("nodes.copy"))
+                                .tooltip(t("nodes.copy_url"))
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         sub_url.clone(),
                                     ));
-                                    this.import_status =
-                                        "✓ Subscription URL copied to clipboard".to_string();
+                                    this.import_status = t("nodes.copied").to_string();
                                     cx.notify();
                                 })),
                         )
                         .child(
                             Button::new(("subs-bar-refresh", i))
                                 .xsmall()
-                                .label("Refresh".to_string())
-                                .tooltip("Fetch new nodes from this subscription now")
+                                .label(t("nodes.refresh"))
+                                .tooltip(t("nodes.refresh"))
                                 .ghost()
                                 .loading(is_refreshing)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1404,7 +1601,19 @@ impl AppState {
                         ),
                 );
             }
-            panel = panel.child(body);
+            panel = panel.child(
+                div()
+                    .id("subs-bar-items")
+                    .max_h(px(144.0))
+                    .overflow_y_scroll()
+                    .child(body)
+                    .when(!self.import_status.is_empty(), |d| {
+                        d.child(alert_strip(
+                            status_alert_kind(&self.import_status),
+                            self.import_status.clone(),
+                        ))
+                    }),
+            );
         }
 
         panel
@@ -1422,14 +1631,28 @@ impl AppState {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(section_label("Subscriptions"))
+                    .child(section_label(t("nav.subscriptions")))
                     .child(
                         div()
                             .text_size(px(MICRO))
                             .font_family(MONO_FONT)
                             .text_color(rgb(TEXT_MUTED()))
                             .child(format!("{}", sub_count)),
-                    ),
+                    )
+                    .when(sub_count > 1, |d| {
+                        d.child(div().flex_1()).child(
+                            Button::new("refresh-all")
+                                .xsmall()
+                                .ghost()
+                                .label(t("nodes.refresh_all"))
+                                .disabled(!self.refreshing_subscriptions.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    for i in 0..this.subscriptions.len() {
+                                        this.refresh_subscription(i, cx);
+                                    }
+                                })),
+                        )
+                    }),
             )
             .child(hairline());
 
@@ -1438,30 +1661,23 @@ impl AppState {
                 div()
                     .text_size(px(SMALL))
                     .text_color(rgb(TEXT_MUTED()))
-                    .child("No subscriptions saved. Import one above."),
+                    .child(t("nodes.no_subs")),
             );
         }
 
         let mut rows = div().flex().flex_col();
+        let counts = node_actions::subscription_counts(&self.nodes);
         for (i, sub) in self.subscriptions.iter().enumerate() {
             let last_updated = Self::format_last_updated(sub.last_updated);
             let interval_label = match sub.refresh_interval_hours {
-                0 => "Off".to_string(),
+                0 => t("config.off").to_string(),
                 1 => "1h".to_string(),
                 h => format!("{}h", h),
             };
-            let url_display = if sub.url.len() > 48 {
-                format!("{}…", sub.url.chars().take(48).collect::<String>())
-            } else {
-                sub.url.clone()
-            };
-            let name = sub.name.clone();
+            let url_display = node_actions::subscription_label(&sub.url);
+            let name = node_actions::subscription_name(sub, i);
             let sub_url = sub.url.clone();
-            let node_count = self
-                .nodes
-                .iter()
-                .filter(|n| n.extra.get("sub_url") == Some(&sub.url))
-                .count();
+            let node_count = counts.get(&sub.url).copied().unwrap_or(0);
             let is_refreshing = self.refreshing_subscriptions.contains(&sub.url);
             let editing = self.editing_sub_index == Some(i);
 
@@ -1489,7 +1705,7 @@ impl AppState {
                         Button::new(("sub-rename-save", i))
                             .xsmall()
                             .label(sockrocket_gui::i18n::t("subs.rename.save").to_string())
-                            .tooltip("Confirm rename")
+                            .tooltip(t("rules.save"))
                             .primary()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.confirm_sub_rename(cx);
@@ -1527,7 +1743,9 @@ impl AppState {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(TEXT_PRIMARY()))
                                             .hover(|s| s.text_color(rgb(TEXT_ACCENT())))
-                                            .child(name)
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(name.clone())
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.begin_sub_rename(i, window, cx);
                                             })),
@@ -1537,7 +1755,7 @@ impl AppState {
                                             .text_size(px(MICRO))
                                             .font_family(MONO_FONT)
                                             .text_color(rgb(TEXT_MUTED()))
-                                            .child(format!("{} nodes", node_count)),
+                                            .child(format!("{} {node_count}", t("nav.nodes"))),
                                     ),
                             )
                             .child(
@@ -1561,7 +1779,7 @@ impl AppState {
                                             .font_family(MONO_FONT)
                                             .text_color(rgb(TEXT_MUTED()))
                                             .child(if is_refreshing {
-                                                "· refreshing…".to_string()
+                                                t("nodes.refreshing").to_string()
                                             } else {
                                                 format!("· {}", last_updated)
                                             }),
@@ -1587,8 +1805,11 @@ impl AppState {
                             .child(
                                 Button::new(("interval-btn", i))
                                     .xsmall()
-                                    .label(format!("Auto: {}", interval_label))
-                                    .tooltip("Click to cycle: Off → 1h → 2h → 6h → 12h → 24h → Off")
+                                    .label(format!(
+                                        "{} {interval_label}",
+                                        t("nodes.refresh_interval")
+                                    ))
+                                    .tooltip(t("nodes.interval_tip"))
                                     .ghost()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.cycle_refresh_interval(i, cx);
@@ -1597,23 +1818,22 @@ impl AppState {
                             .child(
                                 Button::new(("copy-sub-url-btn", i))
                                     .xsmall()
-                                    .label("Copy".to_string())
-                                    .tooltip("Copy subscription URL to the clipboard")
+                                    .label(t("nodes.copy"))
+                                    .tooltip(t("nodes.copy_url"))
                                     .ghost()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             sub_url.clone(),
                                         ));
-                                        this.import_status =
-                                            "✓ Subscription URL copied to clipboard".to_string();
+                                        this.import_status = t("nodes.copied").to_string();
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 Button::new(("refresh-sub-btn", i))
                                     .xsmall()
-                                    .label("Refresh".to_string())
-                                    .tooltip("Fetch new nodes from this subscription now")
+                                    .label(t("nodes.refresh"))
+                                    .tooltip(t("nodes.refresh"))
                                     .ghost()
                                     .loading(is_refreshing)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1624,10 +1844,16 @@ impl AppState {
                                 Button::new(("delete-sub-btn", i))
                                     .xsmall()
                                     .label("×".to_string())
-                                    .tooltip("Remove this subscription and its nodes")
+                                    .tooltip(t("nodes.unsubscribe"))
                                     .ghost()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_subscription(i, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_removal(
+                                            t("nodes.unsubscribe"),
+                                            &name,
+                                            window,
+                                            cx,
+                                            move |this, cx| this.delete_subscription(i, cx),
+                                        );
                                     })),
                             ),
                     );
@@ -1643,20 +1869,9 @@ impl AppState {
         index: usize,
         cx: &mut Context<Self>,
     ) -> Div {
-        let status = if self.proxy_running && self.active_proxy_node == Some(index) {
-            "Active"
-        } else if self.selected_node == Some(index) {
-            "Selected"
-        } else {
-            "Idle"
-        };
-        let status_color = if self.proxy_running && self.active_proxy_node == Some(index) {
-            SUCCESS()
-        } else if self.selected_node == Some(index) {
-            ACCENT()
-        } else {
-            TEXT_MUTED()
-        };
+        let (status, status_color) = self
+            .node_status(index)
+            .unwrap_or((t("nodes.selected"), ACCENT()));
 
         // A node with no latency is either untested or known-unreachable. Say
         // which, so a dead node never looks like one that simply hasn't been
@@ -1672,9 +1887,9 @@ impl AppState {
                         .get(&index)
                         .map(|k| k.badge_label())
                         .unwrap_or("Unknown error");
-                    format!("Unreachable · {}", reason)
+                    format!("{} · {reason}", t("nodes.failed"))
                 } else {
-                    "Not tested".to_string()
+                    t("nodes.untested").to_string()
                 }
             });
 
@@ -1687,38 +1902,19 @@ impl AppState {
                 TEXT_MUTED()
             });
 
-        // Subscription source (from sub_url tag)
-        let sub_source = node.extra.get("sub_url").and_then(|url| {
-            self.subscriptions
-                .iter()
-                .find(|s| &s.url == url)
-                .map(|s| s.name.clone())
-        });
+        let sources = subscription_sources(node);
+        let sub_names = self
+            .subscriptions
+            .iter()
+            .enumerate()
+            .filter(|(_, sub)| sources.contains(&sub.url))
+            .map(|(index, sub)| node_actions::subscription_name(sub, index))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sub_source = (!sub_names.is_empty()).then_some(sub_names);
+        let udp_enabled = node.protocol.supports_udp();
 
-        // UDP support
-        let udp_enabled = match &node.protocol {
-            ProxyProtocol::Mieru { .. } => false,
-            ProxyProtocol::Wireguard { config } => config.udp,
-            ProxyProtocol::Shadowsocks { udp, .. } => *udp,
-            ProxyProtocol::VMess { udp, .. } => *udp,
-            ProxyProtocol::VLess { udp, .. } => *udp,
-            ProxyProtocol::Tuic { udp, .. } => *udp,
-            ProxyProtocol::Trojan { udp, .. } => *udp,
-            ProxyProtocol::Hysteria2 { udp, .. } => *udp,
-            ProxyProtocol::AnyTls { udp, .. } => *udp,
-        };
-
-        // Masked UUID/password (first 8 chars + "…")
-        let masked_id: Option<String> = match &node.protocol {
-            ProxyProtocol::VMess { uuid, .. }
-            | ProxyProtocol::VLess { uuid, .. }
-            | ProxyProtocol::Tuic { uuid, .. } => {
-                Some(format!("{}…", uuid.get(..8).unwrap_or(uuid.as_str())))
-            }
-            _ => None,
-        };
-
-        let is_active = self.proxy_running && self.active_proxy_node == Some(index);
+        let is_active = self.node_status(index).is_some();
         let is_editing = self.editing_node_index == Some(index);
         let qr_expanded = self.qr_expanded_node == Some(index);
         let node_rename_input = self.node_rename_input.clone();
@@ -1727,9 +1923,20 @@ impl AppState {
         let proto_short = protocol_short_name(&node.protocol);
         let is_testing_latency = self.latency_testing.contains(&index);
 
-        // TLS summary: green "Enabled"-style value when secured, muted otherwise.
+        // A skipped certificate check should not appear as a green success.
         let security = security_summary(node);
-        let tls_on = security != "Default";
+        let security_color = if let Some(tls) = node
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.tls.as_ref())
+            && tls.skip_cert_verify
+        {
+            WARNING()
+        } else if security == "Default" {
+            TEXT_MUTED()
+        } else {
+            SUCCESS()
+        };
 
         // XTLS flow (VLESS only, real data from the protocol variant).
         let flow: Option<String> = match &node.protocol {
@@ -1740,7 +1947,7 @@ impl AppState {
         card()
             .gap_3()
             // v2: section label
-            .child(section_label("Node Details"))
+            .child(section_label(t("nodes.details")))
             // v2: node name (BODY medium) + sub info (MICRO muted) + status
             .child(
                 div()
@@ -1793,22 +2000,34 @@ impl AppState {
                         .items_center()
                         .child(
                             div().flex_1().child(
-                                gpui_component::input::Input::new(&node_rename_input).xsmall().w_full(),
+                                gpui_component::input::Input::new(&node_rename_input)
+                                    .xsmall()
+                                    .w_full(),
                             ),
                         )
                         .child(
                             Button::new("rename-confirm-btn")
                                 .xsmall()
-                                .label("Save".to_string())
-                                .tooltip("Confirm rename")
+                                .label(t("rules.save"))
+                                .tooltip(t("rules.save"))
                                 .primary()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let new_name =
                                         this.node_rename_input.read(cx).value().trim().to_string();
-                                    if !new_name.is_empty() {
-                                        if let Some(n) = this.nodes.get_mut(index) {
-                                            n.name = new_name;
-                                        }
+                                    if new_name.is_empty()
+                                        || this
+                                            .nodes
+                                            .iter()
+                                            .enumerate()
+                                            .any(|(i, n)| i != index && n.name == new_name)
+                                    {
+                                        this.nodes_action_status = t("nodes.name_invalid").into();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if let Some(n) = this.nodes.get_mut(index) {
+                                        n.name = new_name;
+                                        this.nodes_action_status.clear();
                                         this.schedule_persist(cx);
                                     }
                                     this.editing_node_index = None;
@@ -1837,12 +2056,12 @@ impl AppState {
                                     .flex_shrink_0()
                                     .text_size(px(SMALL))
                                     .text_color(rgb(TEXT_MUTED()))
-                                    .child("Protocol"),
+                                    .child(t("nodes.protocol")),
                             )
                             .child(mini_badge(proto_short, proto_badge_color(proto_short))),
                     )
-                    .child(kv_row("Server", node.server.clone()))
-                    .child(kv_row("Port", node.port.to_string()))
+                    .child(kv_row(t("nodes.server"), node.server.clone()))
+                    .child(kv_row(t("nodes.port"), node.port.to_string()))
                     .child(
                         // Latency keeps its semantic color, so it uses a kv-style
                         // row with a custom value color instead of `kv_row`.
@@ -1858,7 +2077,7 @@ impl AppState {
                                     .flex_shrink_0()
                                     .text_size(px(SMALL))
                                     .text_color(rgb(TEXT_MUTED()))
-                                    .child("Latency"),
+                                    .child(t("nodes.latency")),
                             )
                             .child(
                                 div()
@@ -1870,8 +2089,7 @@ impl AppState {
                             ),
                     )
                     .when_some(flow, |d, f| d.child(kv_row("Flow", f)))
-                    .child(kv_row("Transport", node_transport_summary(node)))
-                    // TLS: green value when enabled, muted otherwise (v2).
+                    .child(kv_row(t("nodes.transport"), node_transport_summary(node)))
                     .child(
                         div()
                             .flex()
@@ -1885,22 +2103,28 @@ impl AppState {
                                     .flex_shrink_0()
                                     .text_size(px(SMALL))
                                     .text_color(rgb(TEXT_MUTED()))
-                                    .child("TLS"),
+                                    .child(t("nodes.security")),
                             )
                             .child(
                                 div()
                                     .min_w_0()
                                     .text_size(px(MICRO))
                                     .font_family(MONO_FONT)
-                                    .text_color(rgb(if tls_on { SUCCESS() } else { TEXT_MUTED() }))
-                                    .child(if tls_on { security } else { "None".to_string() }),
+                                    .text_color(rgb(security_color))
+                                    .child(security),
                             ),
                     )
-                    .child(kv_row("Auth", auth_summary(&node.protocol)))
-                    .when_some(masked_id, |d, id| d.child(kv_row("UUID", id)))
-                    .child(kv_row("UDP", if udp_enabled { "Enabled" } else { "Disabled" }))
+                    .child(kv_row(t("nodes.auth"), auth_summary(&node.protocol)))
+                    .child(kv_row(
+                        "UDP",
+                        if udp_enabled {
+                            t("config.on")
+                        } else {
+                            t("config.off")
+                        },
+                    ))
                     .when_some(sub_source, |d, name| {
-                        d.child(kv_row("Subscription", name))
+                        d.child(kv_row(t("nav.subscriptions"), name))
                     }),
             )
             // v2 actions: Test Latency (cyan tint) / Copy URI / Show QR / Connect.
@@ -1910,6 +2134,19 @@ impl AppState {
                     .flex()
                     .flex_col()
                     .gap_1p5()
+                    .when(
+                        is_active && !self.proxy_verified && !self.proxy_verifying,
+                        |d| {
+                            d.child(
+                                tint_button("node-retry", t("home.retry"))
+                                    .w_full()
+                                    .justify_center()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.retry_validation(cx)),
+                                    ),
+                            )
+                        },
+                    )
                     .child(if is_active {
                         // Full-width danger-tint disconnect.
                         div()
@@ -1928,20 +2165,30 @@ impl AppState {
                             .text_size(px(SMALL))
                             .text_color(rgb(DANGER()))
                             .hover(|s| s.bg(rgba(with_alpha(DANGER(), 0x33))))
-                            .child("Disconnect")
+                            .child(if self.proxy_verifying {
+                                t("home.cancel")
+                            } else {
+                                t("home.disconnect")
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stop_proxy(cx);
                             }))
                             .into_any_element()
                     } else {
-                        tint_button("activate-btn", "Connect")
-                            .w_full()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_node = Some(index);
-                                this.start_proxy(cx);
-                            }))
-                            .into_any_element()
+                        tint_button(
+                            "activate-btn",
+                            if self.proxy_running {
+                                t("nodes.switch")
+                            } else {
+                                t("home.connect")
+                            },
+                        )
+                        .w_full()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.switch_to_node(index, cx);
+                        }))
+                        .into_any_element()
                     })
                     .child(
                         div()
@@ -1952,29 +2199,31 @@ impl AppState {
                                 div().flex_1().child(
                                     tint_button(
                                         "test-lat-btn",
-                                        if is_testing_latency { "Testing…" } else { "Test Latency" },
+                                        if is_testing_latency {
+                                            t("nodes.loading")
+                                        } else {
+                                            t("rules.test")
+                                        },
                                     )
                                     .w_full()
                                     .justify_center()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.test_node_latency(index, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.test_node_latency(index, cx);
+                                        },
+                                    )),
                                 ),
                             )
                             .child(
                                 div().flex_1().child(
                                     Button::new("copy-uri-btn")
                                         .xsmall()
-                                        .label("Copy URI".to_string())
-                                        .tooltip("Copy this node's share URI to the clipboard")
+                                        .label(t("nodes.copy_uri"))
+                                        .tooltip(t("nodes.copy_uri"))
                                         .ghost()
                                         .w_full()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(node) = this.nodes.get(index) {
-                                                let uri =
-                                                    sockrocket_core::config::v2ray::node_to_share_uri(node);
-                                                cx.write_to_clipboard(ClipboardItem::new_string(uri));
-                                            }
+                                            this.copy_node_links(&[index], cx);
                                         })),
                                 ),
                             ),
@@ -1988,8 +2237,11 @@ impl AppState {
                                 div().flex_1().child(
                                     Button::new("node-qr-btn")
                                         .xsmall()
-                                        .label("Show QR".to_string())
-                                        .tooltip("Show this node's share URI as a QR code")
+                                        .label(if qr_expanded {
+                                            t("nodes.hide_qr")
+                                        } else {
+                                            t("nodes.show_qr")
+                                        })
                                         .when(qr_expanded, |b| b.primary())
                                         .when(!qr_expanded, |b| b.ghost())
                                         .w_full()
@@ -2004,41 +2256,37 @@ impl AppState {
                                         })),
                                 ),
                             )
-                            .child(
-                                div().flex_1().child(if is_editing {
-                                    Button::new("rename-cancel-btn")
-                                        .xsmall()
-                                        .label("Cancel".to_string())
-                                        .tooltip("Cancel rename")
-                                        .ghost()
-                                        .w_full()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.editing_node_index = None;
-                                            cx.notify();
-                                        }))
-                                        .into_any_element()
-                                } else {
-                                    Button::new("rename-btn")
-                                        .xsmall()
-                                        .label("Rename".to_string())
-                                        .tooltip("Rename this node")
-                                        .ghost()
-                                        .w_full()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.editing_node_index = Some(index);
-                                            let current_name = this
-                                                .nodes
-                                                .get(index)
-                                                .map(|n| n.name.clone())
-                                                .unwrap_or_default();
-                                            this.node_rename_input.update(cx, |state, cx| {
-                                                state.set_value(current_name, window, cx);
-                                            });
-                                            cx.notify();
-                                        }))
-                                        .into_any_element()
-                                }),
-                            ),
+                            .child(div().flex_1().child(if is_editing {
+                                Button::new("rename-cancel-btn")
+                                    .xsmall()
+                                    .label(t("rules.cancel"))
+                                    .ghost()
+                                    .w_full()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editing_node_index = None;
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                Button::new("rename-btn")
+                                    .xsmall()
+                                    .label(t("nodes.rename"))
+                                    .ghost()
+                                    .w_full()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.editing_node_index = Some(index);
+                                        let current_name = this
+                                            .nodes
+                                            .get(index)
+                                            .map(|n| n.name.clone())
+                                            .unwrap_or_default();
+                                        this.node_rename_input.update(cx, |state, cx| {
+                                            state.set_value(current_name, window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            })),
                     ),
             )
             // Tags section
@@ -2048,46 +2296,47 @@ impl AppState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(section_label("Tags"))
+                    .child(section_label(t("nodes.tags")))
                     .when(!node_tags.is_empty(), |d| {
                         let mut tag_row = div().flex().flex_row().gap_1().flex_wrap();
                         for tag in &node_tags {
                             let tag_clone = tag.clone();
-                            tag_row = tag_row.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .px_1()
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .border_1()
-                                    .border_color(rgba(with_alpha(BORDER(), 0x99)))
-                                    .child(
-                                        div()
-                                            .text_size(px(MICRO))
-                                            .font_family(MONO_FONT)
-                                            .text_color(rgb(TEXT_SECONDARY()))
-                                            .child(format!("#{}", tag)),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "del-tag-{}",
-                                            tag_clone
-                                        )))
-                                        .xsmall()
-                                        .label("×".to_string())
-                                        .ghost()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(n) = this.nodes.get_mut(index) {
-                                                n.tags.retain(|t| t != &tag_clone);
-                                            }
-                                            this.schedule_persist(cx);
-                                            cx.notify();
-                                        })),
-                                    ),
-                            );
+                            tag_row =
+                                tag_row.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .px_1()
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .border_1()
+                                        .border_color(rgba(with_alpha(BORDER(), 0x99)))
+                                        .child(
+                                            div()
+                                                .text_size(px(MICRO))
+                                                .font_family(MONO_FONT)
+                                                .text_color(rgb(TEXT_SECONDARY()))
+                                                .child(format!("#{}", tag)),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "del-tag-{}",
+                                                tag_clone
+                                            )))
+                                            .xsmall()
+                                            .label("×".to_string())
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(n) = this.nodes.get_mut(index) {
+                                                    n.tags.retain(|t| t != &tag_clone);
+                                                }
+                                                this.schedule_persist(cx);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                );
                         }
                         d.child(tag_row)
                     })
@@ -2097,22 +2346,21 @@ impl AppState {
                             .flex_row()
                             .gap_1()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(
-                                gpui_component::input::Input::new(&node_tag_input).xsmall().w_full(),
-                            ))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    gpui_component::input::Input::new(&node_tag_input)
+                                        .xsmall()
+                                        .w_full(),
+                                ),
+                            )
                             .child(
                                 Button::new("add-tag-btn")
                                     .xsmall()
-                                    .label("Add".to_string())
-                                    .tooltip("Add tag to this node")
+                                    .label(t("rules.add"))
                                     .ghost()
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        let tag = this
-                                            .node_tag_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_string();
+                                        let tag =
+                                            this.node_tag_input.read(cx).value().trim().to_string();
                                         if tag.is_empty() {
                                             return;
                                         }
@@ -2128,51 +2376,26 @@ impl AppState {
                                         cx.notify();
                                     })),
                             ),
-                    )
-                    .child(
-                        div()
-                            .pt_1()
-                            .text_size(px(MICRO))
-                            .font_family(MONO_FONT)
-                            .text_color(rgb(TEXT_MUTED()))
-                            .child(protocol_note(&node.protocol)),
                     ),
             )
             // Collapsible QR section
             .when(qr_expanded, |card| {
-                let share_uri = sockrocket_core::config::v2ray::node_to_share_uri(node);
-                let qr = render_qr(&share_uri, 4.0);
-                let uri_copy = share_uri.clone();
-                card.child(hairline())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_2()
-                            .when_some(qr, |d, qr| d.child(qr))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(MICRO))
-                                    .font_family(MONO_FONT)
-                                    .text_color(rgb(TEXT_SECONDARY()))
-                                    .overflow_x_hidden()
-                                    .child(share_uri),
-                            )
-                            .child(
-                                Button::new("node-qr-copy-btn")
-                                    .xsmall()
-                                    .label("Copy URI".to_string())
-                                    .tooltip("Copy share URI to clipboard")
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            uri_copy.clone(),
-                                        ));
-                                    })),
-                            ),
-                    )
+                let share_uri = node_to_share_uri(node);
+                // Keep the credential-bearing URI off-screen. Bound QR size to
+                // the narrowest detail pane so large protocol links stay scannable.
+                let qr = render_qr_fitted(&share_uri, 4.0, 164.0);
+                if let Some(qr) = qr {
+                    card.child(hairline())
+                        .child(div().flex().justify_center().child(qr))
+                        .child(
+                            div()
+                                .text_size(px(MICRO))
+                                .text_color(rgb(TEXT_MUTED()))
+                                .child(t("nodes.share_private")),
+                        )
+                } else {
+                    card.child(alert_strip(AlertKind::Warning, t("nodes.qr_error")))
+                }
             })
     }
 }

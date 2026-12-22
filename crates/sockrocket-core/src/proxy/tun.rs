@@ -24,6 +24,7 @@ use crate::router::Router;
 
 #[cfg(test)]
 mod cdn_routing_tests;
+mod gateway;
 pub mod mtu;
 
 // ─── Global TUN exit state for emergency cleanup ───
@@ -31,6 +32,12 @@ pub mod mtu;
 /// Saved state for emergency route restoration when the process exits.
 #[derive(Clone, Serialize, Deserialize)]
 struct TunExitState {
+    // Identifies a live guard after rapid stop/start. Never reused from disk.
+    #[serde(skip)]
+    session: usize,
+    // Older Linux journals predate the two /1 routes.
+    #[serde(default)]
+    tun_name: String,
     scoped_default_v4: bool,
     orig_gateway: Ipv4Addr,
     orig_iface: String,
@@ -94,53 +101,32 @@ struct RouteJournal {
     state: TunExitState,
 }
 
-fn write_route_journal(state: TunExitState) {
+/// Serialize changes with the guardian as well as normal and emergency stop.
+/// Some library callers don't configure a journal, hence the process lock.
+fn route_lock() -> Result<(std::sync::MutexGuard<'static, ()>, Option<std::fs::File>)> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let file = route_journal_path()
+        .as_ref()
+        .map(|path| crate::managed_proxy::journal_lock(path))
+        .transpose()?;
+    Ok((guard, file))
+}
+
+fn save_tun_exit_state(state: &TunExitState) -> Result<()> {
+    // Keep in-memory rollback possible even if the disk write fails.
+    *tun_exit_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(state.clone());
     let Some(path) = route_journal_path() else {
-        return;
+        return Ok(());
     };
     let journal = RouteJournal {
         owner_pid: std::process::id(),
-        state,
+        state: state.clone(),
     };
-    let Ok(text) = serde_yaml::to_string(&journal) else {
-        return;
-    };
-    if let Some(parent) = path.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        tracing::warn!("failed to create TUN route journal directory: {error}");
-        return;
-    }
-    if let Err(error) = crate::config::storage::atomic_write_private(&path, &text, false) {
-        tracing::warn!("failed to record TUN route ownership: {error:#}");
-    }
-}
-
-fn save_tun_exit_state(
-    gateway: Ipv4Addr,
-    iface: &str,
-    bypass_ips: &[Ipv4Addr],
-    v6: Option<TunV6ExitState>,
-) {
-    let snapshot = if let Ok(mut guard) = tun_exit_state().lock() {
-        let scoped_default_v4 = guard.as_ref().is_some_and(|state| {
-            state.orig_gateway == gateway && state.orig_iface == iface && state.scoped_default_v4
-        });
-        let state = TunExitState {
-            scoped_default_v4,
-            orig_gateway: gateway,
-            orig_iface: iface.to_string(),
-            bypass_ips: bypass_ips.to_vec(),
-            v6,
-        };
-        *guard = Some(state.clone());
-        Some(state)
-    } else {
-        None
-    };
-    if let Some(state) = snapshot {
-        write_route_journal(state);
-    }
+    crate::config::storage::atomic_write_private(&path, &serde_yaml::to_string(&journal)?, false)
+        .context("Could not record TUN route ownership")
 }
 
 fn clear_tun_exit_state() {
@@ -278,11 +264,7 @@ pub(crate) fn restore_routes_after_exit(owner: u32) {
 
 fn restore_routes_owned(owner: Option<u32>) {
     let path = route_journal_path();
-    let _lock = match path
-        .as_ref()
-        .map(|p| crate::managed_proxy::journal_lock(p))
-        .transpose()
-    {
+    let _lock = match route_lock() {
         Ok(lock) => lock,
         Err(error) => {
             tracing::warn!("Route recovery lock unavailable: {error}");
@@ -321,33 +303,38 @@ fn emergency_restore_routes_unlocked_for(exited_owner: Option<u32>) {
 
     #[cfg(target_os = "linux")]
     {
-        // Setup only *added* a TUN default route alongside the original;
-        // delete it (the original was never touched), then make sure the
-        // original default exists as a safety net.
-        let tun_gw = TUN_GATEWAY.to_string();
-        let _ = run_cmd_sync("ip", &["route", "del", "default", "via", &tun_gw]);
-        let gw = state.orig_gateway.to_string();
-        let _ = run_cmd_sync(
-            "ip",
-            &[
-                "route",
-                "add",
-                "default",
-                "via",
-                &gw,
-                "dev",
-                &state.orig_iface,
-            ],
-        );
+        if state.tun_name.is_empty() {
+            // Compatibility with pre-split-route journals.
+            let _ = run_cmd_sync(
+                "ip",
+                &["route", "del", "default", "via", &TUN_GATEWAY.to_string()],
+            );
+        } else {
+            for prefix in LINUX_TUN_PREFIXES {
+                let _ = run_cmd_sync_strs("ip", &linux_tun_route("del", prefix, &state.tun_name));
+            }
+        }
         for ip in &state.bypass_ips {
-            let ip_route = format!("{}/32", ip);
-            let _ = run_cmd_sync("ip", &["route", "del", &ip_route]);
+            let _ = run_cmd_sync(
+                "ip",
+                &[
+                    "route",
+                    "del",
+                    &format!("{ip}/32"),
+                    "via",
+                    &state.orig_gateway.to_string(),
+                    "dev",
+                    &state.orig_iface,
+                ],
+            );
         }
     }
 
     #[cfg(target_os = "macos")]
+    let mut restored = true;
+    #[cfg(target_os = "macos")]
     {
-        // Remove the temporary scoped default before restoring the physical
+        // Remove our temporary scoped default before restoring the physical
         // default; deleting it afterwards can remove the restored route.
         if state.scoped_default_v4 {
             let _ = run_cmd_sync_strs(
@@ -355,36 +342,51 @@ fn emergency_restore_routes_unlocked_for(exited_owner: Option<u32>) {
                 &macos_scoped_v4_args("delete", &state.orig_iface, &state.orig_gateway),
             );
         }
-        let gw = state.orig_gateway.to_string();
-        if run_cmd_sync("route", &["-n", "change", "default", &gw]).is_err() {
-            let _ = run_cmd_sync("route", &["-n", "delete", "default"]);
-            let _ = run_cmd_sync("route", &["-n", "add", "default", &gw]);
-        }
+        restored &= macos_restore_default(
+            &TUN_GATEWAY.to_string(),
+            &state.orig_gateway.to_string(),
+            false,
+            |args| run_cmd_sync("route", args),
+        );
         for ip in &state.bypass_ips {
-            let _ = run_cmd_sync("route", &["-n", "delete", "-host", &ip.to_string()]);
+            let _ = run_cmd_sync(
+                "route",
+                &[
+                    "-n",
+                    "delete",
+                    "-host",
+                    &ip.to_string(),
+                    &state.orig_gateway.to_string(),
+                ],
+            );
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        // Setup only *added* a TUN default route alongside the original;
-        // delete it (the original was never touched). If the original is
-        // somehow missing (e.g. state left by an older version that replaced
-        // it), re-add it as a safety net.
-        let tun_gw = TUN_GATEWAY.to_string();
-        let _ = run_cmd_sync("route", &["delete", "0.0.0.0", "mask", "0.0.0.0", &tun_gw]);
-        let gw = state.orig_gateway.to_string();
-        // Safety net only: re-add the original default if it is missing
-        // (adding an existing one would pile up duplicate routes).
-        let current_gw = get_default_gateway_windows().ok().map(|(g, _)| g);
-        if current_gw != Some(state.orig_gateway) {
+        // No physical route was removed. Re-adding one here could override a
+        // network change or duplicate a router advertisement.
+        let _ = run_cmd_sync(
+            "route",
+            &[
+                "delete",
+                "0.0.0.0",
+                "mask",
+                "0.0.0.0",
+                &TUN_GATEWAY.to_string(),
+            ],
+        );
+        for ip in &state.bypass_ips {
             let _ = run_cmd_sync(
                 "route",
-                &["add", "0.0.0.0", "mask", "0.0.0.0", &gw, "metric", "5"],
+                &[
+                    "delete",
+                    &ip.to_string(),
+                    "mask",
+                    "255.255.255.255",
+                    &state.orig_gateway.to_string(),
+                ],
             );
-        }
-        for ip in &state.bypass_ips {
-            let _ = run_cmd_sync("route", &["delete", &ip.to_string()]);
         }
     }
 
@@ -399,39 +401,45 @@ fn emergency_restore_routes_unlocked_for(exited_owner: Option<u32>) {
                 &linux_v6_default_del_args(&v6.tun_gateway, &v6.tun_name),
             );
             for ip in &v6.bypass_ips {
-                let _ = run_cmd_sync_strs("ip", &linux_v6_bypass_del_args(ip));
+                let _ = run_cmd_sync_strs(
+                    "ip",
+                    &linux_v6_bypass_args("del", ip, &v6.orig_gateway, &v6.orig_iface),
+                );
             }
         }
 
         #[cfg(target_os = "macos")]
         {
             let gw6 = scoped_v6_gateway(&v6.orig_gateway, &v6.orig_iface);
-            if run_cmd_sync_strs("route", &macos_v6_change_default_args(&gw6)).is_err() {
-                let _ = run_cmd_sync_strs("route", &macos_v6_delete_default_args());
-                let _ = run_cmd_sync_strs("route", &macos_v6_add_default_args(&gw6));
-            }
+            restored &= macos_restore_default(&v6.tun_gateway.to_string(), &gw6, true, |args| {
+                run_cmd_sync("route", args)
+            });
+
             for ip in &v6.bypass_ips {
-                let _ = run_cmd_sync_strs("route", &macos_v6_bypass_del_args(ip));
+                let _ = run_cmd_sync_strs("route", &macos_v6_bypass_args("delete", ip, &gw6));
             }
         }
 
         #[cfg(target_os = "windows")]
         {
             let _ = run_cmd_sync_strs("netsh", &windows_v6_del_default_args(&v6.tun_name));
-            // Best-effort re-add of the original default route (normally a
-            // no-op because the original was never deleted, or is re-learned
-            // via router advertisements).
-            let _ = run_cmd_sync_strs(
-                "netsh",
-                &windows_v6_add_default_args(&v6.orig_iface, &v6.orig_gateway, None),
-            );
+
             for ip in &v6.bypass_ips {
-                let _ = run_cmd_sync_strs("netsh", &windows_v6_bypass_del_args(ip, &v6.orig_iface));
+                let _ = run_cmd_sync_strs(
+                    "netsh",
+                    &windows_v6_bypass_del_args(ip, &v6.orig_iface, &v6.orig_gateway),
+                );
             }
         }
     }
 
-    // Clear the saved state so we don't restore twice
+    #[cfg(target_os = "macos")]
+    if !restored {
+        tracing::warn!("Could not restore macOS default route; retaining recovery record");
+    } else {
+        clear_tun_exit_state();
+    }
+    #[cfg(not(target_os = "macos"))]
     clear_tun_exit_state();
     super::outbound_bind::clear_outbound_bind();
     if let Err(error) = crate::system_proxy::flush_system_dns_cache() {
@@ -1270,44 +1278,72 @@ const DNS_BYPASS_IPS_V6: &[Ipv6Addr] = &[
     Ipv6Addr::new(0x2402, 0x4e00, 0, 0, 0, 0, 0, 0),
 ];
 
-/// Add one loop-avoidance route for `ip` (platform-specific).
-#[cfg(target_os = "windows")]
-fn add_bypass_route(ip: &Ipv4Addr, gateway: &Ipv4Addr) {
-    let gw = gateway.to_string();
-    let _ = run_cmd(
-        "route",
-        &[
-            "add",
-            &ip.to_string(),
-            "mask",
-            "255.255.255.255",
-            &gw,
-            "metric",
-            "5",
-        ],
-    );
+/// A failed add may mean the host already had this route. Never record it
+/// as ours: both normal and crash cleanup must leave it alone.
+fn extend_owned_routes<A: Copy + Eq + std::hash::Hash + std::fmt::Display>(
+    owned: &mut Vec<A>,
+    requested: &[A],
+    mut add: impl FnMut(&A) -> Result<String>,
+) {
+    let mut seen = owned
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    for ip in requested {
+        if seen.insert(*ip) {
+            match add(ip) {
+                Ok(_) => owned.push(*ip),
+                Err(error) => tracing::debug!("Bypass route for {ip} not added: {error}"),
+            }
+        }
+    }
 }
 
-#[cfg(target_os = "linux")]
-fn add_bypass_route(ip: &Ipv4Addr, gateway: &Ipv4Addr) {
-    let _ = run_cmd(
-        "ip",
-        &[
+fn add_bypass_route(ip: &Ipv4Addr, gateway: &Ipv4Addr, iface: &str) -> Result<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = iface;
+        run_cmd(
             "route",
-            "add",
-            &format!("{}/32", ip),
-            "via",
-            &gateway.to_string(),
-        ],
-    );
-}
-
-#[cfg(target_os = "macos")]
-fn add_bypass_route(ip: &Ipv4Addr, gateway: &Ipv4Addr) {
-    let _ = run_cmd(
-        "route",
-        &["-n", "add", "-host", &ip.to_string(), &gateway.to_string()],
-    );
+            &[
+                "add",
+                &ip.to_string(),
+                "mask",
+                "255.255.255.255",
+                &gateway.to_string(),
+                "metric",
+                "5",
+            ],
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run_cmd(
+            "ip",
+            &[
+                "route",
+                "add",
+                &format!("{ip}/32"),
+                "via",
+                &gateway.to_string(),
+                "dev",
+                iface,
+            ],
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = iface;
+        run_cmd(
+            "route",
+            &["-n", "add", "-host", &ip.to_string(), &gateway.to_string()],
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (ip, gateway, iface);
+        bail!("TUN routes are configured by the platform")
+    }
 }
 
 // ─── IPv6 device configuration and bypass routes ───
@@ -1447,37 +1483,45 @@ fn configure_tun_ipv6(tun_name: &str) -> Option<Ipv6Addr> {
 
 /// Add one IPv6 loop-avoidance route for `ip` (platform-specific).
 #[cfg(target_os = "windows")]
-fn add_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) {
-    let _ = run_cmd_strs("netsh", &windows_v6_bypass_add_args(ip, iface, gateway));
+fn add_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) -> Result<String> {
+    run_cmd_strs("netsh", &windows_v6_bypass_add_args(ip, iface, gateway))
 }
 
 /// Remove one IPv6 loop-avoidance route (platform-specific).
 #[cfg(target_os = "windows")]
-fn remove_bypass_route_v6(ip: &Ipv6Addr, _gateway: &Ipv6Addr, iface: &str) {
-    let _ = run_cmd_strs("netsh", &windows_v6_bypass_del_args(ip, iface));
+fn remove_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) {
+    let _ = run_cmd_strs("netsh", &windows_v6_bypass_del_args(ip, iface, gateway));
 }
 
 #[cfg(target_os = "linux")]
-fn add_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) {
-    let _ = run_cmd_strs("ip", &linux_v6_bypass_add_args(ip, gateway, iface));
+fn add_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) -> Result<String> {
+    run_cmd_strs("ip", &linux_v6_bypass_args("add", ip, gateway, iface))
 }
 
 #[cfg(target_os = "linux")]
-fn remove_bypass_route_v6(ip: &Ipv6Addr, _gateway: &Ipv6Addr, _iface: &str) {
-    let _ = run_cmd_strs("ip", &linux_v6_bypass_del_args(ip));
+fn remove_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) {
+    let _ = run_cmd_strs("ip", &linux_v6_bypass_args("del", ip, gateway, iface));
 }
 
 #[cfg(target_os = "macos")]
-fn add_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) {
+fn add_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) -> Result<String> {
+    run_cmd_strs(
+        "route",
+        &macos_v6_bypass_args("add", ip, &scoped_v6_gateway(gateway, iface)),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn remove_bypass_route_v6(ip: &Ipv6Addr, gateway: &Ipv6Addr, iface: &str) {
     let _ = run_cmd_strs(
         "route",
-        &macos_v6_bypass_add_args(ip, &scoped_v6_gateway(gateway, iface)),
+        &macos_v6_bypass_args("delete", ip, &scoped_v6_gateway(gateway, iface)),
     );
 }
 
-#[cfg(target_os = "macos")]
-fn remove_bypass_route_v6(ip: &Ipv6Addr, _gateway: &Ipv6Addr, _iface: &str) {
-    let _ = run_cmd_strs("route", &macos_v6_bypass_del_args(ip));
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn add_bypass_route_v6(_ip: &Ipv6Addr, _gateway: &Ipv6Addr, _iface: &str) -> Result<String> {
+    bail!("TUN routes are configured by the platform")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -1493,88 +1537,53 @@ fn remove_bypass_route_v6(_ip: &Ipv6Addr, _gateway: &Ipv6Addr, _iface: &str) {}
 /// exempt: its traffic went into TUN, looped, and the node appeared
 /// unreachable. Call this on every node change to keep the exemptions in sync.
 pub fn update_tun_bypass_ips(proxy_server_ips: &[IpAddr]) -> Result<()> {
-    let (gateway, iface, old_ips, old_v6) = {
-        let guard = tun_exit_state()
-            .lock()
-            .map_err(|_| anyhow::anyhow!("TUN exit state lock poisoned"))?;
-        match guard.as_ref() {
-            Some(s) => (
-                s.orig_gateway,
-                s.orig_iface.clone(),
-                s.bypass_ips.clone(),
-                s.v6.clone(),
-            ),
-            None => anyhow::bail!("TUN is not running — no bypass routes to update"),
-        }
-    };
-
-    // Same composition as setup_tun_routes: node IPs plus the fixed DNS set.
-    let (mut new_ips, mut new_ips_v6) = split_by_family(proxy_server_ips);
-    let node_has_v6 = !new_ips_v6.is_empty();
-    for &ip in DNS_BYPASS_IPS {
-        if !new_ips.contains(&ip) {
-            new_ips.push(ip);
-        }
-    }
-    for &ip in DNS_BYPASS_IPS_V6 {
-        if !new_ips_v6.contains(&ip) {
-            new_ips_v6.push(ip);
-        }
-    }
-
-    for ip in &old_ips {
-        if !new_ips.contains(ip) {
-            new_ips.push(*ip);
-        }
-    }
+    let _lock = route_lock()?;
+    let mut state = tun_exit_state()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("TUN exit state lock poisoned"))?
+        .clone()
+        .context("TUN is not running — no bypass routes to update")?;
+    // Keep existing exemptions for live connections and group members.
+    let (v4, v6) = split_by_family(proxy_server_ips);
+    let old_v4_count = state.bypass_ips.len();
+    let old_v6_count = state.v6.as_ref().map_or(0, |s| s.bypass_ips.len());
+    let over_budget = |count: usize| count > 4096;
     anyhow::ensure!(
-        new_ips.len() <= 4096,
+        !over_budget(
+            state
+                .bypass_ips
+                .iter()
+                .chain(&v4)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        ) && !state.v6.as_ref().is_some_and(|s| over_budget(
+            s.bypass_ips
+                .iter()
+                .chain(&v6)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        )),
         "TUN bypass route budget exceeded; restart TUN to reset"
     );
-    for ip in &new_ips {
-        if !old_ips.contains(ip) {
-            add_bypass_route(ip, &gateway);
-        }
+    extend_owned_routes(&mut state.bypass_ips, &v4, |ip| {
+        add_bypass_route(ip, &state.orig_gateway, &state.orig_iface)
+    });
+    if let Some(s) = state.v6.as_mut() {
+        extend_owned_routes(&mut s.bypass_ips, &v6, |ip| {
+            add_bypass_route_v6(ip, &s.orig_gateway, &s.orig_iface)
+        });
     }
-
-    // IPv6 half: only when v6 routes were installed at setup time.
-    let new_v6_state = if let Some(v6) = old_v6 {
-        for ip in &v6.bypass_ips {
-            if !new_ips_v6.contains(ip) {
-                new_ips_v6.push(*ip);
-            }
-        }
-        for ip in &new_ips_v6 {
-            if !v6.bypass_ips.contains(ip) {
-                add_bypass_route_v6(ip, &v6.orig_gateway, &v6.orig_iface);
-            }
-        }
-        Some(TunV6ExitState {
-            bypass_ips: new_ips_v6.clone(),
-            ..v6
-        })
-    } else {
-        if node_has_v6 {
-            tracing::debug!(
-                "node resolved to IPv6 addresses but TUN is in IPv4-only mode; no v6 bypass routes to update"
-            );
-        }
-        None
-    };
-
-    save_tun_exit_state(gateway, &iface, &new_ips, new_v6_state);
-    tracing::info!(
-        "TUN bypass routes updated for node change ({} -> {} IPs)",
-        old_ips.len(),
-        new_ips.len()
-    );
+    if state.bypass_ips.len() != old_v4_count
+        || state.v6.as_ref().map_or(0, |s| s.bypass_ips.len()) != old_v6_count
+    {
+        save_tun_exit_state(&state)?;
+    }
     Ok(())
 }
 
 /// Set up system routes to direct all traffic through the TUN device.
 ///
-/// IPv4 routing is set up exactly as before (default route replaced, /32
-/// bypass routes installed). IPv6 is **best-effort**: when the TUN device got
+/// IPv4 routes are installed with /32 bypass routes for the proxy and DNS. IPv6 is **best-effort**: when the TUN device got
 /// its v6 address and the host has an IPv6 default gateway, a v6 default
 /// route via TUN plus /128 bypass routes are installed; any failure in the v6
 /// path is logged and skipped so IPv4-only TUN keeps working.
@@ -1584,10 +1593,21 @@ pub fn setup_tun_routes(
     route_info: &TunRouteInfo,
     proxy_server_ips: &[IpAddr],
 ) -> Result<TunRouteGuard> {
-    let _lock = route_journal_path()
-        .as_ref()
-        .map(|path| crate::managed_proxy::journal_lock(path))
-        .transpose()?;
+    let _lock = route_lock()?;
+    anyhow::ensure!(
+        tun_exit_state()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_none(),
+        "TUN routes are already active"
+    );
+    if let Some(path) = route_journal_path() {
+        anyhow::ensure!(
+            !path.try_exists()?,
+            "Existing TUN routes must be restored before starting another session"
+        );
+    }
+
     // Combine proxy server IPs and DNS server IPs for loop avoidance.
     let (mut bypass_ips, mut bypass_ips_v6) = split_by_family(proxy_server_ips);
     for &ip in DNS_BYPASS_IPS {
@@ -1620,42 +1640,46 @@ pub fn setup_tun_routes(
             && !orig_iface.starts_with("sockrocket-tun"),
         "Another TUN already owns the default route; stop that VPN before enabling Sockrocket TUN"
     );
-    install_outbound_bind(&orig_iface)?;
-    // Register rollback BEFORE the first route mutation, including partial setup.
-    save_tun_exit_state(orig_gateway, &orig_iface, &bypass_ips, None);
-    #[cfg(target_os = "linux")]
-    let setup = setup_routes_linux(route_info, &bypass_ips, &orig_gateway, &orig_iface);
-    #[cfg(target_os = "macos")]
-    let setup = setup_routes_macos(route_info, &bypass_ips, &orig_gateway, &orig_iface);
-    #[cfg(target_os = "windows")]
-    let setup = setup_routes_windows(route_info, &bypass_ips, &orig_gateway, &orig_iface);
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    let setup: Result<()> = anyhow::bail!("Platform TUN routing unsupported");
+    static SESSION: AtomicUsize = AtomicUsize::new(1);
+    let mut state = TunExitState {
+        session: SESSION.fetch_add(1, Ordering::Relaxed),
+        tun_name: route_info.tun_name.clone(),
+        scoped_default_v4: false,
+        orig_gateway,
+        orig_iface,
+        bypass_ips: Vec::new(),
+        v6: None,
+    };
+    // Do not change system routes if we cannot create the recovery record.
+    if let Err(error) =
+        save_tun_exit_state(&state).and_then(|_| install_outbound_bind(&state.orig_iface))
+    {
+        clear_tun_exit_state();
+        return Err(error);
+    }
+    let setup = (|| -> Result<()> {
+        extend_owned_routes(&mut state.bypass_ips, &bypass_ips, |ip| {
+            add_bypass_route(ip, &state.orig_gateway, &state.orig_iface)
+        });
+        save_tun_exit_state(&state)?;
+        #[cfg(target_os = "linux")]
+        setup_routes_linux(route_info)?;
+        #[cfg(target_os = "macos")]
+        setup_routes_macos(route_info, &mut state)?;
+        #[cfg(target_os = "windows")]
+        setup_routes_windows(route_info)?;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        bail!("Platform TUN routing unsupported");
+
+        tracing::info!("IPv4 routes set to TUN device {}", route_info.tun_name);
+        setup_tun_routes_v6(route_info, &bypass_ips_v6, &mut state)
+    })();
     if let Err(error) = setup {
         emergency_restore_routes_unlocked();
         return Err(error);
     }
-
-    tracing::info!("Default route set to TUN device {}", route_info.tun_name);
-
-    // IPv6 half — never fails the whole setup.
-    let v6_state = setup_tun_routes_v6(route_info, &bypass_ips_v6);
-
-    // Save state globally so emergency_restore_routes() can recover even
-    // if the TunRouteGuard is never properly dropped (e.g., process killed).
-    save_tun_exit_state(orig_gateway, &orig_iface, &bypass_ips, v6_state.clone());
-
-    let scoped_default_v4 = tun_exit_state()
-        .lock()
-        .ok()
-        .and_then(|state| state.as_ref().map(|state| state.scoped_default_v4))
-        .unwrap_or(false);
     Ok(TunRouteGuard {
-        scoped_default_v4,
-        orig_gateway,
-        orig_iface,
-        bypass_ips,
-        v6: v6_state,
+        session: state.session,
         restored: AtomicBool::new(false),
     })
 }
@@ -1716,18 +1740,18 @@ fn install_outbound_bind(orig_iface: &str) -> Result<()> {
 
 /// Set up IPv6 routes through the TUN device on a best-effort basis.
 ///
-/// Returns the v6 routing state when routes were installed (needed for
-/// symmetric teardown), or `None` when v6 is unavailable / failed and TUN
-/// should continue in IPv4-only mode.
+/// Record the gateway before changing it. A failed route command only
+/// disables IPv6. A failed recovery record must abort setup.
 fn setup_tun_routes_v6(
     route_info: &TunRouteInfo,
     bypass_ips_v6: &[Ipv6Addr],
-) -> Option<TunV6ExitState> {
+    state: &mut TunExitState,
+) -> Result<()> {
     let tun_gateway_v6 = match route_info.tun_gateway_v6 {
         Some(gw) => gw,
         None => {
             tracing::info!("TUN device has no IPv6 address; skipping IPv6 route setup");
-            return None;
+            return Ok(());
         }
     };
 
@@ -1738,7 +1762,7 @@ fn setup_tun_routes_v6(
                 "No IPv6 default gateway detected ({}); TUN continues in IPv4-only mode",
                 e
             );
-            return None;
+            return Ok(());
         }
     };
 
@@ -1748,114 +1772,74 @@ fn setup_tun_routes_v6(
         orig_iface_v6
     );
 
+    let mut v6 = TunV6ExitState {
+        orig_gateway: orig_gateway_v6,
+        orig_iface: orig_iface_v6,
+        tun_gateway: tun_gateway_v6,
+        tun_name: route_info.tun_name.clone(),
+        bypass_ips: Vec::new(),
+    };
+    extend_owned_routes(&mut v6.bypass_ips, bypass_ips_v6, |ip| {
+        add_bypass_route_v6(ip, &v6.orig_gateway, &v6.orig_iface)
+    });
+    state.v6 = Some(v6.clone());
+    save_tun_exit_state(state)?;
+
     #[cfg(target_os = "linux")]
-    let result = setup_routes_linux_v6(
-        route_info,
-        &tun_gateway_v6,
-        bypass_ips_v6,
-        &orig_gateway_v6,
-        &orig_iface_v6,
-    );
-
+    let result = setup_routes_linux_v6(route_info, &tun_gateway_v6);
     #[cfg(target_os = "macos")]
-    let result = setup_routes_macos_v6(
-        route_info,
-        &tun_gateway_v6,
-        bypass_ips_v6,
-        &orig_gateway_v6,
-        &orig_iface_v6,
-    );
-
+    let result = setup_routes_macos_v6(&tun_gateway_v6);
     #[cfg(target_os = "windows")]
-    let result = setup_routes_windows_v6(
-        route_info,
-        &tun_gateway_v6,
-        bypass_ips_v6,
-        &orig_gateway_v6,
-        &orig_iface_v6,
-    );
-
+    let result = setup_routes_windows_v6(route_info, &tun_gateway_v6);
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let result: Result<()> = Ok(());
 
-    match result {
-        Ok(()) => {
-            tracing::info!(
-                "IPv6 default route set to TUN device {}",
-                route_info.tun_name
-            );
-            Some(TunV6ExitState {
-                orig_gateway: orig_gateway_v6,
-                orig_iface: orig_iface_v6,
-                tun_gateway: tun_gateway_v6,
-                tun_name: route_info.tun_name.clone(),
-                bypass_ips: bypass_ips_v6.to_vec(),
-            })
+    if let Err(error) = result {
+        tracing::warn!("IPv6 route setup failed: {error:#}. TUN continues in IPv4-only mode");
+        for ip in &v6.bypass_ips {
+            remove_bypass_route_v6(ip, &v6.orig_gateway, &v6.orig_iface);
         }
-        Err(e) => {
-            // Roll back whatever bypass routes may have been installed and
-            // continue IPv4-only; v6 traffic simply keeps using the original
-            // route (which, except on macOS, we never touched).
-            tracing::warn!(
-                "IPv6 route setup failed: {:#}. Removing v6 bypass routes; TUN continues in IPv4-only mode",
-                e
-            );
-            for ip in bypass_ips_v6 {
-                remove_bypass_route_v6(ip, &orig_gateway_v6, &orig_iface_v6);
-            }
-            None
-        }
+        state.v6 = None;
+        save_tun_exit_state(state)?;
+    } else {
+        tracing::info!(
+            "IPv6 default route set to TUN device {}",
+            route_info.tun_name
+        );
     }
+    Ok(())
 }
 
-/// Guard that restores system routes when dropped.
+/// Guard that restores system routes when dropped. Only store the session
+/// identity: node switches can add bypass routes after the guard was created.
 pub struct TunRouteGuard {
-    #[allow(dead_code)] // macOS only
-    scoped_default_v4: bool,
-    #[allow(dead_code)] // read under cfg(macos) restore; stored for all platforms
-    orig_gateway: Ipv4Addr,
-    #[allow(dead_code)] // retained for diagnostics / future restore paths
-    orig_iface: String,
-    bypass_ips: Vec<Ipv4Addr>,
-    /// IPv6 routing state; `None` when TUN ran in IPv4-only mode.
-    v6: Option<TunV6ExitState>,
+    session: usize,
     restored: AtomicBool,
 }
 
 impl TunRouteGuard {
     /// Explicitly restore routes.
     pub fn restore(&self) {
-        let _lock = match route_journal_path()
-            .as_ref()
-            .map(|path| crate::managed_proxy::journal_lock(path))
-            .transpose()
-        {
+        if self.restored.load(Ordering::Acquire) {
+            return;
+        }
+        let _lock = match route_lock() {
             Ok(lock) => lock,
             Err(error) => {
                 tracing::warn!("Route cleanup lock unavailable: {error}");
                 return;
             }
         };
-        if self.restored.swap(true, Ordering::Relaxed) {
+        if self.restored.swap(true, Ordering::AcqRel) {
             return;
         }
-
-        tracing::info!("Restoring original routes");
-
-        #[cfg(target_os = "linux")]
-        self.restore_linux();
-
-        #[cfg(target_os = "macos")]
-        self.restore_macos();
-
-        #[cfg(target_os = "windows")]
-        self.restore_windows();
-
-        // Clear global state so emergency_restore_routes() is a no-op
-        clear_tun_exit_state();
-        super::outbound_bind::clear_outbound_bind();
-        if let Err(error) = crate::system_proxy::flush_system_dns_cache() {
-            tracing::warn!("DNS cache invalidation after TUN restore failed: {error}");
+        let current = tun_exit_state()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(|state| state.session == self.session);
+        if current {
+            emergency_restore_routes_unlocked();
         }
     }
 }
@@ -1868,139 +1852,47 @@ impl Drop for TunRouteGuard {
 
 // ─── Linux implementation ───
 
+// Physical routes must remain usable by SO_BINDTODEVICE sockets. A second
+// default with metric 10 loses to common metric-0 DHCP defaults. Two /1s
+// win on prefix length without deleting or modifying the original route.
+// This is local desktop traffic. It does not require system-wide forwarding.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_TUN_PREFIXES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_tun_route(action: &str, prefix: &str, tun_name: &str) -> Vec<String> {
+    vec![
+        "route".into(),
+        action.into(),
+        prefix.into(),
+        "via".into(),
+        TUN_GATEWAY.to_string(),
+        "dev".into(),
+        tun_name.into(),
+        "metric".into(),
+        "10".into(),
+    ]
+}
+
 #[cfg(target_os = "linux")]
-fn setup_routes_linux(
-    route_info: &TunRouteInfo,
-    proxy_server_ips: &[Ipv4Addr],
-    orig_gateway: &Ipv4Addr,
-    orig_iface: &str,
-) -> Result<()> {
-    // Enable IP forwarding. Write the knob directly instead of shelling out
-    // to sysctl(8) — stripped router firmwares (busybox without the sysctl
-    // applet, no procps) don't ship the command at all.
-    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").context("enable net.ipv4.ip_forward")?;
-
-    let gw_str = orig_gateway.to_string();
-    // Add direct routes for proxy server IPs (loop avoidance)
-    for ip in proxy_server_ips {
-        let ip_route = format!("{}/32", ip);
-        let _ = run_cmd(
-            "ip",
-            &["route", "add", &ip_route, "via", &gw_str, "dev", orig_iface],
-        );
-        tracing::info!(
-            "Route: {} -> {} via {} (loop avoidance)",
-            ip,
-            orig_gateway,
-            orig_iface
-        );
-    }
-
-    // Wait for TUN device to be fully ready before setting routes
+fn setup_routes_linux(route_info: &TunRouteInfo) -> Result<()> {
     wait_for_tun_device(&route_info.tun_name)?;
-
-    let tun_gw = route_info.tun_gateway.to_string();
-
-    // Add the TUN default route *alongside* the original one with a low
-    // metric. The original must stay: outbound sockets bound to the physical
-    // device (SO_BINDTODEVICE, see outbound_bind) need a default route that
-    // egresses that device, or every bound connect fails with "no route to
-    // host". Unbound traffic still prefers the TUN route (metric 10 beats
-    // the typical DHCP metric of 100).
-    // Delete any stale TUN default first so re-runs are idempotent.
-    let _ = run_cmd(
-        "ip",
-        &[
-            "route",
-            "del",
-            "default",
-            "via",
-            &tun_gw,
-            "dev",
-            &route_info.tun_name,
-        ],
-    );
-    run_cmd(
-        "ip",
-        &[
-            "route",
-            "add",
-            "default",
-            "via",
-            &tun_gw,
-            "dev",
-            &route_info.tun_name,
-            "metric",
-            "10",
-        ],
-    )
-    .with_context(|| {
-        format!(
-            "Failed to set default route through TUN device {}. {}",
-            route_info.tun_name,
-            tun_route_failure_hint()
-        )
-    })?;
-
+    for prefix in LINUX_TUN_PREFIXES {
+        run_cmd_strs("ip", &linux_tun_route("add", prefix, &route_info.tun_name)).with_context(
+            || {
+                format!(
+                    "Failed to set {prefix} through TUN device {}. {}",
+                    route_info.tun_name,
+                    tun_route_failure_hint()
+                )
+            },
+        )?;
+    }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-impl TunRouteGuard {
-    fn restore_linux(&self) {
-        // Setup only *added* a TUN default route alongside the original, so
-        // teardown just deletes it — the original default was never touched.
-        let tun_gw = TUN_GATEWAY.to_string();
-        let _ = run_cmd("ip", &["route", "del", "default", "via", &tun_gw]);
-        for ip in &self.bypass_ips {
-            let ip_route = format!("{}/32", ip);
-            let _ = run_cmd("ip", &["route", "del", &ip_route]);
-        }
-
-        // IPv6: the original default route was never touched (the TUN route
-        // was added alongside it with a lower metric), so teardown only
-        // deletes what setup installed.
-        if let Some(v6) = &self.v6 {
-            let _ = run_cmd_strs(
-                "ip",
-                &linux_v6_default_del_args(&v6.tun_gateway, &v6.tun_name),
-            );
-            for ip in &v6.bypass_ips {
-                let _ = run_cmd_strs("ip", &linux_v6_bypass_del_args(ip));
-            }
-        }
-    }
-}
-
-/// IPv6 route setup (Linux).
-///
-/// Installs /128 bypass routes via the original gateway, then adds a default
-/// route via the TUN v6 gateway with a low metric. The original default route
-/// is left untouched, which keeps teardown simple and fail-safe.
-#[cfg(target_os = "linux")]
-fn setup_routes_linux_v6(
-    route_info: &TunRouteInfo,
-    tun_gateway_v6: &Ipv6Addr,
-    bypass_ips_v6: &[Ipv6Addr],
-    orig_gateway: &Ipv6Addr,
-    orig_iface: &str,
-) -> Result<()> {
-    // Enable IPv6 forwarding (direct write — sysctl may not exist on routers)
-    let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1");
-
-    for ip in bypass_ips_v6 {
-        let _ = run_cmd_strs(
-            "ip",
-            &linux_v6_bypass_add_args(ip, orig_gateway, orig_iface),
-        );
-        tracing::info!(
-            "Route: {} -> {} via {} (loop avoidance, IPv6)",
-            ip,
-            orig_gateway,
-            orig_iface
-        );
-    }
-
+fn setup_routes_linux_v6(route_info: &TunRouteInfo, tun_gateway_v6: &Ipv6Addr) -> Result<()> {
     run_cmd_strs(
         "ip",
         &linux_v6_default_add_args(tun_gateway_v6, &route_info.tun_name),
@@ -2048,12 +1940,10 @@ fn has_macos_scoped_default(output: &str, iface: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn setup_routes_macos(
-    route_info: &TunRouteInfo,
-    proxy_server_ips: &[Ipv4Addr],
-    orig_gateway: &Ipv4Addr,
-    orig_iface: &str,
-) -> Result<()> {
+fn setup_routes_macos(route_info: &TunRouteInfo, state: &mut TunExitState) -> Result<()> {
+    let orig_iface = &state.orig_iface;
+    let orig_gateway = &state.orig_gateway;
+
     // IP_BOUND_IF sockets need an interface-scoped default after the global
     // default moves to utun. Without it connect() fails with ENETUNREACH.
     let scoped = run_cmd("route", &["-n", "get", "-ifscope", orig_iface, "default"]);
@@ -2068,147 +1958,75 @@ fn setup_routes_macos(
             "route",
             &macos_scoped_v4_args("add", orig_iface, orig_gateway),
         )?;
-        let snapshot = tun_exit_state().lock().ok().and_then(|mut guard| {
-            let state = guard.as_mut()?;
-            state.scoped_default_v4 = true;
-            Some(state.clone())
-        });
-        if let Some(state) = snapshot {
-            write_route_journal(state);
-        }
-    }
-    let gw_str = orig_gateway.to_string();
-    // Add direct routes for proxy server IPs (loop avoidance)
-    for ip in proxy_server_ips {
-        let ip_str = ip.to_string();
-        let _ = run_cmd("route", &["-n", "add", "-host", &ip_str, &gw_str]);
-        tracing::info!("Route: {} -> {} (loop avoidance)", ip, orig_gateway);
+        state.scoped_default_v4 = true;
+        save_tun_exit_state(state)?;
     }
 
-    // Replace default route through TUN gateway
+    // Never delete a working default when change fails. A missing route
+    // can be added, otherwise leave the original untouched.
     let tun_gw = route_info.tun_gateway.to_string();
-
-    // Try change first (atomic), then delete+add as fallback
-    if run_cmd("route", &["-n", "change", "default", &tun_gw]).is_ok() {
-        return Ok(());
-    }
-    tracing::warn!("route change failed, trying delete+add");
-
-    let _ = run_cmd("route", &["-n", "delete", "default"]);
-    run_cmd("route", &["-n", "add", "default", &tun_gw]).with_context(|| {
-        format!(
-            "Failed to set default route through TUN. {}",
-            tun_route_failure_hint()
-        )
-    })?;
-
+    run_cmd("route", &["-n", "change", "default", &tun_gw])
+        .or_else(|_| run_cmd("route", &["-n", "add", "default", &tun_gw]))
+        .with_context(|| {
+            format!(
+                "Failed to set default route through TUN. {}",
+                tun_route_failure_hint()
+            )
+        })?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-impl TunRouteGuard {
-    fn restore_macos(&self) {
-        // Remove the temporary scoped default before restoring the physical
-        // default; deleting it afterwards can remove the restored route.
-        if self.scoped_default_v4 {
-            let _ = run_cmd_strs(
-                "route",
-                &macos_scoped_v4_args("delete", &self.orig_iface, &self.orig_gateway),
-            );
-        }
-        let gw_str = self.orig_gateway.to_string();
-        // Try change first, then delete+add
-        if run_cmd("route", &["-n", "change", "default", &gw_str]).is_err() {
-            let _ = run_cmd("route", &["-n", "delete", "default"]);
-            let _ = run_cmd("route", &["-n", "add", "default", &gw_str]);
-        }
-        for ip in &self.bypass_ips {
-            let _ = run_cmd("route", &["-n", "delete", "-host", &ip.to_string()]);
-        }
-
-        // IPv6: macOS only tolerates one default route per family, so setup
-        // *replaced* the original — restore it here (mirror of the v4 logic).
-        if let Some(v6) = &self.v6 {
-            let gw6 = scoped_v6_gateway(&v6.orig_gateway, &v6.orig_iface);
-            if run_cmd_strs("route", &macos_v6_change_default_args(&gw6)).is_err() {
-                let _ = run_cmd_strs("route", &macos_v6_delete_default_args());
-                let _ = run_cmd_strs("route", &macos_v6_add_default_args(&gw6));
-            }
-            for ip in &v6.bypass_ips {
-                let _ = run_cmd_strs("route", &macos_v6_bypass_del_args(ip));
-            }
-        }
-    }
-}
-
-/// IPv6 route setup (macOS).
-///
-/// Unlike Linux/Windows, macOS refuses a second default route per family, so
-/// this *replaces* the original v6 default (restored on teardown) — the same
-/// strategy the v4 path uses.
-#[cfg(target_os = "macos")]
-fn setup_routes_macos_v6(
-    _route_info: &TunRouteInfo,
-    tun_gateway_v6: &Ipv6Addr,
-    bypass_ips_v6: &[Ipv6Addr],
-    orig_gateway: &Ipv6Addr,
-    orig_iface: &str,
-) -> Result<()> {
-    let scoped_orig = scoped_v6_gateway(orig_gateway, orig_iface);
-    for ip in bypass_ips_v6 {
-        let _ = run_cmd_strs("route", &macos_v6_bypass_add_args(ip, &scoped_orig));
-        tracing::info!("Route: {} -> {} (loop avoidance, IPv6)", ip, orig_gateway);
-    }
-
+fn setup_routes_macos_v6(tun_gateway_v6: &Ipv6Addr) -> Result<()> {
     let tun_gw = tun_gateway_v6.to_string();
-
-    // Try change first (atomic), then delete+add as fallback
-    if run_cmd_strs("route", &macos_v6_change_default_args(&tun_gw)).is_ok() {
-        return Ok(());
-    }
-    tracing::warn!("route -inet6 change failed, trying delete+add");
-
-    let _ = run_cmd_strs("route", &macos_v6_delete_default_args());
-    run_cmd_strs("route", &macos_v6_add_default_args(&tun_gw)).with_context(|| {
-        format!(
-            "Failed to set IPv6 default route through TUN. {}",
-            tun_route_failure_hint()
-        )
-    })?;
-
+    run_cmd_strs("route", &macos_v6_change_default_args(&tun_gw))
+        .or_else(|_| run_cmd_strs("route", &macos_v6_add_default_args(&tun_gw)))
+        .context("Failed to set IPv6 default route through TUN")?;
     Ok(())
+}
+
+/// Avoid overwriting a newer physical or VPN default after a network
+/// change. When the utun was already removed, add only if no route exists.
+#[cfg(any(target_os = "macos", test))]
+fn macos_restore_default(
+    tun_gateway: &str,
+    original: &str,
+    ipv6: bool,
+    mut route: impl FnMut(&[&str]) -> Result<String>,
+) -> bool {
+    let family = if ipv6 { "-inet6" } else { "-inet" };
+    if let Ok(current) = route(&["-n", "get", family, "default"]) {
+        let gateway = current
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gateway:").map(str::trim));
+        if gateway != Some(tun_gateway) {
+            return true;
+        }
+        if route(&["-n", "change", family, "default", original]).is_ok() {
+            return true;
+        }
+    }
+    route(&["-n", "add", family, "default", original]).is_ok()
 }
 
 // ─── Windows implementation ───
 
 #[cfg(target_os = "windows")]
-fn setup_routes_windows(
-    route_info: &TunRouteInfo,
-    proxy_server_ips: &[Ipv4Addr],
-    orig_gateway: &Ipv4Addr,
-    _orig_iface: &str,
-) -> Result<()> {
-    let gw_str = orig_gateway.to_string();
-    // Add direct routes for proxy server IPs (loop avoidance)
-    for ip in proxy_server_ips {
-        let ip_str = ip.to_string();
-        let _ = run_cmd(
-            "route",
-            &[
-                "add",
-                &ip_str,
-                "mask",
-                "255.255.255.255",
-                &gw_str,
-                "metric",
-                "5",
-            ],
-        );
-        tracing::info!("Route: {} -> {} (loop avoidance)", ip, orig_gateway);
-    }
-
-    // Replace default route through TUN gateway
+fn setup_routes_windows(route_info: &TunRouteInfo) -> Result<()> {
     let tun_gw = route_info.tun_gateway.to_string();
+    // Apply a low adapter metric only for the lifetime of this adapter.
+    run_cmd(
+        "netsh",
+        &[
+            "interface",
+            "ipv4",
+            "set",
+            "interface",
+            &format!("interface={}", route_info.tun_name),
+            "metric=5",
+            "store=active",
+        ],
+    )?;
 
     // Add the TUN default route *alongside* the original one with a lower
     // metric. The original must stay: outbound sockets bound to the physical
@@ -2233,60 +2051,14 @@ fn setup_routes_windows(
 }
 
 #[cfg(target_os = "windows")]
-impl TunRouteGuard {
-    fn restore_windows(&self) {
-        // Setup only *added* a TUN default route alongside the original, so
-        // teardown just deletes it — the original default was never touched.
-        let tun_gw = TUN_GATEWAY.to_string();
-        let _ = run_cmd("route", &["delete", "0.0.0.0", "mask", "0.0.0.0", &tun_gw]);
-        for ip in &self.bypass_ips {
-            let _ = run_cmd("route", &["delete", &ip.to_string()]);
-        }
-
-        // IPv6: setup only *added* routes, so teardown deletes them. The
-        // original default was never removed; the re-add is a best-effort
-        // no-op safety net (otherwise RA re-learns it).
-        if let Some(v6) = &self.v6 {
-            let _ = run_cmd_strs("netsh", &windows_v6_del_default_args(&v6.tun_name));
-            let _ = run_cmd_strs(
-                "netsh",
-                &windows_v6_add_default_args(&v6.orig_iface, &v6.orig_gateway, None),
-            );
-            for ip in &v6.bypass_ips {
-                let _ = run_cmd_strs("netsh", &windows_v6_bypass_del_args(ip, &v6.orig_iface));
-            }
-        }
-    }
-}
-
-/// IPv6 route setup (Windows, via netsh).
-///
-/// Strategy: lower the TUN interface metric, then *add* a default route via
-/// the TUN v6 gateway with a low route metric. The original default route is
-/// left in place, so teardown is just deleting the added route.
-#[cfg(target_os = "windows")]
-fn setup_routes_windows_v6(
-    route_info: &TunRouteInfo,
-    tun_gateway_v6: &Ipv6Addr,
-    bypass_ips_v6: &[Ipv6Addr],
-    orig_gateway: &Ipv6Addr,
-    orig_iface: &str,
-) -> Result<()> {
-    for ip in bypass_ips_v6 {
-        let _ = run_cmd_strs(
-            "netsh",
-            &windows_v6_bypass_add_args(ip, orig_iface, orig_gateway),
-        );
-        tracing::info!("Route: {} -> {} (loop avoidance, IPv6)", ip, orig_gateway);
-    }
-
+fn setup_routes_windows_v6(route_info: &TunRouteInfo, tun_gateway_v6: &Ipv6Addr) -> Result<()> {
     // Effective route metric = interface metric + route metric. Force the
     // TUN interface metric low so the added default wins over the physical
     // interface's (typically automatic, i.e. high) metric.
-    let _ = run_cmd_strs(
+    run_cmd_strs(
         "netsh",
         &windows_v6_set_iface_metric_args(&route_info.tun_name),
-    );
+    )?;
 
     run_cmd_strs(
         "netsh",
@@ -2329,45 +2101,13 @@ fn get_default_gateway() -> Result<(Ipv4Addr, String)> {
 
 #[cfg(target_os = "linux")]
 fn get_default_gateway_linux() -> Result<(Ipv4Addr, String)> {
-    // Try /proc/net/route first (most reliable, no external command)
-    if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
-        for line in content.lines().skip(1) {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() < 8 {
-                continue;
-            }
-            let iface = fields[0].trim();
-            let dest = fields[1].trim();
-            let gw_hex = fields[2].trim();
-            let flags: u32 = u32::from_str_radix(fields[3].trim(), 16).unwrap_or(0);
-            let mask = fields[7].trim();
-
-            if dest == "00000000" && mask == "00000000" && (flags & 0x0002) != 0 {
-                let gw_u32 = u32::from_str_radix(gw_hex, 16)
-                    .context("Invalid gateway hex in /proc/net/route")?;
-                // /proc/net/route stores in little-endian on x86
-                let gateway = Ipv4Addr::new(
-                    (gw_u32 & 0xFF) as u8,
-                    ((gw_u32 >> 8) & 0xFF) as u8,
-                    ((gw_u32 >> 16) & 0xFF) as u8,
-                    ((gw_u32 >> 24) & 0xFF) as u8,
-                );
-                return Ok((gateway, iface.to_string()));
-            }
-        }
+    if let Ok(content) = std::fs::read_to_string("/proc/net/route")
+        && let Some(route) = gateway::linux_proc(&content)
+    {
+        return Ok(route);
     }
-
-    // Fallback: parse `ip route show default`
     let output = run_cmd("ip", &["route", "show", "default"])?;
-    // Example: "default via 192.168.1.1 dev eth0 proto dhcp metric 100"
-    let parts: Vec<&str> = output.split_whitespace().collect();
-    if parts.len() >= 5 && parts[0] == "default" && parts[1] == "via" {
-        let gw: Ipv4Addr = parts[2].parse().context("Failed to parse gateway IP")?;
-        let iface = if parts[3] == "dev" { parts[4] } else { "eth0" };
-        return Ok((gw, iface.to_string()));
-    }
-
-    bail!("No default gateway found on Linux")
+    gateway::linux_ip(&output).context("No default gateway found on Linux")
 }
 
 #[cfg(target_os = "macos")]
@@ -2410,37 +2150,28 @@ fn get_default_gateway_macos() -> Result<(Ipv4Addr, String)> {
 
 #[cfg(target_os = "windows")]
 fn get_default_gateway_windows() -> Result<(Ipv4Addr, String)> {
-    // Parse `route print 0.0.0.0` for the default route
-    let output = run_cmd("route", &["print", "0.0.0.0"])?;
-    // Look for lines like:
-    //   0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.100     25
-    for line in output.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() >= 4 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
-            if let Ok(gw) = fields[2].parse::<Ipv4Addr>() {
-                // Interface is the local IP (fields[3]), use it as the "iface" identifier
-                let iface = fields.get(3).unwrap_or(&"0.0.0.0");
-                return Ok((gw, iface.to_string()));
-            }
-        }
+    if let Ok(output) = run_cmd("route", &["print", "-4", "0.0.0.0"])
+        && let Some(route) = gateway::windows_v4(&output)
+    {
+        return Ok(route);
     }
-
-    // Fallback: try PowerShell
-    let ps_output = run_cmd(
+    // Keep the fallback locale-independent and include the real local IPv4
+    // address. A synthetic 0.0.0.0 cannot be bound to a physical interface.
+    let output = run_cmd(
         "powershell",
         &[
+            "-NoProfile",
+            "-NonInteractive",
             "-Command",
-            "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).NextHop",
+            r#"Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore |
+               Where-Object { $_.NextHop -ne '0.0.0.0' } | ForEach-Object {
+                 $ip = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $_.InterfaceIndex -AddressState Preferred |
+                   Where-Object { !$_.SkipAsSource } | Select-Object -First 1 -ExpandProperty IPAddress
+                 if ($ip) { "0.0.0.0 0.0.0.0 $($_.NextHop) $ip $($_.RouteMetric + $_.InterfaceMetric)" }
+               }"#,
         ],
-    );
-    if let Ok(ps_out) = ps_output {
-        let gw_str = ps_out.trim();
-        if let Ok(gw) = gw_str.parse::<Ipv4Addr>() {
-            return Ok((gw, "0.0.0.0".to_string()));
-        }
-    }
-
-    bail!("No default gateway found on Windows")
+    )?;
+    gateway::windows_v4(&output).context("No default gateway found on Windows")
 }
 
 // ─── Cross-platform IPv6 default gateway detection ───
@@ -2471,7 +2202,7 @@ fn get_default_gateway_v6() -> Result<(Ipv6Addr, String)> {
 fn get_default_gateway_v6_linux() -> Result<(Ipv6Addr, String)> {
     // Example line: "default via fe80::1 dev eth0 proto ra metric 1024"
     let output = run_cmd("ip", &["-6", "route", "show", "default"])?;
-    parse_linux_v6_default_route(&output).context("No IPv6 default gateway found on Linux")
+    gateway::linux_ip::<Ipv6Addr>(&output).context("No IPv6 default gateway found on Linux")
 }
 
 #[cfg(target_os = "macos")]
@@ -2483,16 +2214,20 @@ fn get_default_gateway_v6_macos() -> Result<(Ipv6Addr, String)> {
 
 #[cfg(target_os = "windows")]
 fn get_default_gateway_v6_windows() -> Result<(Ipv6Addr, String)> {
-    // PowerShell prints "<NextHop>|<InterfaceAlias>" for the best ::/0 route.
+    // Numeric indexes avoid lossy aliases in localized Windows code pages.
     let output = run_cmd(
         "powershell",
         &[
             "-NoProfile",
+            "-NonInteractive",
             "-Command",
-            "(Get-NetRoute -DestinationPrefix '::/0' | Sort-Object RouteMetric | \
-             Select-Object -First 1 | ForEach-Object { \"$($_.NextHop)|$($_.InterfaceAlias)\" })",
+            r#"Get-NetRoute -DestinationPrefix '::/0' -PolicyStore ActiveStore |
+               Where-Object { $_.NextHop -ne '::' } |
+               Sort-Object { $_.RouteMetric + $_.InterfaceMetric } |
+               Select-Object -First 1 | ForEach-Object { "$($_.NextHop)|$($_.InterfaceIndex)" }"#,
         ],
     )?;
+
     parse_windows_ps_v6_gateway(&output).context("No IPv6 default gateway found on Windows")
 }
 
@@ -2748,26 +2483,16 @@ fn linux_v6_default_del_args(tun_gw: &Ipv6Addr, dev: &str) -> Vec<String> {
 }
 
 #[allow(dead_code)]
-fn linux_v6_bypass_add_args(ip: &Ipv6Addr, gw: &Ipv6Addr, dev: &str) -> Vec<String> {
+fn linux_v6_bypass_args(action: &str, ip: &Ipv6Addr, gw: &Ipv6Addr, dev: &str) -> Vec<String> {
     vec![
         "-6".into(),
         "route".into(),
-        "add".into(),
+        action.into(),
         format!("{}/128", ip),
         "via".into(),
         gw.to_string(),
         "dev".into(),
         dev.into(),
-    ]
-}
-
-#[allow(dead_code)]
-fn linux_v6_bypass_del_args(ip: &Ipv6Addr) -> Vec<String> {
-    vec![
-        "-6".into(),
-        "route".into(),
-        "del".into(),
-        format!("{}/128", ip),
     ]
 }
 
@@ -2796,16 +2521,6 @@ fn macos_v6_change_default_args(scoped_gw: &str) -> Vec<String> {
 }
 
 #[allow(dead_code)]
-fn macos_v6_delete_default_args() -> Vec<String> {
-    vec![
-        "-n".into(),
-        "delete".into(),
-        "-inet6".into(),
-        "default".into(),
-    ]
-}
-
-#[allow(dead_code)]
 fn macos_v6_add_default_args(scoped_gw: &str) -> Vec<String> {
     vec![
         "-n".into(),
@@ -2817,25 +2532,14 @@ fn macos_v6_add_default_args(scoped_gw: &str) -> Vec<String> {
 }
 
 #[allow(dead_code)]
-fn macos_v6_bypass_add_args(ip: &Ipv6Addr, scoped_gw: &str) -> Vec<String> {
+fn macos_v6_bypass_args(action: &str, ip: &Ipv6Addr, scoped_gw: &str) -> Vec<String> {
     vec![
         "-n".into(),
-        "add".into(),
+        action.into(),
         "-inet6".into(),
         "-host".into(),
         ip.to_string(),
         scoped_gw.into(),
-    ]
-}
-
-#[allow(dead_code)]
-fn macos_v6_bypass_del_args(ip: &Ipv6Addr) -> Vec<String> {
-    vec![
-        "-n".into(),
-        "delete".into(),
-        "-inet6".into(),
-        "-host".into(),
-        ip.to_string(),
     ]
 }
 
@@ -2862,6 +2566,7 @@ fn windows_v6_set_iface_metric_args(iface: &str) -> Vec<String> {
         "interface".into(),
         format!("interface={}", iface),
         format!("metric={}", TUN_V6_IFACE_METRIC),
+        "store=active".into(),
     ]
 }
 
@@ -2879,6 +2584,7 @@ fn windows_v6_add_default_args(iface: &str, gw: &Ipv6Addr, metric: Option<u32>) 
     if let Some(m) = metric {
         args.push(format!("metric={}", m));
     }
+    args.push("store=active".into());
     args
 }
 
@@ -2905,11 +2611,12 @@ fn windows_v6_bypass_add_args(ip: &Ipv6Addr, iface: &str, gw: &Ipv6Addr) -> Vec<
         format!("interface={}", iface),
         format!("nexthop={}", gw),
         format!("metric={}", TUN_V6_BYPASS_METRIC),
+        "store=active".into(),
     ]
 }
 
 #[allow(dead_code)]
-fn windows_v6_bypass_del_args(ip: &Ipv6Addr, iface: &str) -> Vec<String> {
+fn windows_v6_bypass_del_args(ip: &Ipv6Addr, iface: &str, gateway: &Ipv6Addr) -> Vec<String> {
     vec![
         "interface".into(),
         "ipv6".into(),
@@ -2917,29 +2624,12 @@ fn windows_v6_bypass_del_args(ip: &Ipv6Addr, iface: &str) -> Vec<String> {
         "route".into(),
         format!("prefix={}/128", ip),
         format!("interface={}", iface),
+        format!("nexthop={gateway}"),
+        "store=active".into(),
     ]
 }
 
 // — output parsers —
-
-/// Parse `ip -6 route show default` output.
-/// Example: "default via fe80::1 dev eth0 proto ra metric 1024"
-#[allow(dead_code)] // used on Linux only; tested everywhere
-fn parse_linux_v6_default_route(output: &str) -> Option<(Ipv6Addr, String)> {
-    for line in output.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 5
-            && parts[0] == "default"
-            && parts[1] == "via"
-            && parts[3] == "dev"
-            && let Ok(gw) = parts[2].parse::<Ipv6Addr>()
-            && !gw.is_unspecified()
-        {
-            return Some((gw, parts[4].to_string()));
-        }
-    }
-    None
-}
 
 /// Parse `route -n get -inet6 default` output ("gateway:" / "interface:"
 /// lines). The gateway may carry a `%iface` scope suffix.
@@ -2966,12 +2656,12 @@ fn parse_macos_v6_route_get(output: &str) -> Option<(Ipv6Addr, String)> {
     }
 }
 
-/// Parse the PowerShell `Get-NetRoute ::/0` output line "<NextHop>|<IfaceAlias>".
+/// Parse PowerShell `Get-NetRoute ::/0` output as "<NextHop>|<interface index or alias>".
 #[allow(dead_code)] // used on Windows only; tested everywhere
 fn parse_windows_ps_v6_gateway(output: &str) -> Option<(Ipv6Addr, String)> {
     let line = output.lines().map(str::trim).find(|l| !l.is_empty())?;
     let (gw, iface) = line.split_once('|')?;
-    let gw: Ipv6Addr = gw.trim().parse().ok()?;
+    let gw: Ipv6Addr = gw.trim().split('%').next()?.parse().ok()?;
     if gw.is_unspecified() {
         return None;
     }
@@ -2989,7 +2679,13 @@ fn parse_windows_ps_v6_gateway(output: &str) -> Option<(Ipv6Addr, String)> {
 /// refused just because no A record exists.
 pub fn resolve_to_ips(host: &str) -> Vec<IpAddr> {
     use std::net::ToSocketAddrs;
-    format!("{}:0", host)
+    // Bare IPv6 literals are ambiguous in a formatted host:port string.
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (host, 0)
         .to_socket_addrs()
         .unwrap_or_else(|_| vec![].into_iter())
         .map(|addr| addr.ip())
@@ -3058,9 +2754,6 @@ fn validate_tun_environment() -> Result<()> {
         }
 
         // Check that required routing commands are available.
-        // (sysctl is intentionally NOT required: forwarding knobs are
-        // written to /proc/sys directly, since router busybox builds often
-        // lack the sysctl applet entirely.)
         let mut missing = Vec::new();
         if find_cmd("ip").is_none() {
             missing.push("ip (install: apt install iproute2 / dnf install iproute)");
@@ -3201,18 +2894,39 @@ fn applescript_double_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// True when a Sockrocket process carrying `--tun-admin-pending` is alive.
+/// Ignore the authorization prompt and its shell, even if they include all
+/// arguments in their command line. Only this launcher's root GUI counts.
 #[cfg(target_os = "macos")]
-fn tun_admin_pending_running() -> bool {
-    use std::process::Command;
-    // Pattern must not start with `-` or pgrep treats it as its own flag.
-    let Ok(output) = Command::new("/usr/bin/pgrep")
-        .args(["-f", "tun-admin-pending"])
+fn elevated_gui_running(expected: &str) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-axww", "-o", "uid=,command="])
         .output()
-    else {
-        return false;
-    };
-    output.status.success() && !output.stdout.is_empty()
+        .is_ok_and(|output| {
+            output.status.success()
+                && elevated_gui_in_listing(&String::from_utf8_lossy(&output.stdout), expected)
+        })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn elevated_gui_in_listing(listing: &str, expected: &str) -> bool {
+    listing.lines().any(|line| {
+        line.trim_start()
+            .split_once(char::is_whitespace)
+            .is_some_and(|(uid, command)| uid == "0" && command.trim() == expected)
+    })
+}
+
+#[test]
+fn elevation_waits_for_the_requested_root_gui() {
+    let expected = "/My Apps/Sockrocket --tun-admin --tun-admin-pending --tun-launcher=123";
+    let waiting = format!(
+        " 501 /usr/bin/osascript -e {expected}\n 0 /bin/sh -c {expected}\n 501 {expected}\n 0 {expected}4"
+    );
+    assert!(!elevated_gui_in_listing(&waiting, expected));
+    assert!(elevated_gui_in_listing(
+        &format!("{waiting}\n  0  {expected}\n"),
+        expected
+    ));
 }
 
 /// Relaunch the current executable as root via macOS Authorization
@@ -3235,36 +2949,44 @@ pub fn relaunch_elevated(extra_args: &[&str]) -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/var/root".into());
     let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
 
-    let mut parts = vec![
-        format!("HOME={}", shell_single_quote(&home)),
-        format!("USER={}", shell_single_quote(&user)),
-        "RUST_BACKTRACE=1".into(),
-        shell_single_quote(&exe.to_string_lossy()),
-        shell_single_quote("--tun-admin"),
-    ];
-    for arg in extra_args {
-        parts.push(shell_single_quote(arg));
-    }
-
-    let _ = std::fs::remove_file("/tmp/sockrocket-elevated.log");
-    let shell_cmd = format!("{} >/tmp/sockrocket-elevated.log 2>&1", parts.join(" "));
+    let launcher = format!("--tun-launcher={}", std::process::id());
+    let mut argv = vec![exe.to_string_lossy().into_owned(), "--tun-admin".to_owned()];
+    argv.extend(extra_args.iter().map(|arg| arg.to_string()));
+    argv.push(launcher);
+    let expected = argv.join(" ");
+    let command = argv
+        .iter()
+        .map(|s| shell_single_quote(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Never redirect privileged output into a shared, predictable temporary file.
+    let shell_cmd = format!(
+        "HOME={} USER={} exec {command} >/dev/null 2>&1",
+        shell_single_quote(&home),
+        shell_single_quote(&user)
+    );
     let script = format!(
         "do shell script {} with administrator privileges",
         applescript_double_quote(&shell_cmd)
     );
 
-    let mut child = Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
+    let mut child = Command::new("/usr/bin/osascript")
+        .arg("-")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to run osascript: {e}"))?;
 
+    {
+        use std::io::Write;
+        let mut input = child.stdin.take().context("Missing osascript input")?;
+        writeln!(input, "{script}")?;
+    }
     // Password dialog can take a while; elevated process must appear before
     // we declare success. osascript stays alive for the life of the GUI.
-    for _ in 0..1_200 {
-        if tun_admin_pending_running() {
+    for _ in 0..450 {
+        if elevated_gui_running(&expected) {
             return Ok(());
         }
         match child.try_wait() {
@@ -3274,26 +2996,24 @@ pub fn relaunch_elevated(extra_args: &[&str]) -> Result<()> {
                     use std::io::Read;
                     let _ = err.read_to_string(&mut stderr);
                 }
-                let log =
-                    std::fs::read_to_string("/tmp/sockrocket-elevated.log").unwrap_or_default();
                 if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("user canceled")
                 {
                     anyhow::bail!("Administrator approval cancelled by user");
                 }
                 anyhow::bail!(
-                    "macOS elevation failed (osascript {}): {} {}",
+                    "macOS elevation failed (osascript {}): {}",
                     status,
-                    stderr.trim().replace('\n', " "),
-                    log.trim().replace('\n', " ")
+                    stderr.trim().replace('\n', " ")
                 );
             }
             Ok(None) => {}
             Err(e) => anyhow::bail!("Failed to wait for osascript: {e}"),
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
     let _ = child.kill();
+    let _ = child.wait();
     anyhow::bail!("Timed out waiting for administrator approval");
 }
 
@@ -3464,15 +3184,48 @@ pub async fn ensure_wintun_dll() -> Result<std::path::PathBuf> {
         );
     }
 
-    std::fs::write(&dll_path, WINTUN_DLL_BYTES).with_context(|| {
-        format!(
-            "failed to write wintun.dll to {} — the application directory may be read-only",
-            dll_path.display()
-        )
-    })?;
+    // Never truncate a stale driver in place. A failed extraction must leave
+    // a complete file for a concurrent instance and for the next start.
+    install_bundled_driver(&dll_path, WINTUN_DLL_BYTES).context(
+        "Cannot install Wintun. Check the application folder permissions and close other instances",
+    )?;
 
     tracing::info!("wintun.dll installed at {}", dll_path.display());
     Ok(dll_path)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn install_bundled_driver(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    anyhow::ensure!(std::fs::read(path)? == bytes, "Wintun verification failed");
+    Ok(())
+}
+
+#[test]
+fn driver_replacement_preserves_other_links_and_removes_staging_files() {
+    let dir = std::env::temp_dir().join(format!("driver-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wintun.dll");
+    let old = dir.join("old.dll");
+    std::fs::write(&old, b"stale").unwrap();
+    std::fs::hard_link(&old, &path).unwrap();
+    install_bundled_driver(&path, b"bundled").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"bundled");
+    assert_eq!(std::fs::read(&old).unwrap(), b"stale");
+    assert_eq!(dir.read_dir().unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// On non-Windows platforms, this is a no-op.
@@ -3725,19 +3478,19 @@ mod tests {
     #[test]
     fn test_parse_linux_v6_default_route() {
         let out = "default via fe80::1 dev eth0 proto ra metric 1024 pref medium\n";
-        let (gw, iface) = parse_linux_v6_default_route(out).unwrap();
+        let (gw, iface) = gateway::linux_ip::<Ipv6Addr>(out).unwrap();
         assert_eq!(gw, "fe80::1".parse::<Ipv6Addr>().unwrap());
         assert_eq!(iface, "eth0");
 
         // Multiple defaults: first usable one wins.
         let out = "default dev tun0 metric 3\ndefault via 2001:db8::1 dev wlan0 proto static\n";
-        let (gw, iface) = parse_linux_v6_default_route(out).unwrap();
+        let (gw, iface) = gateway::linux_ip::<Ipv6Addr>(out).unwrap();
         assert_eq!(gw, "2001:db8::1".parse::<Ipv6Addr>().unwrap());
         assert_eq!(iface, "wlan0");
 
-        assert!(parse_linux_v6_default_route("").is_none());
-        assert!(parse_linux_v6_default_route("default via :: dev eth0\n").is_none());
-        assert!(parse_linux_v6_default_route("garbage\n").is_none());
+        assert!(gateway::linux_ip::<Ipv6Addr>("").is_none());
+        assert!(gateway::linux_ip::<Ipv6Addr>("default via :: dev eth0\n").is_none());
+        assert!(gateway::linux_ip::<Ipv6Addr>("garbage\n").is_none());
     }
 
     #[test]
@@ -3774,6 +3527,29 @@ mod tests {
         assert_eq!(tun_ipv6_enable_action(Some("1\n")), TunIpv6Enable::TurnOn);
         assert_eq!(tun_ipv6_enable_action(Some("0")), TunIpv6Enable::AlreadyOn);
         assert_eq!(tun_ipv6_enable_action(None), TunIpv6Enable::Missing);
+    }
+
+    #[test]
+    fn linux_tun_routes_cover_both_halves_and_leave_physical_default_intact() {
+        assert_eq!(LINUX_TUN_PREFIXES, ["0.0.0.0/1", "128.0.0.0/1"]);
+        for prefix in LINUX_TUN_PREFIXES {
+            for op in ["add", "del"] {
+                assert_eq!(
+                    linux_tun_route(op, prefix, "tun5"),
+                    [
+                        "route",
+                        op,
+                        prefix,
+                        "via",
+                        "10.10.0.1",
+                        "dev",
+                        "tun5",
+                        "metric",
+                        "10"
+                    ]
+                );
+            }
+        }
     }
 
     #[test]
@@ -3821,7 +3597,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            linux_v6_bypass_add_args(&dns, &gw, "eth0"),
+            linux_v6_bypass_args("add", &dns, &gw, "eth0"),
             vec![
                 "-6",
                 "route",
@@ -3834,8 +3610,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            linux_v6_bypass_del_args(&dns),
-            vec!["-6", "route", "del", "2001:4860:4860::8888/128"]
+            linux_v6_bypass_args("del", &dns, &gw, "eth0"),
+            vec![
+                "-6",
+                "route",
+                "del",
+                "2001:4860:4860::8888/128",
+                "via",
+                "fe80::1",
+                "dev",
+                "eth0"
+            ]
         );
     }
 
@@ -3851,16 +3636,13 @@ mod tests {
             macos_v6_change_default_args("fd9a:4c2e:17b0::1"),
             vec!["-n", "change", "-inet6", "default", "fd9a:4c2e:17b0::1"]
         );
-        assert_eq!(
-            macos_v6_delete_default_args(),
-            vec!["-n", "delete", "-inet6", "default"]
-        );
+
         assert_eq!(
             macos_v6_add_default_args("fe80::1%en0"),
             vec!["-n", "add", "-inet6", "default", "fe80::1%en0"]
         );
         assert_eq!(
-            macos_v6_bypass_add_args(&dns, "fe80::1%en0"),
+            macos_v6_bypass_args("add", &dns, "fe80::1%en0"),
             vec![
                 "-n",
                 "add",
@@ -3871,8 +3653,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            macos_v6_bypass_del_args(&dns),
-            vec!["-n", "delete", "-inet6", "-host", "2001:4860:4860::8888"]
+            macos_v6_bypass_args("delete", &dns, "fe80::1%en0"),
+            vec![
+                "-n",
+                "delete",
+                "-inet6",
+                "-host",
+                "2001:4860:4860::8888",
+                "fe80::1%en0"
+            ]
         );
     }
 
@@ -3900,7 +3689,8 @@ mod tests {
                 "set",
                 "interface",
                 "interface=sockrocket-tun",
-                "metric=5"
+                "metric=5",
+                "store=active"
             ]
         );
         assert_eq!(
@@ -3913,22 +3703,11 @@ mod tests {
                 "prefix=::/0",
                 "interface=sockrocket-tun",
                 "nexthop=fd9a:4c2e:17b0::1",
-                "metric=3"
+                "metric=3",
+                "store=active"
             ]
         );
-        // Restore path re-adds the original route without forcing a metric.
-        assert_eq!(
-            windows_v6_add_default_args("Ethernet", &gw, None),
-            vec![
-                "interface",
-                "ipv6",
-                "add",
-                "route",
-                "prefix=::/0",
-                "interface=Ethernet",
-                "nexthop=fe80::1"
-            ]
-        );
+
         assert_eq!(
             windows_v6_del_default_args("sockrocket-tun"),
             vec![
@@ -3950,18 +3729,21 @@ mod tests {
                 "prefix=2001:4860:4860::8888/128",
                 "interface=Ethernet",
                 "nexthop=fe80::1",
-                "metric=5"
+                "metric=5",
+                "store=active"
             ]
         );
         assert_eq!(
-            windows_v6_bypass_del_args(&dns, "Ethernet"),
+            windows_v6_bypass_del_args(&dns, "Ethernet", &gw),
             vec![
                 "interface",
                 "ipv6",
                 "delete",
                 "route",
                 "prefix=2001:4860:4860::8888/128",
-                "interface=Ethernet"
+                "interface=Ethernet",
+                "nexthop=fe80::1",
+                "store=active"
             ]
         );
     }
@@ -4047,12 +3829,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tun-routes.yaml");
         set_route_journal_path(path.clone());
-        save_tun_exit_state(
-            "192.0.2.1".parse().unwrap(),
-            "en0",
-            &["192.0.2.10".parse().unwrap()],
-            None,
-        );
+        let mut state = TunExitState {
+            session: 99,
+            tun_name: "tun0".into(),
+            scoped_default_v4: false,
+            orig_gateway: "192.0.2.1".parse().unwrap(),
+            orig_iface: "en0".into(),
+            bypass_ips: vec!["192.0.2.10".parse().unwrap()],
+            v6: None,
+        };
+        save_tun_exit_state(&state).unwrap();
+        state.bypass_ips.push("198.51.100.7".parse().unwrap());
+        save_tun_exit_state(&state).unwrap();
+        let restored = take_exit_state(None).unwrap();
+        assert_eq!(restored.session, state.session);
+        assert_eq!(restored.bypass_ips, state.bypass_ips);
+
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("192.0.2.1"), "{text}");
         assert!(text.contains("en0"), "{text}");

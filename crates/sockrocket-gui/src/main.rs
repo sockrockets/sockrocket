@@ -7,7 +7,7 @@
 
 mod app;
 mod components;
-mod config_access;
+use sockrocket_gui::config_access;
 mod log_buffer;
 mod persistence;
 mod theme;
@@ -198,6 +198,7 @@ fn cleanup_on_exit() {
     // default route pointing into a terminating TUN device.
     sockrocket_core::emergency_restore_routes();
 
+    app::finish_system_proxy_changes();
     // Restore a system proxy this process recorded (retry once on failure).
     for attempt in 0..2 {
         match app::proxy_journal_path().map_or(Ok(()), |path| {
@@ -219,13 +220,8 @@ fn cleanup_on_exit() {
         }
     }
 
-    // Drop OS resolver answers (Fake-IP or a proxy DNS) even when route and
-    // proxy restoration already tried. Bounded so shutdown cannot hang.
-    if let Err(error) = sockrocket_core::flush_system_dns_cache() {
-        eprintln!("cleanup: failed to flush DNS cache: {error}");
-    }
-
-    // 3. Flush the buffered log file (try_lock: a panicking thread may still
+    // Proxy and route restoration handle their own DNS invalidation.
+    // Flush the buffered log file (try_lock: a panicking thread may still
     // hold the writer lock — never deadlock the exit path on it).
     if let Some(writer) = LOG_FILE_WRITER.get()
         && let Ok(mut buf) = writer.0.try_lock()
@@ -288,6 +284,14 @@ fn main() {
         return;
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if std::env::args_os().any(|arg| arg == "--tun-admin-pending")
+        && let Some(path) = app::gui_state_path()
+        && let Err(error) = config_access::wait_for_handoff(&path)
+    {
+        eprintln!("Could not take over the desktop session: {error}");
+        std::process::exit(1);
+    }
     startup_log("[1] main() started");
 
     // Set up tracing with both a log file and in-memory capture.
@@ -376,17 +380,23 @@ fn main() {
     std::thread::spawn(move || {
         ctrlc_handle.block_on(async {
             #[cfg(unix)]
-            {
-                let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("install termination handler");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = terminate.recv() => {},
-                }
-            }
+            let received =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(mut terminate) => tokio::select! {
+                        result = tokio::signal::ctrl_c() => result.is_ok(),
+                        signal = terminate.recv() => signal.is_some(),
+                    },
+                    Err(_) => tokio::signal::ctrl_c().await.is_ok(),
+                };
             #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
+            let received = tokio::signal::ctrl_c().await.is_ok();
+            // GUI processes can lack a console, especially on Windows.
+            // Registration failure is not an instruction to quit.
+            if !received {
+                tracing::warn!("Shutdown signal handler unavailable");
+                return;
+            }
+            let _ = persistence::flush();
             cleanup_on_exit();
             std::process::exit(0);
         });
@@ -487,6 +497,9 @@ fn main() {
         ]);
         #[cfg(target_os = "macos")]
         cx.bind_keys([
+            KeyBinding::new("cmd-shift-c", app::ToggleProxy, None),
+            KeyBinding::new("cmd-t", app::TestAllLatency, None),
+            KeyBinding::new("cmd-,", app::SwitchToSettings, None),
             KeyBinding::new("cmd-k", app::OpenCommandPalette, None),
             KeyBinding::new("cmd-1", app::SwitchToHome, None),
             KeyBinding::new("cmd-2", app::SwitchToNodes, None),
@@ -517,12 +530,20 @@ fn main() {
         let handle = tokio_handle.clone();
         let buf = log_buf.clone();
 
+        let mut initial = size(px(1080.0), px(760.0));
+        if let Some(display) = cx.primary_display() {
+            let screen = display.bounds().size;
+            initial.width = initial.width.min(screen.width * 0.96);
+            initial.height = initial.height.min(screen.height * 0.9);
+        }
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(100.0), px(100.0)),
-                size(px(1080.0), px(760.0)),
-            ))),
-            window_min_size: Some(size(px(860.0), px(600.0))),
+            #[cfg(target_os = "linux")]
+            app_id: Some("Sockrocket".into()),
+            window_bounds: Some(WindowBounds::centered(initial, cx)),
+            window_min_size: Some(size(
+                px(860.0).min(initial.width),
+                px(600.0).min(initial.height),
+            )),
             titlebar: Some(app::AppState::titlebar_options()),
             ..Default::default()
         };

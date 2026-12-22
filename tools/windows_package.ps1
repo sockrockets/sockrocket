@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-if (-not (Test-Path $Binary)) {
+if (-not (Test-Path -LiteralPath $Binary -PathType Leaf) -or (Get-Item -LiteralPath $Binary).Length -eq 0) {
     throw "Binary not found: $Binary"
 }
 
@@ -24,14 +24,13 @@ $Pkg = Join-Path $Stage "Sockrocket"
 New-Item -ItemType Directory -Path $Pkg -Force | Out-Null
 
 try {
-    Copy-Item $Binary (Join-Path $Pkg "Sockrocket.exe")
-
-    if (Test-Path $Ico) {
-        Copy-Item $Ico (Join-Path $Pkg "Sockrocket.ico")
-    }
-    if (Test-Path $Png512) {
-        Copy-Item $Png512 (Join-Path $Pkg "Sockrocket.png")
-    }
+    Copy-Item -LiteralPath $Binary -Destination (Join-Path $Pkg "Sockrocket.exe")
+    # Bundle the exact embedded driver next to the app for read-only install folders.
+    Copy-Item -LiteralPath (Join-Path $Root "crates\sockrocket-core\resources\wintun\wintun_amd64.dll") -Destination (Join-Path $Pkg "wintun.dll")
+    Copy-Item -LiteralPath $Ico -Destination (Join-Path $Pkg "Sockrocket.ico")
+    Copy-Item -LiteralPath $Png512 -Destination (Join-Path $Pkg "Sockrocket.png")
+    Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination $Pkg
+    Copy-Item -Path (Join-Path $Assets "fonts\LICENSE-*.txt") -Destination $Pkg
 
     @"
 Sockrocket $Version (Windows x86_64)
@@ -41,6 +40,10 @@ Sockrocket $Version (Windows x86_64)
 2. Double-click Sockrocket.exe (icon is embedded in the executable).
 3. Optional: right-click Sockrocket.exe → Create shortcut → pin to taskbar/Start.
    You can also set a custom shortcut icon to Sockrocket.ico.
+
+TUN requests administrator approval when needed. The WinTun library is bundled.
+Settings are in %APPDATA%\sockrocket. Keep gui-state.yaml private, as it can
+contain subscription and node credentials.
 
 Default listeners:
   SOCKS5  127.0.0.1:1080
@@ -53,9 +56,20 @@ Docs: https://github.com/sockrockets/sockrocket
     if ($OutDir -and -not (Test-Path $OutDir)) {
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     }
-    if (Test-Path $Out) { Remove-Item $Out -Force }
+    if (Test-Path -LiteralPath $Out -PathType Leaf) { Remove-Item -LiteralPath $Out -Force }
 
-    Compress-Archive -Path $Pkg -DestinationPath $Out -CompressionLevel Optimal
+    Compress-Archive -LiteralPath $Pkg -DestinationPath $Out -CompressionLevel Optimal
+    $Zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Out).Path)
+    try {
+        foreach ($Name in @("Sockrocket.exe", "wintun.dll", "Sockrocket.ico", "Sockrocket.png", "README.txt", "LICENSE")) {
+            $Entry = $Zip.GetEntry("Sockrocket/$Name")
+            if ($null -eq $Entry) { $Entry = $Zip.GetEntry("Sockrocket\$Name") }
+            if ($null -eq $Entry -or $Entry.Length -eq 0) { throw "Missing package file: $Name" }
+        }
+    }
+    finally {
+        $Zip.Dispose()
+    }
     Write-Host "Built: $Out"
 }
 finally {

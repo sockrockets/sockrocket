@@ -8,6 +8,7 @@
 #   tools/macos_dmg.sh target/release/sockrocket 0.1.0 aarch64 \
 #     dist/sockrocket-macos-aarch64.dmg
 #
+# Pass an .app output instead of .dmg to build just the signed app bundle.
 # Optional 5th arg: reuse/write the .app at that path (default: alongside the dmg).
 set -euo pipefail
 
@@ -17,7 +18,11 @@ ARCH="${3:?arch label required (e.g. aarch64, x86_64)}"
 OUT_DMG="${4:?output .dmg path required}"
 APP_DIR="${5:-}"
 
-if [[ ! -f "$BIN" ]]; then
+if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ || ! "$ARCH" =~ ^(aarch64|arm64|x86_64)$ ]]; then
+  echo "error: invalid version or architecture" >&2
+  exit 1
+fi
+if [[ ! -s "$BIN" || ! -f "$BIN" ]]; then
   echo "error: binary not found: $BIN" >&2
   exit 1
 fi
@@ -29,19 +34,29 @@ if [[ ! -f "$ICON" ]]; then
   exit 1
 fi
 
-if [[ -z "$APP_DIR" ]]; then
+if [[ "$OUT_DMG" == *.app && -z "$APP_DIR" ]]; then
+  APP_DIR="$OUT_DMG"
+elif [[ "$OUT_DMG" != *.dmg ]]; then
+  echo "error: expected a .dmg or .app output" >&2
+  exit 1
+elif [[ -z "$APP_DIR" ]]; then
   APP_DIR="$(dirname "$OUT_DMG")/Sockrocket.app"
 fi
 
 BUNDLE_ID="io.github.sockrockets.sockrocket"
 APP_NAME="Sockrocket"
 
+if [[ "$APP_DIR" != *.app || -L "$APP_DIR" || ( -e "$APP_DIR" && ! -f "$APP_DIR/Contents/MacOS/sockrocket" ) ]]; then
+  echo "error: expected a new or existing Sockrocket .app bundle" >&2
+  exit 1
+fi
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$BIN" "$APP_DIR/Contents/MacOS/sockrocket"
 chmod +x "$APP_DIR/Contents/MacOS/sockrocket"
 cp "$ICON" "$APP_DIR/Contents/Resources/AppIcon.icns"
+cp "$ROOT/LICENSE" "$ROOT"/crates/sockrocket-gui/assets/fonts/LICENSE-*.txt "$APP_DIR/Contents/Resources/"
 
 # Minimal Info.plist — enough for Finder / Gatekeeper / Launch Services.
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -75,6 +90,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   </array>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Sockrocket uses your local network to reach local proxies and share the nodes you select with your devices.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSHumanReadableCopyright</key>
@@ -87,8 +104,12 @@ EOF
 
 # Ad-hoc sign so the bundle is at least structurally valid when no Developer ID
 # secrets are present. Real release signing overwrites this in CI.
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+plutil -lint "$APP_DIR/Contents/Info.plist"
+codesign --force --sign - "$APP_DIR"
+codesign --verify --strict "$APP_DIR"
+if [[ "$APP_DIR" == "$OUT_DMG" ]]; then
+  echo "Built app: $APP_DIR"
+  exit 0
 fi
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/sockrocket-dmg.XXXXXX")"

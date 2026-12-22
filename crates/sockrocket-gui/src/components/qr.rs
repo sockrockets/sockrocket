@@ -38,6 +38,15 @@ static QR_MATRIX_CACHE: std::sync::Mutex<Option<QrCacheEntry>> = std::sync::Mute
 /// one black quad per dark module. Returns `None` when the data cannot be
 /// encoded (e.g. too long).
 pub fn render_qr(data: &str, module_px: f32) -> Option<Canvas<()>> {
+    render_qr_fitted(data, module_px, f32::INFINITY)
+}
+
+/// Fit the symbol and its quiet zone into a narrow panel without clipping or
+/// fractional module sizes. A missing QR should fall back to a copy action.
+pub fn render_qr_fitted(data: &str, module_px: f32, max_width: f32) -> Option<Canvas<()>> {
+    if data.is_empty() {
+        return None;
+    }
     let (width, cells) = {
         let mut cache = QR_MATRIX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         match cache.as_ref() {
@@ -50,7 +59,11 @@ pub fn render_qr(data: &str, module_px: f32) -> Option<Canvas<()>> {
             }
         }
     };
-    let module_px = module_px.max(1.0);
+    let fit = (max_width / (width + 2 * QUIET_ZONE_MODULES) as f32).floor();
+    if fit < 1.0 {
+        return None;
+    }
+    let module_px = module_px.max(1.0).min(fit);
     let quiet = QUIET_ZONE_MODULES as f32 * module_px;
     let total = px((width + 2 * QUIET_ZONE_MODULES) as f32 * module_px);
 

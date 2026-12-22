@@ -152,13 +152,28 @@ Subscription downloads run three concurrent workers on the direct route and, whe
 
 ---
 
-## Default config paths
+## Desktop preferences and state files
+
+The desktop app saves its settings, nodes, subscription URLs and rules in `gui-state.yaml`. Keep this file and its backups private. The CLI reads the path passed on the command line or `config.yaml` in the working directory.
 
 | Platform | Path |
 |----------|------|
-| Windows | `%APPDATA%\sockrocket\config.yaml` |
-| macOS | `~/Library/Application Support/sockrocket/config.yaml` |
-| Linux | `~/.config/sockrocket/config.yaml` |
+| Windows | `%APPDATA%\sockrocket\gui-state.yaml` |
+| macOS | `~/Library/Application Support/sockrocket/gui-state.yaml` |
+| Linux | `$XDG_CONFIG_HOME/sockrocket/gui-state.yaml`, normally `~/.config/sockrocket/gui-state.yaml` |
+
+Change the first two options in **Settings**. The app can omit these keys when they have their default values.
+
+| YAML key | Default | Behavior |
+| --- | --- | --- |
+| `auto_system_proxy` | `true` | After verification, point the system proxy at the local HTTP listener. Turning this off or disconnecting asks Sockrocket to restore the settings it changed. |
+| `resume_on_launch` | `true` | When you open the app, reconnect if the previous session was running and the saved node is available. This option does not launch the app at login. |
+| `auto_connect` | `false` | Session state recorded by the app. Disconnect before quitting to skip reconnection on the next launch. |
+| `tun_was_enabled` | `false` | Session state used to request TUN again after the restored connection passes verification. Administrator approval may be required again. |
+
+In Global and Rule modes, verification sends HTTP `CONNECT` requests through the local HTTP listener to `www.gstatic.com`, `cp.cloudflare.com` and `dns.google` on port 443. One successful tunnel is enough. Routing rules can affect these requests. Direct mode checks only that the local HTTP listener accepts a TCP connection.
+
+System proxy status is separate from connection verification. On Linux, automatic setup requires a GNOME session with working `gsettings`. If an app ignores system settings, configure its HTTP or SOCKS5 proxy directly using the URL you can copy by clicking the corresponding port in the status bar. See [platform requirements](./getting-started.md#desktop-app) for TUN.
 
 ## Proxy groups and device defaults
 

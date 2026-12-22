@@ -119,11 +119,13 @@ Mỗi tên tệp dưới đây là đúng tệp đó trong [bản phát hành m�
 | Linux · x86_64 | [sockrocket-linux-x86_64.tar.gz](https://github.com/sockrockets/sockrocket/releases/latest/download/sockrocket-linux-x86_64.tar.gz) |
 | Linux · ARM64 | [sockrocket-linux-aarch64.tar.gz](https://github.com/sockrockets/sockrocket/releases/latest/download/sockrocket-linux-aarch64.tar.gz) |
 
-1. Cài đặt và mở ứng dụng. Trên macOS, kéo ứng dụng vào Applications trước; trên Windows, giải nén ZIP; trên Linux, làm theo hướng dẫn trong gói.
-2. Thêm subscription của bạn trong **Subscriptions**, hoặc nhập liên kết ở **Nodes**.
-3. Cập nhật subscription và chọn node; đo độ trễ nếu cần.
-4. Nhấn **Connect** ở **Overview**, chờ kiểm tra kết nối rồi kiểm tra proxy hệ thống.
-5. Chỉ bật **TUN** khi cần và hoàn tất yêu cầu quyền quản trị của hệ điều hành.
+1. Trên macOS, mở DMG và kéo Sockrocket vào Applications trước khi chạy. Trên Windows, giải nén ZIP rồi mở `Sockrocket.exe`. Trên Linux, giải nén và chạy `./sockrocket` trong phiên đồ họa có hỗ trợ Vulkan. Chạy `./install.sh` để thêm ứng dụng vào menu.
+2. Trong **Đăng ký**, dán URL rồi chọn **Nhập subscription**. Bạn cũng có thể nhập nút từ văn bản, tệp hoặc bảng nhớ tạm ngay trên trang này.
+3. Chọn một nút trong **Nút**, rồi nhấn **Kết nối** ở **Tổng quan**. Nếu xác minh thất bại, hãy chọn **Xác minh lại** hoặc đổi nút. Khi xác minh thành công, kiểm tra riêng trạng thái proxy hệ thống.
+
+Trong **Cài đặt**, **Tự động đặt proxy hệ thống** và **Khôi phục kết nối khi mở ứng dụng** đều bật mặc định. Sockrocket chỉ đặt proxy sau khi xác minh thành công. Để lần tới mở ứng dụng ở trạng thái ngoại tuyến, hãy ngắt kết nối trước khi thoát. Trên Linux, chế độ tự động dùng `gsettings` của GNOME. Với môi trường khác, sau khi kết nối, nhấn vào cổng HTTP hoặc SOCKS5 trên thanh trạng thái để sao chép địa chỉ và cấu hình từng ứng dụng.
+
+TUN mặc định tắt. Trên macOS và Windows, ứng dụng có thể yêu cầu quyền quản trị rồi khởi động lại. Windows dùng Wintun đi kèm. Linux cần `/dev/net/tun`, iproute2 và quyền sửa bảng định tuyến. Xem [hướng dẫn cho máy tính](docs/getting-started.md#desktop-app).
 
 Trước khi nâng cấp, thoát bản cũ và tiến trình nền chạy với quyền quản trị. Hai phiên bản chạy cùng lúc có thể tranh chấp cổng và tuyến TUN.
 

@@ -73,16 +73,21 @@ pub fn current_locale() -> Locale {
     Locale::from_u8(ACTIVE.load(Ordering::Relaxed))
 }
 
-/// Look up a UI string. Falls back to English, then to the key itself.
-pub fn t(key: &str) -> &'static str {
-    if let Some(s) = lookup(current_locale(), key) {
-        return s;
-    }
-    if let Some(s) = lookup(Locale::En, key) {
-        return s;
-    }
-    eprintln!("missing i18n key: {key}");
-    Box::leak(key.to_owned().into_boxed_str())
+/// The fallback borrows the caller's key. A missing translation must not
+/// allocate another permanent string (or log a warning) on every repaint.
+pub fn t(key: &str) -> &str {
+    lookup(current_locale(), key)
+        .or_else(|| en::lookup(key))
+        .unwrap_or(key)
+}
+
+/// Keep the command palette searchable in English after changing languages.
+/// The query is normalized once by the caller.
+pub fn matches_query(key: &str, query: &str) -> bool {
+    query.is_empty()
+        || t(key).to_lowercase().contains(query)
+        || (current_locale() != Locale::En
+            && en::lookup(key).is_some_and(|label| label.to_lowercase().contains(query)))
 }
 
 fn lookup(locale: Locale, key: &str) -> Option<&'static str> {
@@ -120,7 +125,42 @@ mod tests {
     fn unknown_key_falls_back_to_key_string() {
         let _locale_guard = LOCALE_TEST.lock().unwrap();
         set_locale(Locale::En);
-        assert_eq!(t("does.not.exist"), "does.not.exist");
+        let dynamic_key = String::from("does.not.exist");
+        assert!(std::ptr::eq(t(&dynamic_key), dynamic_key.as_str()));
+    }
+
+    #[test]
+    fn catalog_keys_are_unique_and_translated_in_every_language() {
+        for source in [
+            include_str!("en.rs"),
+            include_str!("zh.rs"),
+            include_str!("vi.rs"),
+        ] {
+            let mut keys = std::collections::HashSet::new();
+            for key in source.lines().filter_map(|line| {
+                let line = line.trim_start().strip_prefix('"')?;
+                line.split_once("\" =>").map(|(key, _)| key)
+            }) {
+                assert!(keys.insert(key), "Duplicate translation for {key}");
+                for locale in Locale::available() {
+                    assert!(
+                        lookup(*locale, key).is_some_and(|label| !label.trim().is_empty()),
+                        "Missing or empty {locale:?} translation for {key}"
+                    );
+                }
+            }
+            assert!(keys.contains("nav.settings"));
+        }
+    }
+
+    #[test]
+    fn palette_search_retains_english_as_an_alias() {
+        let _locale_guard = LOCALE_TEST.lock().unwrap();
+        set_locale(Locale::Zh);
+        assert!(matches_query("nav.subscriptions", "订阅"));
+        assert!(matches_query("nav.subscriptions", "subscription"));
+        assert!(!matches_query("nav.subscriptions", "settings"));
+        set_locale(Locale::En);
     }
 
     #[test]

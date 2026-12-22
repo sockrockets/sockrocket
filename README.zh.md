@@ -162,11 +162,13 @@ AnyTLS 和 WireGuard 均已通过独立服务端互通测试。WireGuard 不创�
 | Linux · x86_64 | [sockrocket-linux-x86_64.tar.gz](https://github.com/sockrockets/sockrocket/releases/latest/download/sockrocket-linux-x86_64.tar.gz) |
 | Linux · ARM64 | [sockrocket-linux-aarch64.tar.gz](https://github.com/sockrockets/sockrocket/releases/latest/download/sockrocket-linux-aarch64.tar.gz) |
 
-1. 安装并打开客户端。macOS 将应用拖入「应用程序」后运行；Windows 解压后运行；Linux 解压后按包内说明安装或启动。
-2. 在「订阅」中添加你自己的订阅，或在「节点」中导入节点链接。
-3. 更新订阅，选择节点；可先执行延迟测试。
-4. 在「概览」点击连接，等待连通性验证结果，再确认系统代理状态。
-5. 确有全流量接管需求时再开启 TUN，并完成系统要求的管理员授权。
+1. macOS 打开 DMG，将 Sockrocket 拖入「应用程序」后启动。Windows 解压 ZIP 后运行 `Sockrocket.exe`。Linux 解压后在支持 Vulkan 的图形会话中运行 `./sockrocket`，也可用 `./install.sh` 添加应用菜单入口。
+2. 在「订阅」粘贴自己的订阅地址，点击「导入订阅」。也可在同一页从文本、文件或剪贴板导入节点。
+3. 在「节点」选择节点，到「概览」点击「连接」。验证失败时可点「重新验证」或切换节点。验证通过后，请单独确认系统代理状态。
+
+「设置」中的「自动设置系统代理」和「启动时恢复上次连接」默认开启。前者在验证成功后生效。若希望下次打开时保持离线，请先断开再退出。Linux 的自动代理设置依赖 GNOME 的 `gsettings`，其他桌面可在连接后点击状态栏的 HTTP 或 SOCKS5 端口，复制地址并手动配置应用。
+
+TUN 默认关闭。macOS 和 Windows 可能需要管理员授权并重启客户端，Windows 使用内置 Wintun。Linux 需要 `/dev/net/tun`、iproute2 和修改路由的权限。详见[桌面端指南](docs/getting-started.md#desktop-app)。
 
 升级时先退出旧版本及其管理员后台实例。两个版本同时运行会争用监听端口，也可能重复接管 TUN 路由。
 

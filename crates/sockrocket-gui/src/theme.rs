@@ -231,6 +231,7 @@ pub(crate) enum StatusKind {
     Connected,
     Verifying,
     Connecting,
+    Disconnecting,
     Unreachable,
     Error,
     Stopped,
@@ -240,21 +241,22 @@ impl StatusKind {
     pub(crate) fn color(self) -> u32 {
         match self {
             StatusKind::Connected => SUCCESS(),
-            StatusKind::Verifying | StatusKind::Connecting => ACCENT(),
+            StatusKind::Verifying | StatusKind::Connecting | StatusKind::Disconnecting => ACCENT(),
             StatusKind::Unreachable | StatusKind::Error => DANGER(),
             StatusKind::Stopped => TEXT_MUTED(),
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
-        match self {
-            StatusKind::Connected => "Connected",
-            StatusKind::Verifying => "Verifying",
-            StatusKind::Connecting => "Connecting",
-            StatusKind::Unreachable => "Unreachable",
-            StatusKind::Error => "Error",
-            StatusKind::Stopped => "Not Connected",
-        }
+        sockrocket_gui::i18n::t(match self {
+            StatusKind::Connected => "status.connected",
+            StatusKind::Verifying => "status.verifying",
+            StatusKind::Connecting => "status.connecting",
+            StatusKind::Unreachable => "status.unreachable",
+            StatusKind::Error => "status.error",
+            StatusKind::Disconnecting => "status.disconnecting",
+            StatusKind::Stopped => "status.stopped",
+        })
     }
 }
 
