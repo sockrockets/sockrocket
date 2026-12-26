@@ -763,10 +763,57 @@ fn act_restart() -> J {
     }
 }
 
+fn subscription_catalog(map: &Mapping) -> Vec<(String, String, String)> {
+    conf_seq(map, "subscriptions")
+        .iter()
+        .enumerate()
+        .map(|(i, sub)| {
+            let url = match sub.get("url") {
+                Some(Y::String(value)) => value.clone(),
+                _ => String::new(),
+            };
+            let name = match sub.get("name") {
+                Some(Y::String(value)) if !value.trim().is_empty() => value.clone(),
+                _ => format!("订阅 {}", i + 1),
+            };
+            (url.clone(), name, content_digest(url.as_bytes()))
+        })
+        .collect()
+}
+
+fn node_subscription_labels(
+    node: &sockrocket_core::Node,
+    catalog: &[(String, String, String)],
+) -> J {
+    let sources = sockrocket_core::config::dedup::subscription_sources(node);
+    J::Array(
+        sources
+            .into_iter()
+            .map(|url| {
+                catalog
+                    .iter()
+                    .find(|(known, _, _)| known == &url)
+                    .map(|(_, name, id)| json!({"id": id, "name": name}))
+                    .unwrap_or_else(|| {
+                        json!({"id": content_digest(url.as_bytes()), "name": "已移除的订阅"})
+                    })
+            })
+            .collect(),
+    )
+}
+
+fn yaml_node_subscription_labels(node: &Y, catalog: &[(String, String, String)]) -> J {
+    sockrocket_core::Node::from_yaml_value(node.clone())
+        .ok()
+        .map(|parsed| node_subscription_labels(&parsed, catalog))
+        .unwrap_or_else(|| J::Array(Vec::new()))
+}
+
 fn act_nodes(with_details: bool) -> J {
     let Ok(map) = load_conf() else {
         return err_msg("无法读取节点配置，请检查配置文件后刷新。");
     };
+    let catalog = subscription_catalog(&map);
     let nodes: Vec<J> = conf_seq(&map, "nodes")
         .iter()
         .enumerate()
@@ -788,10 +835,23 @@ fn act_nodes(with_details: bool) -> J {
                 "protocol": protocol,
                 "server": node_display_field(node, "server"),
                 "port": node.get("port").and_then(Y::as_u64).unwrap_or(0) as u16,
+                "subscriptions": yaml_node_subscription_labels(node, &catalog),
             })
         })
         .collect();
-    json!({"nodes": nodes, "active": conf_usize(&map, "active_node").unwrap_or(0)})
+    let mut response = json!({
+        "nodes": nodes,
+        "active": conf_usize(&map, "active_node").unwrap_or(0),
+    });
+    if with_details {
+        response["subscriptions"] = J::Array(
+            catalog
+                .iter()
+                .map(|(_, name, id)| json!({"id": id, "name": name}))
+                .collect(),
+        );
+    }
+    response
 }
 
 fn verify_node_selection<'a>(
@@ -5386,9 +5446,38 @@ dns_direct_domains:
         assert_eq!(nodes[0]["server"], J::from("a.example.com"));
         assert_eq!(nodes[0]["port"], J::from(443));
         assert_eq!(nodes[1]["protocol"], J::from("hysteria2"));
+        assert_eq!(nodes[0]["subscriptions"], json!([]));
+        assert_eq!(d["subscriptions"][0]["name"], J::from("Sub 1"));
+        assert!(d["subscriptions"][0].get("url").is_none());
         let names = dispatch("nodes", &J::Null);
         assert_eq!(names["active"], d["active"]);
         assert_eq!(names["nodes"], json!([nodes[0]["name"], nodes[1]["name"]]));
+        assert!(names.get("subscriptions").is_none());
+    }
+
+    #[test]
+    fn node_details_lists_subscription_names_without_urls() {
+        let env = TestEnv::new(SAMPLE);
+        let path = env.dir.join("config.yaml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text = text.replace(
+            "    server: \"a.example.com\"\n",
+            "    server: \"a.example.com\"\n    extra:\n      sub_url: \"https://example.com/sub\"\n",
+        );
+        fs::write(&path, text).unwrap();
+        let d = dispatch("node_details", &J::Null);
+        let nodes = d["nodes"].as_array().unwrap();
+        assert_eq!(nodes[0]["subscriptions"][0]["name"], J::from("Sub 1"));
+        assert!(nodes[0]["subscriptions"][0].get("url").is_none());
+        assert_eq!(nodes[1]["subscriptions"], json!([]));
+        let encoded = d.to_string();
+        assert!(!encoded.contains("https://example.com/sub"));
+        let groups = dispatch("proxy_groups", &J::Null);
+        assert_eq!(
+            groups["nodes"][0]["subscriptions"][0]["name"],
+            J::from("Sub 1")
+        );
+        assert!(!groups.to_string().contains("https://example.com/sub"));
     }
 
     #[test]

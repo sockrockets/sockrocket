@@ -3,8 +3,8 @@ const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/st
 const source=fs.readFileSync('merlin/webui/sockrocket.asp','utf8');
 function fixture() {
   const elements={},requests=[],inspected=[],edited=[];
-  const element=id=>elements[id]||=( {value:'',checked:true,hidden:false,style:{},parentElement:{style:{}},innerHTML:'',textContent:'',setAttribute(){},focus(){},scrollIntoView(){}} );
-  const context=vm.createContext({confirm:()=>true,toastResp(){},SR_PROXY_GROUPS:[],setProxyGroupTargets(){},renderDevicePolicies(){},srElement:element,srApi:(...args)=>requests.push(args),srEsc:v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),srShowMsg(){},inspectRule:i=>inspected.push(i),editRule:i=>edited.push(i),SR_PAGE_LOADED:{},SR_STATE:{statusKnown:true,status:{running:true,proxy_mode:'rule',active_node:0},nodes:[{name:'Example node'}],ruleRows:[]}});
+  const element=id=>elements[id]||=( {value:'',checked:true,hidden:false,style:{},parentElement:{style:{}},innerHTML:'',textContent:'',open:false,dataset:{},setAttribute(){},focus(){},scrollIntoView(){},showModal(){this.open=true;},close(){this.open=false;},querySelectorAll(){return [];}} );
+  const context=vm.createContext({confirm:()=>true,toastResp(){},SR_PROXY_GROUPS:[],setProxyGroupTargets(){},renderDevicePolicies(){},selectPolicyDevice(){},updateDevicePolicySelection(){},srElement:element,srApi:(...args)=>requests.push(args),srEsc:v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),srShowMsg(){},inspectRule:i=>inspected.push(i),editRule:i=>edited.push(i),SR_PAGE_LOADED:{},SR_STATE:{statusKnown:true,status:{running:true,proxy_mode:'rule',active_node:0},nodes:[{name:'Example node'}],ruleRows:[]}});
   vm.runInContext(source.slice(source.indexOf('var RULE_TYPE_LABEL'),source.indexOf('var ruleExportPending')), context);
   context.inspectRule=i=>inspected.push(i);context.editRule=i=>edited.push(i);
   context.RULE_RULE_REVISION='revision';element('rule-flow-device').value='global';
@@ -42,6 +42,8 @@ f.request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'newest'})
 req[2](result(c.SR_STATE.ruleRows[1]));assert.equal(c.RULE_TRACE,null,'refresh while pending invalidates response');
 assert.match(f.element('rule-flow').innerHTML,/data-index="0" onclick="openMapGroup\(this.dataset.index\)"/);
 c.openMapGroup(0);assert.match(f.element('rule-count').textContent,/当前显示 12 条/,'unnamed group contains only destination rules');
+assert.equal(f.element('map-dialog').open,true,'clicking a map group opens the editor dialog');
+assert.match(f.element('map-dialog-title').textContent,/编辑规则组/);
 const unsafe=rule(20,{name:'<img src=x onerror=alert(1)>'});c.SR_STATE.ruleRows=[unsafe];
 const provisional=result(unsafe);provisional.trace.definitive=false;provisional.trace.dns='failed';
 const html=c.flowTraceHtml(provisional);
@@ -212,7 +214,7 @@ console.log('PASS: partially disabled groups expose only effective outlets; full
 
 // Read the rendered wires and their endpoints independently of the flow model.
 function deviceConnections(html, source, hitsOnly=false) {
- const sources=Array.from(html.matchAll(/data-source="([^"]*)" onclick="pickMapSource/g),m=>m[1]);
+ const sources=Array.from(html.matchAll(/data-source="([^"]*)" onclick="editMapSource/g),m=>m[1]);
  const groups=Array.from(html.matchAll(/class="map-node group[^"]*"[^>]*><strong>([^<]*)<\/strong>/g),m=>m[1]);
  const index=sources.indexOf(source);
  assert.ok(index>=0,'source is present on the shared canvas');

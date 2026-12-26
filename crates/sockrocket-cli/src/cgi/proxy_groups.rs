@@ -60,11 +60,18 @@ pub(super) fn trace_group(
     Some((group.gtype, selected))
 }
 
-fn node_catalog(nodes: &[Node], id_key: &str) -> J {
+fn node_catalog(map: &Mapping, nodes: &[Node], id_key: &str) -> J {
+    let catalog = subscription_catalog(map);
     J::Array(
         nodes
             .iter()
-            .map(|node| json!({"name": node.name, (id_key): node_public_id(&node_fingerprint(node))}))
+            .map(|node| {
+                json!({
+                    "name": node.name,
+                    (id_key): node_public_id(&node_fingerprint(node)),
+                    "subscriptions": node_subscription_labels(node, &catalog),
+                })
+            })
             .collect(),
     )
 }
@@ -72,7 +79,10 @@ fn node_catalog(nodes: &[Node], id_key: &str) -> J {
 pub(super) fn rule_catalogs(map: &Mapping) -> (J, J) {
     let groups = proxy_groups_from_yaml(map).unwrap_or_default();
     let nodes = nodes(map);
-    (group_catalog(&groups, &nodes), node_catalog(&nodes, "id"))
+    (
+        group_catalog(&groups, &nodes),
+        node_catalog(map, &nodes, "id"),
+    )
 }
 
 pub(super) fn get() -> J {
@@ -84,7 +94,7 @@ pub(super) fn get() -> J {
     };
     let nodes = nodes(&map);
     json!({"ok":true,"groups":group_catalog(&groups, &nodes),"revision":route_trace::revision_for_rules(&map, &rules),
-        "nodes":node_catalog(&nodes, "fingerprint")})
+        "nodes":node_catalog(&map, &nodes, "fingerprint")})
 }
 pub(super) fn node_name(map: &Mapping, id: &str) -> Option<String> {
     nodes(map)
