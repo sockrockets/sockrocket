@@ -111,6 +111,11 @@ fn saved_link_refreshes_only_its_own_rules_and_can_be_paused_or_unlinked() {
                 "DOMAIN,old.invalid\nDOMAIN,local.invalid,REJECT\n",
             ),
             ("200 OK", "DOMAIN,new.invalid\nDOMAIN,new.invalid\n"),
+            ("206 Partial Content", "DOMAIN,prefix.invalid\n"),
+            (
+                "200 OK\r\nContent-Range: bytes 0-21/300",
+                "DOMAIN,prefix.invalid\n",
+            ),
             ("503 Unavailable", ""),
             (
                 "200 OK",
@@ -173,11 +178,19 @@ fn saved_link_refreshes_only_its_own_rules_and_can_be_paused_or_unlinked() {
     assert_rules(&updated, "new.invalid");
     assert_eq!(updated["device_rule_groups"], initial["device_rule_groups"]);
 
-    let failed = fixture.call(
-        "update_remote_rules",
-        json!({"id":id, "revision":updated["revision"]}),
-    );
-    assert_eq!(failed["ok"], false, "{failed}");
+    let path = fixture.0.join("config.yaml");
+    let before = fs::read(&path).unwrap();
+    for _ in 0..3 {
+        let failed = fixture.call(
+            "update_remote_rules",
+            json!({"id":id, "revision":updated["revision"]}),
+        );
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let after = read();
+        assert_eq!(after["device_rule_groups"], initial["device_rule_groups"]);
+        assert_eq!(after["rules"], updated["rules"]);
+    }
     let retained = read();
     assert_eq!(retained["rules"], updated["rules"]);
     assert_eq!(retained["remote_rules"][0]["id"], id);

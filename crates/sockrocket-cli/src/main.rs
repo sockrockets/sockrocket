@@ -4,6 +4,7 @@ mod daemon_health;
 mod device_identity;
 mod http_health;
 mod proxy_http;
+mod subscription_batch;
 
 use std::collections::HashSet;
 use std::env;
@@ -1272,14 +1273,9 @@ async fn resolve_config(
     );
 
     let mut refreshed = Vec::new();
-    for subscription in &config.subscriptions {
-        let socks = std::net::SocketAddr::from(([127, 0, 0, 1], config.socks_port));
-        match sockrocket_core::config::subscription::fetch_subscription_report_with(
-            subscription,
-            Some(socks),
-        )
-        .await
-        {
+    let reports = subscription_batch::fetch(&config.subscriptions, config.socks_port, |_| {}).await;
+    for (subscription, result) in config.subscriptions.iter().zip(reports) {
+        match result {
             Ok(report) if report.nodes.is_empty() => {
                 tracing::warn!(
                     "Subscription '{}' fetched OK but produced 0 nodes (check format / content)",

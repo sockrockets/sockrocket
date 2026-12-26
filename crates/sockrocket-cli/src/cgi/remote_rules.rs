@@ -211,6 +211,85 @@ pub(super) fn update(post: &J) -> J {
     .unwrap_or_else(|e| e)
 }
 
+#[derive(Default)]
+struct Omissions {
+    kinds: std::collections::BTreeMap<&'static str, usize>,
+    retained: usize,
+}
+
+impl Omissions {
+    fn report(&self, mut response: J) -> J {
+        if self.kinds.is_empty() {
+            return response;
+        }
+        // Only parser-defined rule types and counts belong in diagnostics.
+        let total = self.kinds.values().sum::<usize>();
+        let details = self
+            .kinds
+            .iter()
+            .map(|(kind, n)| format!("{kind} × {n}"))
+            .collect::<Vec<_>>()
+            .join("、");
+        let mut message = response["msg"].as_str().unwrap_or_default().to_owned();
+        message.push_str(&format!("已跳过 {total} 条暂不支持的规则（{details}）。"));
+        if self.retained != 0 {
+            message.push_str(&format!(
+                "{} 个链接跳过部分规则后有效成员会减少，已保留上次版本，请核对规则格式。",
+                self.retained
+            ));
+        }
+        response["msg"] = J::String(message);
+        response["skipped"] = json!(self.kinds);
+        response["retained_lists"] = json!(self.retained);
+        response
+    }
+}
+
+struct Download<'a> {
+    list: &'a RemoteRuleList,
+    incoming: Vec<RoutingRule>,
+    minimum: usize,
+}
+
+fn member_count(rows: &[RoutingRule], owner: Option<u32>) -> usize {
+    rows.iter()
+        .filter(|r| owner.is_none() || r.remote_id == owner)
+        .map(|r| {
+            if r.rule_type == "domain-set" {
+                r.pattern.split('|').count()
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+// A partial file may look large enough until duplicates and local overrides
+// have been removed. Check only the affected group, using the actual merger.
+// Ordinary updates (including complete MRS lists) need no trial or copy.
+fn shrinking_source(
+    rules: &[RoutingRule],
+    ready: &[Download<'_>],
+    ids: &[u32],
+) -> Result<Option<usize>, J> {
+    let Some(last) = ready.iter().rposition(|d| d.minimum > 0) else {
+        return Ok(None);
+    };
+    let mut trial: Vec<_> = rules
+        .iter()
+        .filter(|r| r.is_global_destination() && same_rule_group(&r.group, &ready[last].list.group))
+        .cloned()
+        .collect();
+    for (index, d) in ready[..=last].iter().enumerate() {
+        refresh_remote_list(&mut trial, d.list, d.incoming.clone(), &ids[index + 1..])
+            .map_err(err_msg)?;
+        if d.minimum > 0 && member_count(&trial, Some(d.list.id)) < d.minimum {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
 // Download outside the config lock. Resolve overlaps within each group before
 // moving to the next one, then commit successful updates in a single write.
 pub(super) fn refresh(
@@ -245,6 +324,7 @@ pub(super) fn refresh(
 
     let mut updated = Vec::new();
     let mut failures = 0;
+    let mut omissions = Omissions::default();
     selected.sort_by(|a, b| a.group.cmp(&b.group));
     for group in selected.chunk_by(|a, b| a.group == b.group) {
         if !rules
@@ -259,29 +339,64 @@ pub(super) fn refresh(
         let mut ready = Vec::new();
         let offset = updated.len();
         for entry in group {
-            if proxy_groups::valid_target(&entry.target)
-                && let Ok(preview) = fetch(entry)
-                && let Ok(incoming) =
-                    parse_pasted_rules(&preview.text, "", &entry.target, &entry.group)
+            if !proxy_groups::valid_target(&entry.target) {
+                failures += 1;
+                continue;
+            }
+            let Ok(preview) = fetch(entry) else {
+                failures += 1;
+                continue;
+            };
+            let minimum = if preview.skipped.is_empty() {
+                0
+            } else {
+                for (kind, n) in preview.skipped {
+                    *omissions.kinds.entry(kind).or_default() += n;
+                }
+                member_count(&rules, Some(entry.id))
+            };
+            if let Ok(incoming) = parse_pasted_rules(&preview.text, "", &entry.target, &entry.group)
                 && !incoming.is_empty()
                 && incoming.iter().all(|r| r.is_global_destination())
                 && sockrocket_core::config::group::validate_targets(&groups, &incoming).is_ok()
             {
-                ready.push((entry, incoming));
+                if minimum > 0 && member_count(&incoming, None) < minimum {
+                    omissions.retained += 1;
+                    failures += 1;
+                    continue;
+                }
+                ready.push(Download {
+                    list: entry,
+                    incoming,
+                    minimum,
+                });
                 updated.push(entry.id);
             } else {
                 failures += 1;
             }
         }
-        for (index, (entry, incoming)) in ready.into_iter().enumerate() {
-            refresh_remote_list(&mut rules, entry, incoming, &updated[offset + index + 1..])
-                .map_err(err_msg)?;
+        // Once a list is retained its old matches must also win against
+        // earlier downloads that expected those matches to become available.
+        while let Some(index) = shrinking_source(&rules, &ready, &updated[offset..])? {
+            ready.remove(index);
+            updated.remove(offset + index);
+            omissions.retained += 1;
+            failures += 1;
+        }
+        for (index, d) in ready.into_iter().enumerate() {
+            refresh_remote_list(
+                &mut rules,
+                d.list,
+                d.incoming,
+                &updated[offset + index + 1..],
+            )
+            .map_err(err_msg)?;
         }
     }
     if failures == selected.len() {
-        return Err(err_msg(
+        return Err(omissions.report(err_msg(
             "远程规则更新失败，已保留原规则，请检查链接和规则内容。",
-        ));
+        )));
     }
     let _guard = storage::MutationGuard::acquire().map_err(|e| save_failed(&e))?;
     let mut map = load_conf().map_err(|_| err_msg(INVALID))?;
@@ -304,7 +419,7 @@ pub(super) fn refresh(
             selected.len() - failures
         ));
     }
-    Ok(response)
+    Ok(omissions.report(response))
 }
 
 #[cfg(test)]

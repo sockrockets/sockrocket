@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(test)]
 use super::rules_batch::parse_batch_rules_in_group;
 use super::rules_batch::{format_rule_clash_line, parse_document};
+use super::subscription::{BodyError, check_download_response, subscription_client};
 
 // Keep downloaded and normalized text bounded on Merlin; the editable RPC envelope has a separate budget.
 pub const MAX_RULE_LIST_BYTES: usize = 2 * 1024 * 1024;
@@ -93,8 +94,10 @@ pub async fn fetch_rule_list(
         match download(url, None).await {
             Ok(bytes) => Ok(bytes),
             Err(direct) => match socks {
-                Some(address) => download(url, Some(address)).await,
-                None => Err(direct),
+                Some(address) if direct.allows_fallback() => {
+                    download(url, Some(address)).await.map_err(|err| err.error)
+                }
+                _ => Err(direct.error),
             },
         }
     })
@@ -116,20 +119,20 @@ pub fn preview_rule_list_bytes(bytes: &[u8], target: &str, group: &str) -> Resul
     preview_rule_list(text, target, group)
 }
 
-async fn download(url: &str, socks: Option<SocketAddr>) -> Result<Vec<u8>> {
+async fn download(url: &str, socks: Option<SocketAddr>) -> Result<Vec<u8>, BodyError> {
     // Reuse router DNS handling, verified TLS, bounded redirects and SOCKS support.
-    let client = super::subscription::subscription_client(socks, true)?;
-    let mut response = client
+    let client = subscription_client(socks, true)?;
+    let response = client
         .get(url)
         .send()
         .await
         .map_err(|e| e.without_url())
         .context("读取规则链接失败")?;
-    ensure!(
-        response.status().is_success(),
-        "规则链接返回 HTTP {}",
-        response.status()
-    );
+    check_download_response(&response, "规则链接返回")?;
+    Ok(read_body(response).await?)
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
     let html = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -445,6 +448,24 @@ proxy-groups:
         assert_eq!(preview.count, 2);
         assert_eq!(preview.text.lines().count(), preview.count);
         assert!(preview.text.contains("group:Japan"));
+        // A complete first rule is valid text even when the server omitted the rest.
+        for status in [
+            "206 Partial Content",
+            "200 OK\r\nContent-Range: bytes 0-3/100",
+        ] {
+            let url = response_server(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes(),
+            )
+            .await;
+            let error = fetch_rule_list(&url, "proxy", "Emby", None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("partial content"));
+        }
         for response in [
             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n".to_vec(),

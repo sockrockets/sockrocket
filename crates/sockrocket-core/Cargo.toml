@@ -67,6 +67,7 @@ h2 = "0.4.13"
 hyper = { version = "1.9", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+httpdate = "1"
 sysproxy = { workspace = true }
 tun = { workspace = true }
 ipnet = { version = "2", features = ["serde"] }
