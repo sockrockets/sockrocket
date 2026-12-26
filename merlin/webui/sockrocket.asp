@@ -2000,10 +2000,15 @@ var savedSpeedTests = (function () {
   catch (e) { return {}; }
 })();
 var speedTestsRestored = false;
+function nodeProbeSnapshot(n, i) {
+  return {key: nodeViewKey(n), latency: SR_STATE.lat[i], failure: n.probeFailure,
+    version: n.probeVersion, paths: n.probePaths};
+}
 function saveSpeedTests() {
-  savedSpeedTests.results = SR_STATE.nodes.map(function (n, i) {
-    return {key: nodeViewKey(n), latency: SR_STATE.lat[i], failure: n.probeFailure};
-  }).filter(function (entry) { return typeof entry.latency === 'number'; });
+  savedSpeedTests.order = SR_STATE.probeOrder;
+  savedSpeedTests.batch = SR_STATE.probeBatch;
+  savedSpeedTests.results = SR_STATE.nodes.map(nodeProbeSnapshot)
+    .filter(function (entry) { return typeof entry.latency === 'number'; });
   try { sessionStorage.setItem('sr-speedtests-v1', JSON.stringify(savedSpeedTests)); }
   catch (e) { /* Measurement still works if browser storage is unavailable. */ }
 }
@@ -2037,14 +2042,19 @@ function srLoadNodes() {
     nodeLoadError = '';
     var previous = Object.create(null);
     (savedSpeedTests.results || []).forEach(function (entry) { previous[entry.key] = entry; });
-    SR_STATE.nodes.forEach(function (n,i) { if (SR_STATE.lat[i] != null) previous[nodeViewKey(n)] = {latency: SR_STATE.lat[i], failure: n.probeFailure}; });
+    SR_STATE.nodes.forEach(function (n,i) { if (SR_STATE.lat[i] != null) previous[nodeViewKey(n)] = nodeProbeSnapshot(n, i); });
     SR_STATE.nodes = d.nodes; SR_STATE.nodeSubscriptions = Array.isArray(d.subscriptions) ? d.subscriptions : []; SR_STATE.lat = {};
     SR_STATE.nodes.forEach(function(n,i) {
       var saved = previous[nodeViewKey(n)];
-      if (saved) { SR_STATE.lat[i] = saved.latency; n.probeFailure = saved.failure; }
+      if (saved) {
+        SR_STATE.lat[i] = saved.latency; n.probeFailure = saved.failure;
+        n.probeVersion = saved.version; n.probePaths = saved.paths;
+      }
     });
     if (!speedTestsRestored) {
       speedTestsRestored = true;
+      SR_STATE.probeOrder = savedSpeedTests.order || 0;
+      SR_STATE.probeBatch = savedSpeedTests.batch;
       // The backend owns running work and cached results, including after reload.
       pollSpeedTestJob();
     }
@@ -2142,7 +2152,7 @@ function inspectNode(i) {
   srElement('detail-protocol').textContent = n.protocol || '未知';
   srElement('detail-endpoint').textContent = '已隐藏';
   srElement('detail-reveal').checked = false;
-  srElement('detail-latency').textContent = SR_STATE.lat[i] == null ? '未测速' : latText(SR_STATE.lat[i], n);
+  srElement('detail-latency').textContent = probeDetailText(i);
   srElement('detail-connect').disabled = SR_STATE.status.active_node != null && i === Number(SR_STATE.status.active_node);
   srElement('node-dialog').showModal();
 }
@@ -2168,12 +2178,57 @@ function setNode(i) {
     // Selection and connectivity testing are separate user actions.
   }, complete);
 }
+function nextProbeOrder() {
+  SR_STATE.probeOrder = (SR_STATE.probeOrder || 0) + 1;
+  return SR_STATE.probeOrder;
+}
+function probeDetailText(i) {
+  if (SR_STATE.lat[i] == null) return '未测速';
+  var node = SR_STATE.nodes[i], latest = (node.probeVersion || {}).path;
+  var readings = latest ? [] : [latText(SR_STATE.lat[i], node)];
+  (latest === 'http' ? ['http', 'tcp'] : ['tcp', 'http']).forEach(function (path) {
+    var result = node.probePaths && node.probePaths[path];
+    if (result) readings.push(path.toUpperCase() + ' ' + latText(result.latency, {probeFailure: result.failure}));
+  });
+  return readings.join(' · ');
+}
+function newerProbe(version, previous) {
+  // A batch is one request, even when a later poll first reports this row.
+  // Prefer this tab's launch order, then the router clock for other tabs.
+  if (version.order && previous.order) return version.order > previous.order;
+  if (version.started && previous.started) return version.started > previous.started;
+  // A restored legacy job has no comparable timestamp. Only fill gaps.
+  return !!version.order;
+}
+function recordProbe(i, latency, failure, started, order, path) {
+  var node = SR_STATE.nodes[i];
+  if (!Number.isSafeInteger(started) || started <= 0) started = 0;
+  var version = {started: started, order: order};
+  var latest = SR_STATE.lat[i] == null || newerProbe(version, node.probeVersion || {});
+  // A late HTTP result can still fill the detail view after a newer TCP
+  // probe. Never infer the path from the requested mode on legacy routers.
+  if (path === 'tcp' || path === 'http') {
+    var paths = node.probePaths || (node.probePaths = {});
+    if (paths[path] && !newerProbe(version, paths[path].version)) return;
+    version.path = path;
+    paths[path] = {latency: latency, failure: failure, version: version};
+  } else if (!latest) return;
+  if (latest) {
+    SR_STATE.lat[i] = latency;
+    node.probeFailure = failure;
+    node.probeVersion = version;
+  }
+  if (inspectedNodeKey === nodeViewKey(node) && srElement('node-dialog').open)
+    srElement('detail-latency').textContent = probeDetailText(i);
+  return latest ? 'latest' : 'path';
+}
 function testNode(i) {
   var key = SR_STATE.nodes[i] && SR_STATE.nodes[i].test_id;
   if (!key) { srShowMsg('请刷新节点列表后再测速。', 'err'); return; }
   var pending = SR_STATE.testingNodes || (SR_STATE.testingNodes = new Set());
   if (pending.has(key)) return;
   pending.add(key);
+  var order = nextProbeOrder();
   renderNodes();
   // Both the selected row and the returned measurement must belong to this node.
   function finish(d) {
@@ -2184,9 +2239,7 @@ function testNode(i) {
       srShowMsg(d && d.msg || '节点列表已变化，请刷新后重新测速。', 'err');
       return;
     }
-    SR_STATE.lat[i] = d.ok && d.latency >= 0 ? d.latency : -1;
-    SR_STATE.nodes[i].probeFailure = d.failure;
-    saveSpeedTests();
+    if (recordProbe(i, d.ok && d.latency >= 0 ? d.latency : -1, d.failure, d.started_at_us, order, d.path)) saveSpeedTests();
     renderNodes();
     renderChrome();
   }
@@ -2194,52 +2247,65 @@ function testNode(i) {
 }
 var speedTestPollPending = false;
 var speedTestPollTimer = null;
+var speedTestGeneration = 0;
 function applySpeedTestJob(job) {
-  var indices = Object.create(null);
+  var indices = Object.create(null), changed = false, redraw = false, batch = SR_STATE.probeBatch;
+  var order = batch && (!job.request_id || job.request_id === batch.id) ? batch.order : 0;
   SR_STATE.nodes.forEach(function (node, i) { indices[nodeViewKey(node)] = i; });
   (job.results || []).forEach(function (result) {
     var index = indices[result.key];
-    if (index != null) {
-      SR_STATE.lat[index] = result.latency;
-      SR_STATE.nodes[index].probeFailure = result.failure;
-    }
+    if (index == null) return;
+    var update = recordProbe(index, result.latency, result.failure, job.started_at_us, order, result.path);
+    if (update) changed = true;
+    if (update === 'latest') redraw = true;
   });
   SR_STATE.testingAll = job.state === 'running';
   var btn = srElement('test-all-btn');
   btn.disabled = SR_STATE.testingAll;
   btn.textContent = SR_STATE.testingAll ? '正在测速 ' + job.completed + '/' + job.total : '快速测速';
-  // Once per poll, rather than rebuilding and saving the list for every node.
-  saveSpeedTests();
-  renderNodes();
-  renderChrome();
+  if (changed) saveSpeedTests();
+  if (redraw) {
+    renderNodes();
+    renderChrome();
+  }
   if (job.state === 'interrupted') srShowMsg('后台测速已中断，已完成的结果已保留，请重新测速。', 'err');
 }
 function pollSpeedTestJob() {
   if (speedTestPollPending) return;
   if (speedTestPollTimer) { clearTimeout(speedTestPollTimer); speedTestPollTimer = null; }
   speedTestPollPending = true;
+  var generation = speedTestGeneration;
   srApi('speedtest_job', {}, function (data) {
+    if (generation !== speedTestGeneration) return;
     speedTestPollPending = false;
     if (!data.ok || !data.job) return;
     applySpeedTestJob(data.job);
     if (data.job.state === 'running') speedTestPollTimer = setTimeout(pollSpeedTestJob, 1000);
   }, function () {
+    if (generation !== speedTestGeneration) return;
     speedTestPollPending = false;
     speedTestPollTimer = setTimeout(pollSpeedTestJob, 2000);
   });
 }
 function testAllNodes(mode) {
   if (SR_STATE.testingAll || !SR_STATE.nodes.length) return;
+  // An outstanding page-load poll may still describe the preceding job.
+  speedTestGeneration++;
+  speedTestPollPending = false;
+  if (speedTestPollTimer) { clearTimeout(speedTestPollTimer); speedTestPollTimer = null; }
+  var request = {id: newRequestId(), order: nextProbeOrder()};
+  SR_STATE.probeBatch = request;
+  saveSpeedTests();
   SR_STATE.testingAll = true;
   var btn = srElement('test-all-btn');
   btn.disabled = true; btn.textContent = '正在启动测速…';
-  srApi('speedtest_start', {mode: mode || 'tcp', request_id: newRequestId()}, function (data) {
+  srApi('speedtest_start', {mode: mode || 'tcp', request_id: request.id}, function (data) {
     if (!data.ok || !data.job) {
       SR_STATE.testingAll = false; btn.disabled = false; btn.textContent = '快速测速';
       srShowMsg(data.msg || '无法启动测速', 'err'); return;
     }
     applySpeedTestJob(data.job);
-    pollSpeedTestJob();
+    if (data.job.state === 'running') pollSpeedTestJob();
   }, function () {
     // The start response may be lost after the worker launched. Reattach first.
     pollSpeedTestJob();

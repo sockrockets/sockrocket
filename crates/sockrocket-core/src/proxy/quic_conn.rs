@@ -41,25 +41,31 @@ pub(super) fn client_endpoint_with_config(
 /// Hard budget for a single connection-setup attempt inside the single-flight
 /// critical section (QUIC handshake + protocol auth + bootstrap DNS).
 const CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+struct RecentFailure {
+    retry_at: tokio::time::Instant,
+    error: Arc<dyn std::error::Error + Send + Sync>,
+}
 
 /// Single-flight cache for an expensive-to-create, cloneable value (typically
 /// a QUIC connection tuple).
 ///
 /// Concurrent `get_or_connect` calls race on the fast path read; the first to
 /// miss takes an exclusive lock, re-checks under the lock, and only then runs
-/// the (potentially slow) `connect` closure. Every loser either observes the
-/// winner's value or — while still holding the lock — runs `connect` itself,
-/// so at most one extra redundant connection is ever created, never N.
+/// the (potentially slow) `connect` closure. Queued callers share failures too.
+/// Cancelling a dial drops the guard without publishing a failure, so a waiter
+/// can take over immediately even if its predecessor had a shorter deadline.
 pub(crate) struct SingleFlight<V> {
     state: tokio::sync::RwLock<Option<V>>,
-    lock: tokio::sync::Mutex<()>,
+    dial: tokio::sync::Mutex<Option<RecentFailure>>,
 }
 
 impl<V: Clone> SingleFlight<V> {
     pub(super) fn new() -> Self {
         Self {
             state: tokio::sync::RwLock::new(None),
-            lock: tokio::sync::Mutex::new(()),
+            dial: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -84,25 +90,39 @@ impl<V: Clone> SingleFlight<V> {
         }
         // Serialize slow-path creation: concurrent callers that all missed the
         // fast path must not each open their own connection.
-        let _guard = self.lock.lock().await;
+        let queued_at = tokio::time::Instant::now();
+        let mut failure = self.dial.lock().await;
         if let Some(v) = self.get_existing(&is_live).await {
             return Ok(v);
         }
-        // Hard bound on connection setup while the single-flight lock is held:
-        // a hung handshake (dead network path, unresponsive peer) must not
-        // wedge every future caller of this node behind the mutex. On timeout
-        // nothing is cached, so the next caller retries from scratch.
-        let new_value = tokio::time::timeout(CONNECT_BUDGET, connect())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("connection setup hung beyond {CONNECT_BUDGET:?} budget")
-            })??;
-        let mut guard = self.state.write().await;
-        if let Some(existing) = guard.as_ref().filter(|v| is_live(v)) {
-            return Ok(existing.clone());
+        if let Some(previous) = failure.as_ref()
+            && queued_at < previous.retry_at
+        {
+            return Err(previous.error.clone().into());
         }
-        *guard = Some(new_value.clone());
-        Ok(new_value)
+        *failure = None;
+        let result = tokio::time::timeout(CONNECT_BUDGET, connect())
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "connection setup hung beyond {CONNECT_BUDGET:?} budget"
+                ))
+            });
+        match result {
+            Ok(value) => {
+                *self.state.write().await = Some(value.clone());
+                Ok(value)
+            }
+            Err(error) => {
+                let error: Arc<dyn std::error::Error + Send + Sync> =
+                    error.into_boxed_dyn_error().into();
+                *failure = Some(RecentFailure {
+                    retry_at: tokio::time::Instant::now() + FAILURE_BACKOFF,
+                    error: error.clone(),
+                });
+                Err(error.into())
+            }
+        }
     }
 }
 
@@ -224,25 +244,15 @@ pub(crate) fn prefer_socket_addrs(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr>
 
 /// Resolve server hostname to `SocketAddr` candidates, preferring IPv4 first.
 ///
-/// Uses the process-wide server-address cache (`transport::resolve_server_ips`)
-/// to avoid a fresh DNS lookup on every (re)connection; falls back to a direct
-/// `lookup_host` on any cache/lookup failure.
+/// Apply the same bootstrap policy as TCP probes. Only the endpoint resolver
+/// can decide whether a failed query may fall back to the system resolver.
 pub async fn resolve_server_addrs(server: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    if let Some(ips) = super::transport::resolve_server_ips(server).await {
-        return Ok(prefer_socket_addrs(
-            ips.into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect(),
-        ));
-    }
-    use tokio::net::lookup_host;
-    let addr = super::transport::format_host_port(server, port);
-    let addrs: Vec<_> = lookup_host(addr).await?.collect();
-    let addrs = prefer_socket_addrs(addrs);
-    if addrs.is_empty() {
-        anyhow::bail!("Failed to resolve {}", server);
-    }
-    Ok(addrs)
+    let ips = super::transport::resolve_proxy_endpoint_ips(server).await?;
+    Ok(prefer_socket_addrs(
+        ips.into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect(),
+    ))
 }
 
 /// A pin identifies the leaf certificate, never any CA in its chain. TLS
@@ -389,6 +399,71 @@ mod tests {
         assert!(ordered[0].is_ipv4());
         assert!(ordered[1].is_ipv6());
         assert!(ordered[2].is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn quic_endpoint_keeps_ipv4_and_bracketed_ipv6_literals() {
+        for host in ["192.0.2.1", "[2001:db8::1]"] {
+            let expected: SocketAddr = format!("{host}:9443").parse().unwrap();
+            assert_eq!(resolve_server_addrs(host, 9443).await.unwrap(), [expected]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_failed_dials_share_one_result_and_retry_after_backoff() {
+        let cache = Arc::new(SingleFlight::<u8>::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            tasks.spawn(async move {
+                cache
+                    .get_or_connect(
+                        |_| true,
+                        || async {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            anyhow::bail!("synthetic dial failure")
+                        },
+                    )
+                    .await
+            });
+        }
+        for result in tasks.join_all().await {
+            assert_eq!(result.unwrap_err().to_string(), "synthetic dial failure");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            cache
+                .get_or_connect(|_| true, || async { Ok(1) })
+                .await
+                .is_err()
+        );
+        tokio::time::advance(FAILURE_BACKOFF).await;
+        assert_eq!(
+            cache
+                .get_or_connect(|_| true, || async { Ok(2) })
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_dial_releases_waiter_without_backoff() {
+        use std::time::Duration;
+        let cache = SingleFlight::<u8>::new();
+        let (cancelled, waiter) = tokio::join!(
+            biased;
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                cache.get_or_connect(|_| true, std::future::pending),
+            ),
+            cache.get_or_connect(|_| true, || async { Ok(7) })
+        );
+        assert!(cancelled.is_err());
+        assert_eq!(waiter.unwrap(), 7);
     }
 
     #[tokio::test]

@@ -7,6 +7,74 @@ pub(super) fn cache_root() -> PathBuf {
     env::temp_dir().join(format!("sockrocket-status-{scope}"))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SubscriptionMembership {
+    hash: u64,
+    version: String,
+    pub(super) names: Vec<(String, String)>,
+    pub(super) members: Vec<(String, String)>,
+}
+
+/// The CGI and API share a private snapshot. Match the exact configuration
+/// bytes, including same-size edits. Never cache credentials or live counts.
+pub(super) fn subscription_membership() -> Option<SubscriptionMembership> {
+    let content = fs::read_to_string(conf_path()).ok()?;
+    let hash = sockrocket_core::config_content_hash(&content);
+    let root = cache_root();
+    let path = root.join("members-v1.json");
+    let private = storage::private_dir(&root).is_ok();
+    if private
+        && let Ok(bytes) = fs::read(&path)
+        && let Ok(saved) = serde_json::from_slice::<SubscriptionMembership>(&bytes)
+        && saved.hash == hash
+        && saved.version == env!("CARGO_PKG_VERSION")
+    {
+        return Some(saved);
+    }
+    let cfg = sockrocket_core::AppConfig::from_yaml_str(&content).ok()?;
+    let names: Vec<_> = cfg
+        .subscriptions
+        .iter()
+        .map(|sub| {
+            (
+                sockrocket_core::subscription_public_id(&sub.url),
+                sockrocket_core::public_traffic_label(&sub.name, "订阅"),
+            )
+        })
+        .collect();
+    let owners: std::collections::HashMap<_, _> = cfg
+        .subscriptions
+        .iter()
+        .zip(&names)
+        .map(|(sub, (id, _))| (sub.url.as_str(), id))
+        .collect();
+    let members = cfg
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let url = node
+                .extra
+                .get(sockrocket_core::SUB_URL_EXTRA_KEY)
+                .filter(|url| !url.is_empty())?;
+            let id = *owners.get(url.as_str())?;
+            Some((
+                sockrocket_core::node_public_id(&sockrocket_core::node_fingerprint(node)),
+                id.clone(),
+            ))
+        })
+        .collect();
+    let saved = SubscriptionMembership {
+        hash,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        names,
+        members,
+    };
+    if private && let Ok(json) = serde_json::to_string(&saved) {
+        let _ = sockrocket_core::config::storage::atomic_write_private(&path, &json, false);
+    }
+    Some(saved)
+}
+
 fn saved_settings(content: &str, hash: u64, pid: &str, scope: Option<&str>) -> J {
     let rules = !matches!(scope, Some("none" | "network"));
     let network = !matches!(scope, Some("none" | "rules"));

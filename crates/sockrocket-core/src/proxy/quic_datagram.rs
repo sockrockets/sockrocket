@@ -2,14 +2,17 @@
 use super::datagram::{BoxDatagram, Datagram, DatagramFuture};
 use anyhow::{Result, bail, ensure};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::Instant,
+};
 #[derive(Clone, Copy)]
 pub(super) enum Protocol {
     Hysteria2,
@@ -43,9 +46,7 @@ impl Channel {
                 dropped: 0,
                 packet_drops: 0,
                 byte_drops: 0,
-                assembly: Reassembler {
-                    pending: HashMap::new(),
-                },
+                assembly: Reassembler::default(),
             },
             rx,
         )
@@ -176,10 +177,12 @@ impl Hub {
         port: u16,
         guard: impl Send + Sync + 'static,
     ) -> Result<BoxDatagram> {
-        ensure!(
-            self.reliable || self.connection.max_datagram_size().is_some(),
-            "Server did not enable QUIC datagrams"
-        );
+        if !self.reliable && self.connection.max_datagram_size().is_none() {
+            return Err(super::connector::UdpUnsupported::new(
+                "Server did not enable QUIC datagrams",
+            )
+            .into());
+        }
         let address = address(self.protocol, host, port)?;
         let (channel, rx) = Channel::new();
         let mut sessions = self.sessions.lock().unwrap();
@@ -246,43 +249,113 @@ impl<G> Drop for Session<G> {
     }
 }
 struct Assembly {
+    packet: u16,
     created: Instant,
-    total: u8,
     bytes: usize,
+    received: u8,
     parts: Vec<Option<Vec<u8>>>,
 }
+// Keep the former two maximum-sized messages' payload budget. Small messages
+// may interleave more deeply, with fragment slots charged to the same budget.
+const REASSEMBLY_BYTES: usize = 128 * 1024;
+const REASSEMBLY_PACKETS: usize = 16;
+const REASSEMBLY_TTL: Duration = Duration::from_secs(5);
+#[derive(Default)]
 struct Reassembler {
-    pending: HashMap<u16, Assembly>,
+    pending: VecDeque<Assembly>,
+    used: usize,
+    timeouts: u64,
+    evictions: u64,
 }
 impl Reassembler {
+    fn remove(&mut self, index: usize) -> Assembly {
+        let item = self.pending.remove(index).unwrap();
+        self.used -= item.bytes + std::mem::size_of_val(item.parts.as_slice());
+        item
+    }
+    fn discard(&mut self, index: usize, expired: bool) {
+        self.remove(index);
+        let (counter, reason) = if expired {
+            (&mut self.timeouts, "timeout")
+        } else {
+            (&mut self.evictions, "capacity")
+        };
+        *counter = counter.saturating_add(1);
+        if counter.is_power_of_two() {
+            tracing::warn!(
+                drop_reason = reason,
+                reassembly_timeouts = self.timeouts,
+                reassembly_evictions = self.evictions,
+                pending_packets = self.pending.len(),
+                pending_bytes = self.used,
+                "QUIC UDP incomplete packet discarded"
+            );
+        }
+    }
     fn assemble(&mut self, fragment: Fragment<'_>) -> Result<Option<Vec<u8>>> {
-        self.pending
-            .retain(|_, value| value.created.elapsed() < Duration::from_secs(5));
+        while self
+            .pending
+            .front()
+            .is_some_and(|a| a.created.elapsed() >= REASSEMBLY_TTL)
+        {
+            self.discard(0, true);
+        }
         if fragment.total == 1 {
             return Ok(Some(fragment.data.to_vec()));
         }
-        if self.pending.len() >= 2 && !self.pending.contains_key(&fragment.packet) {
-            self.pending.clear();
-        }
-        let item = self
+        let slot = fragment.index as usize;
+        let mut index = self
             .pending
-            .entry(fragment.packet)
-            .or_insert_with(|| Assembly {
+            .iter()
+            .position(|a| a.packet == fragment.packet);
+        let mut needed = fragment.data.len();
+        if let Some(i) = index {
+            let item = &self.pending[i];
+            ensure!(
+                item.parts.len() == fragment.total as usize,
+                "UDP fragment count changed"
+            );
+            if item.parts[slot].is_some() {
+                return Ok(None);
+            }
+            ensure!(item.bytes + needed <= 65535, "Oversized UDP fragments");
+            if item.received + 1 == fragment.total {
+                // Copy the last fragment directly into the output, without
+                // charging it to the incomplete queue or evicting a neighbour.
+                let item = self.remove(i);
+                let mut packet = Vec::with_capacity(item.bytes + needed);
+                for part in item.parts {
+                    packet.extend_from_slice(part.as_deref().unwrap_or(fragment.data));
+                }
+                return Ok(Some(packet));
+            }
+        } else {
+            needed += fragment.total as usize * std::mem::size_of::<Option<Vec<u8>>>();
+        }
+        // Reserve before allocating. A valid assembly always fits by itself.
+        while (index.is_none() && self.pending.len() >= REASSEMBLY_PACKETS)
+            || self.used + needed > REASSEMBLY_BYTES
+        {
+            let victim = usize::from(index == Some(0));
+            self.discard(victim, false);
+            index = index.map(|i| i.saturating_sub(1));
+        }
+        let item = if let Some(i) = index {
+            &mut self.pending[i]
+        } else {
+            self.pending.push_back(Assembly {
+                packet: fragment.packet,
                 created: Instant::now(),
-                total: fragment.total,
                 bytes: 0,
+                received: 0,
                 parts: vec![None; fragment.total as usize],
             });
-        ensure!(item.total == fragment.total, "UDP fragment count changed");
-        if item.parts[fragment.index as usize].is_none() {
-            item.bytes += fragment.data.len();
-            ensure!(item.bytes <= 65535, "Oversized UDP fragments");
-            item.parts[fragment.index as usize] = Some(fragment.data.to_vec());
-        }
-        if item.parts.iter().all(Option::is_some) {
-            let item = self.pending.remove(&fragment.packet).unwrap();
-            return Ok(Some(item.parts.into_iter().flatten().flatten().collect()));
-        }
+            self.pending.back_mut().unwrap()
+        };
+        item.bytes += fragment.data.len();
+        item.parts[slot] = Some(fragment.data.to_vec());
+        item.received += 1;
+        self.used += needed;
         Ok(None)
     }
 }
@@ -686,9 +759,7 @@ mod tests {
     }
     #[test]
     fn fragments_reassemble_out_of_order_and_ignore_duplicates() {
-        let mut receiver = Reassembler {
-            pending: HashMap::new(),
-        };
+        let mut receiver = Reassembler::default();
         let fragment = |index, data| Fragment {
             session: 1,
             packet: 9,
@@ -717,6 +788,121 @@ mod tests {
         );
         assert!(receiver.pending.is_empty());
     }
+    #[test]
+    fn three_interleaved_packets_reassemble_even_when_the_second_fragments_arrive_first() {
+        let mut receiver = Reassembler::default();
+        for index in [1, 0] {
+            for packet in 1..=3 {
+                let result = receiver
+                    .assemble(Fragment {
+                        session: 1,
+                        packet,
+                        index,
+                        total: 2,
+                        data: &[packet as u8, index],
+                    })
+                    .unwrap();
+                if index == 1 {
+                    assert!(result.is_none());
+                } else {
+                    assert_eq!(result.unwrap(), [packet as u8, 0, packet as u8, 1]);
+                }
+            }
+        }
+        assert!(receiver.pending.is_empty());
+    }
+
+    #[test]
+    fn reassembly_evicts_only_the_oldest_packet_under_byte_or_count_pressure() {
+        for (size, limit) in [(1, REASSEMBLY_PACKETS), (60_000, 2)] {
+            let mut receiver = Reassembler::default();
+            let data = vec![1; size];
+            for packet in 0..=limit {
+                receiver
+                    .assemble(Fragment {
+                        session: 1,
+                        packet: packet as u16,
+                        index: 0,
+                        total: 2,
+                        data: &data,
+                    })
+                    .unwrap();
+            }
+            assert_eq!(receiver.evictions, 1);
+            assert_eq!(receiver.timeouts, 0);
+            assert!(receiver.used <= REASSEMBLY_BYTES);
+            assert_eq!(receiver.pending.len(), limit);
+            assert_eq!(receiver.pending[0].packet, 1);
+            let complete = receiver
+                .assemble(Fragment {
+                    session: 1,
+                    packet: 1,
+                    index: 1,
+                    total: 2,
+                    data: &[2],
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(complete.len(), size + 1);
+            assert_eq!(complete[size], 2);
+        }
+    }
+
+    #[test]
+    fn reassembly_reserves_credit_without_evicting_the_packet_in_progress() {
+        for active in [1, 2] {
+            let mut receiver = Reassembler::default();
+            let mut push = |packet, index, size| {
+                receiver
+                    .assemble(Fragment {
+                        session: 1,
+                        packet,
+                        index,
+                        total: 3,
+                        data: &vec![index; size],
+                    })
+                    .unwrap()
+            };
+            for packet in 1..=3 {
+                assert!(push(packet, 0, 40000).is_none());
+            }
+            assert!(push(active, 1, 20000).is_none());
+            let full = push(active, 2, 1).unwrap();
+            assert_eq!(full.len(), 60001);
+            assert_eq!(&full[59999..], &[1, 2]);
+            assert_eq!(receiver.evictions, 1);
+            assert_eq!(receiver.pending.len(), 1);
+            assert_eq!(receiver.pending[0].packet, 3);
+            assert_eq!(
+                receiver.used,
+                40000 + std::mem::size_of_val(receiver.pending[0].parts.as_slice())
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_assembly_releases_credit_without_dropping_fresh_packets() {
+        let (mut channel, _rx) = Channel::new();
+        let receiver = &mut channel.assembly;
+        let fragment = |packet, index| Fragment {
+            session: 1,
+            packet,
+            index,
+            total: 2,
+            data: b"x",
+        };
+        assert!(receiver.assemble(fragment(1, 0)).unwrap().is_none());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(receiver.assemble(fragment(2, 0)).unwrap().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(receiver.assemble(fragment(2, 1)).unwrap().unwrap(), b"xx");
+        assert_eq!(receiver.timeouts, 1);
+        assert_eq!(receiver.evictions, 0);
+        assert_eq!(receiver.used, 0);
+        assert!(receiver.assemble(fragment(1, 1)).unwrap().is_none());
+        assert_eq!(channel.dropped, 0);
+    }
+
     #[test]
     fn invalid_fragment_indices_and_sizes_are_rejected() {
         for protocol in [Protocol::Hysteria2, Protocol::Tuic] {

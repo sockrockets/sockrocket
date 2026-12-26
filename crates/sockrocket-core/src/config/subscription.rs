@@ -49,7 +49,7 @@ pub async fn fetch_subscription(sub: &Subscription) -> Result<Vec<Node>> {
     fetch_subscription_with(sub, None).await
 }
 
-/// Race direct and local SOCKS downloads when a proxy is available.
+/// Try direct first, then race a slow direct download against the local SOCKS route.
 /// `socks` is `127.0.0.1:<socks_port>` while the daemon is up.
 pub async fn fetch_subscription_with(
     sub: &Subscription,
@@ -123,49 +123,141 @@ pub async fn fetch_subscription_report_with(
 const DIRECT_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const PROXY_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const SUB_FETCH_CONCURRENCY_PER_ROUTE: usize = 3;
-// Four attempts per user agent and worker, all within one download deadline.
+const PROXY_START_DELAY: Duration = Duration::from_millis(350);
+// One request per route at a time, with one total deadline across both routes and UAs.
 const SUB_FETCH_RETRIES: usize = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyErrorKind {
     Transport,
-    Http,
+    Transient,
+    RateLimited(Duration),
     Representation,
     Permanent,
 }
 
 #[derive(Debug)]
-struct BodyError {
+pub(super) struct BodyError {
     kind: BodyErrorKind,
-    error: anyhow::Error,
+    pub(super) error: anyhow::Error,
 }
 
-/// Run three workers per route (at most six), each with bounded retries.
-///
-/// A route succeeds only after parsing usable nodes, so a fast HTTP 200
-/// block page cannot beat a valid subscription from the other route.
-/// The losing future is dropped, cancelling its request and retry timer.
+impl BodyError {
+    pub(super) fn allows_fallback(&self) -> bool {
+        !matches!(
+            self.kind,
+            BodyErrorKind::Permanent | BodyErrorKind::RateLimited(_)
+        )
+    }
+}
+
+impl From<anyhow::Error> for BodyError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            kind: BodyErrorKind::Transport,
+            error,
+        }
+    }
+}
+
+fn retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // An overflowing number is still a delay beyond this operation's budget.
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .map(|date| date.duration_since(now).unwrap_or_default())
+}
+
+/// Neither downloader sends a Range request. A partial body can still contain
+/// complete, parseable entries, silently replacing a much larger saved list.
+pub(super) fn check_download_response(
+    response: &reqwest::Response,
+    label: &str,
+) -> Result<(), BodyError> {
+    let status = response.status();
+    if status.is_success() {
+        if status == reqwest::StatusCode::PARTIAL_CONTENT
+            || response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE)
+        {
+            return Err(BodyError {
+                kind: BodyErrorKind::Permanent,
+                error: anyhow::anyhow!("{label} HTTP {status} (partial content)"),
+            });
+        }
+        return Ok(());
+    }
+    let kind = match status.as_u16() {
+        403 | 406 | 415 => BodyErrorKind::Representation,
+        429 => {
+            let delay = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| retry_after(v, std::time::SystemTime::now()))
+                .unwrap_or_default();
+            BodyErrorKind::RateLimited(delay)
+        }
+        408 | 425 | 500 | 502 | 503 | 504 => BodyErrorKind::Transient,
+        _ => BodyErrorKind::Permanent,
+    };
+    Err(BodyError {
+        kind,
+        error: anyhow::anyhow!("{label} HTTP {status}"),
+    })
+}
+
+/// Share an origin's cooldown across direct and SOCKS requests, including
+/// any user-agent fallback. Never start a new route in response to a 429.
+#[derive(Default)]
+struct Cooldown(std::sync::Mutex<Option<tokio::time::Instant>>);
+
+impl Cooldown {
+    fn until(&self) -> Option<tokio::time::Instant> {
+        *self.0.lock().unwrap()
+    }
+
+    fn defer(&self, delay: Duration) {
+        let next =
+            tokio::time::Instant::now() + delay.min(Duration::from_secs(SUB_FETCH_TIMEOUT_SECS));
+        let mut until = self.0.lock().unwrap();
+        *until = Some(until.map_or(next, |previous| previous.max(next)));
+    }
+
+    async fn wait(&self) {
+        while let Some(until) = self.until().filter(|t| *t > tokio::time::Instant::now()) {
+            tokio::time::sleep_until(until).await;
+        }
+    }
+}
+
+/// A route succeeds only after parsing usable nodes. Dropping the losing
+/// future cancels both its request and any pending retry timer.
 async fn download_subscription(
     sub: &Subscription,
     socks: Option<SocketAddr>,
 ) -> Result<(String, Vec<Node>)> {
     fetch_before_deadline(async {
-        let direct = subscription_client(None, socks.is_some()).map_err(|error| BodyError {
-            kind: BodyErrorKind::Permanent,
-            error,
-        })?;
-        let direct = fetch_subscription_route(&direct, sub);
+        let cooldown = Cooldown::default();
+        let direct = subscription_client(None, socks.is_some())?;
+        let direct = fetch_subscription_route(&direct, sub, &cooldown);
         let Some(socks) = socks else {
             return direct.await;
         };
         let proxy = async {
-            let proxy = subscription_client(Some(socks), true).map_err(|error| BodyError {
-                kind: BodyErrorKind::Permanent,
-                error,
-            })?;
-            fetch_subscription_route(&proxy, sub).await
+            if cooldown.until().is_some() {
+                return Err(BodyError {
+                    kind: BodyErrorKind::RateLimited(Duration::ZERO),
+                    error: anyhow::anyhow!("Subscription returned HTTP 429"),
+                });
+            }
+            let proxy = subscription_client(Some(socks), true)?;
+            fetch_subscription_route(&proxy, sub, &cooldown).await
         };
         first_successful_route(direct, proxy).await
     })
@@ -176,6 +268,7 @@ async fn download_subscription(
 async fn fetch_subscription_route(
     client: &reqwest::Client,
     sub: &Subscription,
+    cooldown: &Cooldown,
 ) -> Result<(String, Vec<Node>), BodyError> {
     // Some providers serve different node or DNS settings for the same Clash URL.
     let clash = sub.format == "clash"
@@ -184,55 +277,21 @@ async fn fetch_subscription_route(
                 url.query_pairs()
                     .any(|(key, value)| key == "clash" && value == "1")
             }));
-    let workers = std::array::from_fn(|_| async {
-        let fetch = |clash| fetch_valid_subscription(client, sub, clash);
-        match retry_subscription_route(|| fetch(clash)).await {
-            Err(error) if clash && error.kind == BodyErrorKind::Representation => {
-                retry_subscription_route(|| fetch(false))
-                    .await
-                    .map_err(|_| error)
-            }
-            result => result,
+    let fetch = |clash| fetch_valid_subscription(client, sub, clash);
+    match retry_subscription_route(cooldown, || fetch(clash)).await {
+        Err(error) if clash && error.kind == BodyErrorKind::Representation => {
+            retry_subscription_route(cooldown, || fetch(false))
+                .await
+                .map_err(|fallback| {
+                    if fallback.allows_fallback() {
+                        error
+                    } else {
+                        fallback
+                    }
+                })
         }
-    });
-    first_successful_workers(workers).await
-}
-
-async fn first_successful_workers<T, F>(
-    workers: [F; SUB_FETCH_CONCURRENCY_PER_ROUTE],
-) -> Result<T, BodyError>
-where
-    F: Future<Output = Result<T, BodyError>>,
-{
-    // Own the futures rather than spawning detached tasks: success or the
-    // shared deadline immediately drops every losing request/retry timer.
-    let mut workers = workers.map(|worker| Some(Box::pin(worker)));
-    let mut failure = None;
-    std::future::poll_fn(|cx| {
-        use std::task::Poll;
-        for worker in &mut workers {
-            let Some(pending) = worker.as_mut() else {
-                continue;
-            };
-            match pending.as_mut().poll(cx) {
-                Poll::Ready(Ok(value)) => return Poll::Ready(Ok(value)),
-                Poll::Ready(Err(error)) => {
-                    *worker = None;
-                    failure = Some(match failure.take() {
-                        Some(previous) => preferred_route_error(previous, error),
-                        None => error,
-                    });
-                }
-                Poll::Pending => {}
-            }
-        }
-        if workers.iter().all(Option::is_none) {
-            Poll::Ready(Err(failure.take().expect("three workers returned errors")))
-        } else {
-            Poll::Pending
-        }
-    })
-    .await
+        result => result,
+    }
 }
 
 async fn fetch_before_deadline<T>(
@@ -250,21 +309,35 @@ async fn fetch_before_deadline<T>(
         })
 }
 
-async fn retry_subscription_route<T, F, A>(mut attempt: F) -> Result<T, BodyError>
+async fn retry_subscription_route<T, F, A>(
+    cooldown: &Cooldown,
+    mut attempt: F,
+) -> Result<T, BodyError>
 where
     F: FnMut() -> A,
     A: Future<Output = Result<T, BodyError>>,
 {
     for retry in 0..=SUB_FETCH_RETRIES {
-        match attempt().await {
-            Err(error)
-                if matches!(error.kind, BodyErrorKind::Transport | BodyErrorKind::Http)
-                    && retry < SUB_FETCH_RETRIES =>
-            {
-                tokio::time::sleep(RETRY_BACKOFF * (1 << retry)).await;
+        cooldown.wait().await;
+        let error = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let backoff = RETRY_BACKOFF * (1 << retry);
+        match error.kind {
+            BodyErrorKind::RateLimited(delay) => {
+                cooldown.defer(delay.max(backoff));
+                if delay >= Duration::from_secs(SUB_FETCH_TIMEOUT_SECS) {
+                    return Err(error);
+                }
             }
-            result => return result,
+            BodyErrorKind::Transport | BodyErrorKind::Transient => {}
+            _ => return Err(error),
         }
+        if retry == SUB_FETCH_RETRIES {
+            return Err(error);
+        }
+        tokio::time::sleep(backoff).await;
     }
     unreachable!("the final attempt always returns")
 }
@@ -275,20 +348,24 @@ where
     P: Future<Output = Result<T, BodyError>>,
 {
     tokio::pin!(direct, proxy);
+    // Fast successes and definitive failures never poll the standby route.
+    // If direct failed early with a route-specific error, skip the delay.
+    tokio::select! {
+        biased;
+        result = &mut direct => return match result {
+            Err(error) if error.allows_fallback() => proxy.await.map_err(|other| preferred_route_error(error, other)),
+            result => result,
+        },
+        _ = tokio::time::sleep(PROXY_START_DELAY) => {}
+    }
     tokio::select! {
         result = &mut direct => match result {
             Ok(value) => Ok(value),
-            Err(direct_error) => match proxy.await {
-                Ok(value) => Ok(value),
-                Err(proxy_error) => Err(preferred_route_error(direct_error, proxy_error)),
-            },
+            Err(error) => proxy.await.map_err(|other| preferred_route_error(error, other)),
         },
         result = &mut proxy => match result {
             Ok(value) => Ok(value),
-            Err(proxy_error) => match direct.await {
-                Ok(value) => Ok(value),
-                Err(direct_error) => Err(preferred_route_error(direct_error, proxy_error)),
-            },
+            Err(error) => direct.await.map_err(|other| preferred_route_error(other, error)),
         }
     }
 }
@@ -370,17 +447,7 @@ async fn fetch_body(client: &reqwest::Client, url: &str, clash: bool) -> Result<
             });
         }
     };
-    let status = response.status();
-    if !status.is_success() {
-        return Err(BodyError {
-            kind: if clash && matches!(status.as_u16(), 403 | 406 | 415) {
-                BodyErrorKind::Representation
-            } else {
-                BodyErrorKind::Http
-            },
-            error: anyhow::anyhow!("Subscription returned HTTP {status}"),
-        });
-    }
+    check_download_response(&response, "Subscription returned")?;
     if response
         .content_length()
         .is_some_and(|length| length > MAX_SUBSCRIPTION_BYTES as u64)
@@ -797,7 +864,7 @@ mod tests {
             let result = first_successful_route(
                 async {
                     tokio::time::sleep(delay).await;
-                    Err(route_error(BodyErrorKind::Http, "HTTP 403"))
+                    Err(route_error(BodyErrorKind::Representation, "HTTP 403"))
                 },
                 async {
                     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -830,13 +897,13 @@ mod tests {
             let error = first_successful_route::<(), _, _>(
                 async {
                     if !direct_first {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(Duration::from_millis(600)).await;
                     }
-                    Err(route_error(BodyErrorKind::Http, "HTTP 403"))
+                    Err(route_error(BodyErrorKind::Representation, "HTTP 403"))
                 },
                 async {
                     if direct_first {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(Duration::from_millis(600)).await;
                     }
                     Err(route_error(BodyErrorKind::Transport, "proxy unavailable"))
                 },
@@ -851,13 +918,13 @@ mod tests {
     async fn a_route_can_succeed_after_exactly_three_retries() {
         let attempts = std::cell::Cell::new(0);
         let started = tokio::time::Instant::now();
-        let result = retry_subscription_route(|| {
+        let result = retry_subscription_route(&Cooldown::default(), || {
             let count = attempts.get() + 1;
             attempts.set(count);
             std::future::ready(if count == 4 {
                 Ok("fourth attempt")
             } else {
-                Err(route_error(BodyErrorKind::Http, "HTTP 503"))
+                Err(route_error(BodyErrorKind::Transient, "HTTP 503"))
             })
         })
         .await
@@ -869,9 +936,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_routes_stop_after_the_initial_attempt_and_three_retries() {
-        for kind in [BodyErrorKind::Transport, BodyErrorKind::Http] {
+        for kind in [BodyErrorKind::Transport, BodyErrorKind::Transient] {
             let attempts = std::cell::Cell::new(0);
-            let error = retry_subscription_route::<(), _, _>(|| {
+            let error = retry_subscription_route::<(), _, _>(&Cooldown::default(), || {
                 attempts.set(attempts.get() + 1);
                 std::future::ready(Err(route_error(kind, "fixture failure")))
             })
@@ -885,7 +952,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn invalid_content_is_not_downloaded_repeatedly() {
         let attempts = std::cell::Cell::new(0);
-        let error = retry_subscription_route::<(), _, _>(|| {
+        let error = retry_subscription_route::<(), _, _>(&Cooldown::default(), || {
             attempts.set(attempts.get() + 1);
             std::future::ready(Err(route_error(BodyErrorKind::Permanent, "size limit")))
         })
@@ -899,12 +966,12 @@ mod tests {
     async fn success_cancels_the_other_routes_pending_retries() {
         let attempts = std::cell::Cell::new(0);
         let result = first_successful_route(
-            retry_subscription_route(|| {
+            retry_subscription_route(&Cooldown::default(), || {
                 attempts.set(attempts.get() + 1);
-                std::future::ready(Err(route_error(BodyErrorKind::Http, "HTTP 403")))
+                std::future::ready(Err(route_error(BodyErrorKind::Transient, "HTTP 503")))
             }),
             async {
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 Ok("proxy")
             },
         )
@@ -947,65 +1014,124 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn three_workers_start_together_and_any_one_can_cancel_the_others() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Dropped(Arc<AtomicUsize>);
-        impl Drop for Dropped {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        for winner in 0..3 {
-            let started = Arc::new(AtomicUsize::new(0));
-            let dropped = Arc::new(AtomicUsize::new(0));
-            let workers = std::array::from_fn(|index| {
-                let started = started.clone();
-                let guard = Dropped(dropped.clone());
-                async move {
-                    let _guard = guard;
-                    started.fetch_add(1, Ordering::SeqCst);
-                    if index == winner {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                        Ok(index)
-                    } else {
-                        std::future::pending::<Result<usize, BodyError>>().await
-                    }
-                }
-            });
-            assert_eq!(first_successful_workers(workers).await.unwrap(), winner);
-            assert_eq!(started.load(Ordering::SeqCst), 3);
-            assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    async fn fast_direct_completion_does_not_start_socks() {
+        for outcome in [
+            Ok(1),
+            Err(route_error(BodyErrorKind::Permanent, "HTTP 401")),
+        ] {
+            let success = outcome.is_ok();
+            let result = first_successful_route(
+                async {
+                    tokio::time::sleep(PROXY_START_DELAY / 2).await;
+                    outcome
+                },
+                async { panic!("unexpected duplicate download") },
+            )
+            .await;
+            assert_eq!(result.is_ok(), success);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn three_failed_workers_have_a_total_budget_of_twelve_attempts() {
-        let attempts = std::cell::Cell::new(0);
-        let workers = std::array::from_fn(|_| {
-            retry_subscription_route(|| {
-                attempts.set(attempts.get() + 1);
-                std::future::ready(Err::<(), _>(route_error(BodyErrorKind::Http, "HTTP 503")))
+    async fn standby_waits_for_slow_direct_but_skips_delay_after_route_failure() {
+        let started = tokio::time::Instant::now();
+        first_successful_route(std::future::pending(), async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), PROXY_START_DELAY);
+        let started = tokio::time::Instant::now();
+        first_successful_route(
+            async { Err(route_error(BodyErrorKind::Representation, "block page")) },
+            async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn download_status_policy_works_without_network_access() {
+        let classify = |builder: http::response::Builder| {
+            let response = reqwest::Response::from(builder.body("valid entry").unwrap());
+            check_download_response(&response, "fixture").map_err(|e| e.kind)
+        };
+        let response = |status: u16| http::Response::builder().status(status);
+        assert_eq!(classify(response(200)), Ok(()));
+        for code in [206, 400, 401, 404, 410, 422, 501] {
+            assert_eq!(classify(response(code)), Err(BodyErrorKind::Permanent));
+        }
+        assert_eq!(
+            classify(response(200).header("Content-Range", "bytes 0-10/250")),
+            Err(BodyErrorKind::Permanent)
+        );
+        for code in [403, 406, 415] {
+            assert_eq!(classify(response(code)), Err(BodyErrorKind::Representation));
+        }
+        for code in [408, 425, 500, 502, 503, 504] {
+            assert_eq!(classify(response(code)), Err(BodyErrorKind::Transient));
+        }
+        assert_eq!(
+            classify(response(429).header("Retry-After", "12")),
+            Err(BodyErrorKind::RateLimited(Duration::from_secs(12)))
+        );
+    }
+
+    #[test]
+    fn retry_after_accepts_http_dates_and_delta_seconds() {
+        let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let now = httpdate::parse_http_date(date).unwrap();
+        let delay = Duration::from_secs(8);
+        assert_eq!(retry_after(" 8 ", now), Some(delay));
+        assert_eq!(retry_after(date, now - delay), Some(delay));
+        assert_eq!(retry_after(date, now + delay), Some(Duration::ZERO));
+        assert_eq!(retry_after("invalid", now), None);
+        assert_eq!(
+            retry_after("999999999999999999999", now),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_delays_new_requests_on_both_routes() {
+        let cooldown = Cooldown::default();
+        let start = tokio::time::Instant::now();
+        let mut attempts = 0;
+        let direct = retry_subscription_route(&cooldown, || {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(route_error(
+                    BodyErrorKind::RateLimited(Duration::from_secs(4)),
+                    "HTTP 429",
+                )),
+                2 => Err(route_error(
+                    BodyErrorKind::RateLimited(Duration::ZERO),
+                    "HTTP 429",
+                )),
+                _ => Ok(start.elapsed()),
             })
         });
-        let error = first_successful_workers(workers).await.unwrap_err();
-        assert_eq!(error.kind, BodyErrorKind::Http);
-        assert_eq!(attempts.get(), 12);
+        let other = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            retry_subscription_route(&cooldown, || std::future::ready(Ok(start.elapsed()))).await
+        };
+        let (direct, other) = tokio::join!(direct, other);
+        assert_eq!(direct.unwrap(), Duration::from_millis(4400));
+        assert!(other.unwrap() >= Duration::from_secs(4));
     }
 
     #[tokio::test(start_paused = true)]
     async fn concurrent_retries_share_one_total_deadline() {
         let started = tokio::time::Instant::now();
         let attempts = std::cell::Cell::new(0);
+        let cooldown = Cooldown::default();
         let route = || {
-            first_successful_workers(std::array::from_fn(|_| {
-                retry_subscription_route(|| {
-                    attempts.set(attempts.get() + 1);
-                    async {
-                        tokio::time::sleep(Duration::from_secs(12)).await;
-                        Err::<(), _>(route_error(BodyErrorKind::Transport, "timeout"))
-                    }
-                })
-            }))
+            retry_subscription_route(&cooldown, || {
+                attempts.set(attempts.get() + 1);
+                async {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                    Err::<(), _>(route_error(BodyErrorKind::Transport, "timeout"))
+                }
+            })
         };
         let error = fetch_before_deadline(first_successful_route(route(), route()))
             .await

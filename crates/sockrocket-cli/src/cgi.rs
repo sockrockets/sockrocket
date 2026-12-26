@@ -1101,9 +1101,6 @@ fn sub_entry(name: &str, url: &str, format: &str) -> Y {
     Y::Mapping(m)
 }
 
-/// Fetch + parse a subscription URL on a current-thread runtime (CGI / API
-/// handlers are sync). Hard-capped at [`SUB_FETCH_TIMEOUT_SECS`] so the Web UI
-/// never waits forever on a hung airport URL.
 fn local_socks_addr() -> Option<std::net::SocketAddr> {
     let port = load_app_config()
         .ok()
@@ -1113,39 +1110,19 @@ fn local_socks_addr() -> Option<std::net::SocketAddr> {
     Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
 }
 
-fn fetch_sub_nodes(
-    name: &str,
-    url: &str,
-    format: &str,
-) -> Result<sockrocket_core::config::subscription::SubscriptionFetchReport, String> {
-    let sub = sockrocket_core::Subscription {
-        name: name.to_string(),
-        url: url.to_string(),
-        format: format.to_string(),
+// Read only the download inputs. A malformed entry must not discard
+// other subscriptions, and a large rule tree need not stay live during I/O.
+fn subscription_snapshot(entry: &Y) -> sockrocket_core::Subscription {
+    let field = |key: &str| entry.get(key).and_then(Y::as_str).unwrap_or_default();
+    let format = field("format");
+    sockrocket_core::Subscription {
+        name: field("name").to_owned(),
+        url: field("url").to_owned(),
+        format: if format.is_empty() { "auto" } else { format }.to_owned(),
         last_updated: None,
         refresh_interval_hours: 24,
-        refresh_revision: String::new(),
-    };
-    let rt = CgiRuntime::new().map_err(|e| format!("Failed to start fetch runtime: {e}"))?;
-    let timeout = Duration::from_secs(sockrocket_core::SUB_FETCH_TIMEOUT_SECS);
-    rt.block_on(async {
-        match tokio::time::timeout(
-            timeout,
-            sockrocket_core::config::subscription::fetch_subscription_report_with(
-                &sub,
-                local_socks_addr(),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(nodes)) => Ok(nodes),
-            Ok(Err(e)) => Err(format!("{e:#}")),
-            Err(_) => Err(format!(
-                "Timed out after {}s — check the URL or try again",
-                sockrocket_core::SUB_FETCH_TIMEOUT_SECS
-            )),
-        }
-    })
+        refresh_revision: field("refresh_revision").to_owned(),
+    }
 }
 
 /// Write nodes, subscription URLs, and the active index back into config.yaml
@@ -1190,7 +1167,7 @@ fn act_add_sub(post: &J) -> J {
     ) {
         return err_msg("Unsupported subscription format");
     }
-    let (name, revision) = {
+    let (source, socks_port) = {
         // Only the read/modify/commit step needs the configuration lock.
         // Downloading under this lock made every other edit time out.
         let Ok(_transaction) = storage::MutationGuard::acquire() else {
@@ -1225,23 +1202,28 @@ fn act_add_sub(post: &J) -> J {
             name.to_owned()
         };
         let entry = sub_entry(&name, url, format);
-        let revision = entry
-            .get("refresh_revision")
-            .and_then(Y::as_str)
-            .expect("new subscriptions have a refresh revision")
-            .to_owned();
+        let source = subscription_snapshot(&entry);
         seq.push(entry);
         map.insert(ykey("subscriptions"), Y::Sequence(seq));
         if let Err(e) = save_conf(&map) {
             return save_failed(&e);
         }
-        (name, revision)
+        (source, conf_u16(&map, "socks_port", 1080))
     };
 
     // Fetch + parse here (not only on restart) so the Web UI can show a real
     // error instead of "saved but still 0 nodes" after a silent background fail.
     subscription_jobs::progress(0, 1, "fetching");
-    match fetch_sub_nodes(&name, url, format) {
+    let rt = match CgiRuntime::new() {
+        Ok(rt) => rt,
+        Err(e) => return err_msg(format!("Failed to start fetch runtime: {e}")),
+    };
+    let socks = std::net::SocketAddr::from(([127, 0, 0, 1], socks_port));
+    let result = rt.block_on(
+        sockrocket_core::config::subscription::fetch_subscription_report_with(&source, Some(socks)),
+    );
+    drop(rt);
+    match result {
         Ok(report) if report.nodes.is_empty() => json!({
             "ok": false,
             "msg": "Subscription saved, but parsed 0 nodes — check URL / format (try auto, clash, or v2ray)",
@@ -1262,7 +1244,7 @@ fn act_add_sub(post: &J) -> J {
                 vec![(
                     sockrocket_core::config::storage::SubscriptionRefreshSnapshot {
                         url: url.to_string(),
-                        revision,
+                        revision: source.refresh_revision,
                         skipped_entries: report.skipped_entries,
                     },
                     nodes,
@@ -1292,7 +1274,7 @@ fn act_add_sub(post: &J) -> J {
         }
         Err(e) => json!({
             "ok": false,
-            "msg": format!("Subscription saved, but fetch/parse failed: {e}"),
+            "msg": format!("Subscription saved, but fetch/parse failed: {e:#}"),
             "node_count": 0
         }),
     }
@@ -1376,16 +1358,19 @@ fn act_rename_sub(post: &J) -> J {
 }
 
 fn act_update_subs() -> J {
-    let map = {
+    let (subs, socks_port, previous_nodes) = {
         let Ok(_transaction) = storage::MutationGuard::acquire() else {
             return err_msg("Configuration transaction busy; retry shortly");
         };
         let Ok(map) = load_conf() else {
             return err_msg("Config file not found");
         };
-        map
+        let subs = conf_seq(&map, "subscriptions")
+            .iter()
+            .map(subscription_snapshot)
+            .collect::<Vec<_>>();
+        (subs, conf_u16(&map, "socks_port", 1080), node_count(&map))
     };
-    let subs = conf_seq(&map, "subscriptions");
     if subs.is_empty() {
         return err_msg("No subscriptions configured");
     }
@@ -1394,37 +1379,31 @@ fn act_update_subs() -> J {
     let mut errors = Vec::new();
     let mut compatibility_notes = Vec::new();
     let mut skipped_subscriptions = 0usize;
-    for (position, s) in subs.iter().enumerate() {
-        subscription_jobs::progress(position, subs.len(), "fetching");
-        let get = |k: &str| match s.get(k) {
-            Some(Y::String(v)) => v.clone(),
-            _ => String::new(),
-        };
-        let name = get("name");
-        let url = get("url");
-        let format = match get("format") {
-            f if f.is_empty() => "auto".into(),
-            f => f,
-        };
-        if sockrocket_core::config::subscription::validate_subscription_url(&url).is_err() {
-            skipped_subscriptions += 1;
-            errors.push(format!(
-                "第 {} 个订阅地址无效，已跳过并保留已有节点",
-                position + 1
-            ));
-            continue;
-        }
-        match fetch_sub_nodes(&name, &url, &format) {
+    let total_sources = subs.len();
+    let rt = match CgiRuntime::new() {
+        Ok(rt) => rt,
+        Err(e) => return err_msg(format!("Failed to start fetch runtime: {e}")),
+    };
+    let reports = rt.block_on(crate::subscription_batch::fetch(
+        &subs,
+        socks_port,
+        |completed| {
+            subscription_jobs::progress(completed, total_sources, "fetching");
+        },
+    ));
+    drop(rt);
+    for (position, (source, result)) in subs.into_iter().zip(reports).enumerate() {
+        match result {
             Ok(report) if report.nodes.is_empty() => {
                 skipped_subscriptions += 1;
-                errors.push(format!("'{name}': parsed 0 nodes"));
+                errors.push(format!("'{}': parsed 0 nodes", source.name));
             }
             Ok(report) => {
                 compatibility_notes.extend(report.compatibility_notes);
                 refreshed.push((
                     sockrocket_core::config::storage::SubscriptionRefreshSnapshot {
-                        url,
-                        revision: get("refresh_revision"),
+                        url: source.url,
+                        revision: source.refresh_revision,
                         skipped_entries: report.skipped_entries,
                     },
                     report.nodes,
@@ -1433,7 +1412,7 @@ fn act_update_subs() -> J {
             Err(e) => {
                 skipped_subscriptions += 1;
                 errors.push(format!(
-                    "第 {} 个订阅下载或解析失败，已跳过：{e}",
+                    "第 {} 个订阅下载或解析失败，已跳过：{e:#}",
                     position + 1
                 ));
             }
@@ -1452,11 +1431,11 @@ fn act_update_subs() -> J {
             "stage":"fetching",
             "msg": format!("Update failed — {detail}"),
             "skipped_subscriptions": skipped_subscriptions,
-            "node_count": conf_seq(&map, "nodes").len()
+            "node_count": previous_nodes
         });
     }
 
-    subscription_jobs::progress(subs.len(), subs.len(), "saving");
+    subscription_jobs::progress(total_sources, total_sources, "saving");
     let fetched_by_url: std::collections::HashMap<_, _> = refreshed
         .iter()
         .map(|(source, nodes)| (source.url.clone(), nodes.len()))
@@ -1490,7 +1469,7 @@ fn act_update_subs() -> J {
         ));
     }
     let total = commit.config.nodes.len();
-    subscription_jobs::progress(subs.len(), subs.len(), "applying");
+    subscription_jobs::progress(total_sources, total_sources, "applying");
     let warn = if errors.is_empty() {
         String::new()
     } else {
@@ -1639,6 +1618,7 @@ async fn probe_node_latency(node: &sockrocket_core::Node, quick: bool) -> Result
 }
 
 fn act_speedtest_node(post: &J) -> J {
+    let started = speedtest_jobs::started_at_us();
     let Some(index) = post["index"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
         return err_msg("Invalid parameters");
     };
@@ -1650,7 +1630,7 @@ fn act_speedtest_node(post: &J) -> J {
         Err(error) => return error,
     };
     let Ok(node) = sockrocket_core::Node::from_yaml_value(raw.clone()) else {
-        return json!({"ok":false,"test_id":test_id,"latency":-1,"failure":"invalid node"});
+        return json!({"ok":false,"test_id":test_id,"started_at_us":started,"latency":-1,"failure":"invalid node"});
     };
     if speedtest_jobs::configure_dns(speedtest_jobs::probe_dns(&map), conf_seq(&map, "nodes"))
         .is_err()
@@ -1684,7 +1664,7 @@ fn act_speedtest_node(post: &J) -> J {
     .join();
     let mut response = match result {
         Ok(Ok(ms)) => {
-            json!({"ok": true, "latency": ms, "server": server, "port": port, "path": if quick { "tcp" } else { "http" }})
+            json!({"ok": true, "latency": ms, "server": server, "port": port})
         }
         Ok(Err(e)) => {
             json!({"ok": false, "latency": -1, "failure": sockrocket_core::classify_probe_error(&e).label(), "msg": format!("Probe via {server}:{port} failed: {e:#}")})
@@ -1692,6 +1672,8 @@ fn act_speedtest_node(post: &J) -> J {
         Err(_) => json!({"ok": false, "latency": -1, "msg": "Speed test thread panicked"}),
     };
     response["test_id"] = J::String(test_id);
+    response["path"] = json!(if quick { "tcp" } else { "http" });
+    response["started_at_us"] = json!(started);
     response
 }
 
@@ -2455,43 +2437,10 @@ fn subscription_month_rows(
     traffic: &sockrocket_core::traffic::SavedTraffic,
     month_keys: &[String],
 ) -> Vec<sockrocket_core::NodeMonthlyTraffic> {
-    let Ok(cfg) = load_app_config() else {
+    let Some(saved) = status::subscription_membership() else {
         return traffic.subscription_months(month_keys);
     };
-    let subscription_names: Vec<(String, String)> = cfg
-        .subscriptions
-        .iter()
-        .map(|sub| {
-            (
-                sockrocket_core::subscription_public_id(&sub.url),
-                sub.name.clone(),
-            )
-        })
-        .collect();
-    let known: std::collections::HashSet<&str> = subscription_names
-        .iter()
-        .map(|(id, _)| id.as_str())
-        .collect();
-    let membership: Vec<(String, String)> = cfg
-        .nodes
-        .iter()
-        .filter_map(|node| {
-            let url = node
-                .extra
-                .get(sockrocket_core::SUB_URL_EXTRA_KEY)
-                .map(String::as_str)
-                .filter(|url| !url.is_empty())?;
-            let sub_id = sockrocket_core::subscription_public_id(url);
-            if !known.contains(sub_id.as_str()) {
-                return None;
-            }
-            Some((
-                sockrocket_core::node_public_id(&sockrocket_core::node_fingerprint(node)),
-                sub_id,
-            ))
-        })
-        .collect();
-    sockrocket_core::sum_subscription_members(nodes, &membership, &subscription_names)
+    sockrocket_core::sum_subscription_members(nodes, &saved.members, &saved.names)
 }
 
 fn act_stats(scope: Option<&str>) -> J {
@@ -5334,6 +5283,50 @@ dns_direct_domains:
                 "recent_subscriptions":traffic["recent_subscriptions"]
             }})
         );
+    }
+
+    #[test]
+    fn monthly_membership_reuses_only_public_ids_and_refreshes_live_counters() {
+        let config = SAMPLE.replacen(
+            "    transport: null",
+            "    transport: null\n    extra: {sub_url: 'https://example.com/sub'}",
+            1,
+        );
+        let env = TestEnv::new(&config);
+        let month = sockrocket_core::recent_month_keys(1).pop().unwrap();
+        let cfg = load_app_config().unwrap();
+        let id = sockrocket_core::node_public_id(&sockrocket_core::node_fingerprint(&cfg.nodes[0]));
+        let poll = |down| {
+            fs::write(env.dir.join("traffic.yaml"), format!(
+                "history:\n  {id}:\n    name: N\n    months:\n      {month}: {{up: 1, down: {down}}}\n"
+            )).unwrap();
+            act_stats(Some("monthly"))["traffic"]["recent_subscriptions"].clone()
+        };
+        let first = poll(2);
+        assert_eq!(first[0]["name"], "Sub 1");
+        assert_eq!(first[0]["total"], 3);
+        let root = status::cache_root();
+        let path = root.join("members-v1.json");
+        let saved = fs::read_to_string(&path).unwrap();
+        for secret in [
+            "example.com",
+            "sub_url",
+            "password",
+            "uuid",
+            "history",
+            "months",
+        ] {
+            assert!(!saved.contains(secret));
+        }
+        assert_eq!(poll(9)[0]["total"], 10);
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        fs::write(conf_path(), config.replace("Sub 1", "Sub 2")).unwrap();
+        assert_eq!(poll(9)[0]["name"], "Sub 2");
+        fs::write(&path, "truncated").unwrap();
+        assert_eq!(poll(11)[0]["total"], 12);
+        fs::write(conf_path(), config.replace("sub_url:", "old_url:")).unwrap();
+        assert_eq!(poll(11), json!([]));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

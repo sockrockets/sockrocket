@@ -3,6 +3,17 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 
+// The batch and single-probe CGI processes share the router clock. Use the
+// request start, so an old slow probe cannot supersede a newer measurement.
+pub(super) fn started_at_us() -> u64 {
+    let us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    // Outside JavaScript's safe integer range, fall back to tab-local ordering.
+    if us < 1 << 53 { us as u64 } else { 0 }
+}
+
 fn root() -> PathBuf {
     let scope = format!(
         "{:x}",
@@ -96,6 +107,7 @@ pub(super) fn status() -> J {
     json!({"ok":true,"job":state})
 }
 pub(super) fn start(post: &J) -> J {
+    let started = started_at_us();
     let result = (|| -> Result<J> {
         anyhow::ensure!(
             matches!(post["mode"].as_str(), Some("tcp" | "http")),
@@ -135,7 +147,8 @@ pub(super) fn start(post: &J) -> J {
             "input.json",
             &json!({"nodes":nodes,"mode":post["mode"],"dns":probe_dns(&map)}),
         )?;
-        let mut state = json!({"id":id,"request_id":post["request_id"],"state":"running","pid":0,"total":nodes.len(),"completed":0,"results":[]});
+        let mut state = json!({"id":id,"request_id":post["request_id"],"started_at_us":started,
+            "state":"running","pid":0,"total":nodes.len(),"completed":0,"results":[]});
         write("state.json", &state)?;
         let mut command = Command::new(env::current_exe()?);
         command
@@ -186,8 +199,10 @@ pub fn worker(id: &str) -> Result<()> {
                     let Ok(node) = sockrocket_core::Node::from_yaml_value(raw) else {
                         return json!({"key":key,"latency":-1,"failure":"invalid node"});
                     };
+                    // A quick batch still uses HTTP for UDP-based protocols.
+                    let quick = use_tcp_probe(&node, http);
+                    let path = if quick { "tcp" } else { "http" };
                     let result: Result<u32> = async {
-                        let quick = use_tcp_probe(&node, http);
                         let _permit = if quick {
                             None
                         } else {
@@ -197,8 +212,8 @@ pub fn worker(id: &str) -> Result<()> {
                     }
                     .await;
                     match result {
-                        Ok(ms) => json!({"key":key,"latency":ms}),
-                        Err(err) => json!({"key":key,"latency":-1,"failure":sockrocket_core::classify_probe_error(&err).label()}),
+                        Ok(ms) => json!({"key":key,"path":path,"latency":ms}),
+                        Err(err) => json!({"key":key,"path":path,"latency":-1,"failure":sockrocket_core::classify_probe_error(&err).label()}),
                     }
                 });
             }

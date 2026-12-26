@@ -3,11 +3,11 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync('merlin/webui/sockrocket.asp', 'utf8');
 const code = source.slice(source.indexOf('function newRequestId('), source.indexOf('function apiKscRequest(')) +
-  source.slice(source.indexOf('var speedTestPollPending ='), source.indexOf('function clearAddNodeSecrets'));
+  source.slice(source.indexOf('function nextProbeOrder('), source.indexOf('function clearAddNodeSecrets'));
 const timers = [], requests = [], button = {};
 let renders = 0;
 const state = {nodes: [{test_id:'0-abc'}, {test_id:'1-abc'}], lat:{}};
-const context = vm.createContext({SR_STATE:state, Uint8Array,
+const context = vm.createContext({SR_STATE:state, Uint8Array, inspectedNodeKey:null,
  window:{crypto:require('node:crypto').webcrypto}, nodeViewKey:n=>n.test_id,
  srElement:()=>button, saveSpeedTests(){}, renderNodes(){renders++;}, renderChrome(){},
  srShowMsg(){}, setTimeout:cb=>{timers.push(cb);return timers.length;}, clearTimeout(){},
@@ -37,7 +37,6 @@ assert.ok(renders<=4);
 console.log('PASS: one backend batch, duplicate identities, failures, bounded rendering, reload reattachment');
 
 // A subscription refresh can replace a node before either side observes the new list.
-vm.runInContext(source.slice(source.indexOf('function testNode('), source.indexOf('var speedTestPollPending')), context);
 context.testNode(0);
 let probe = requests.shift();
 assert.equal(probe.action, 'speedtest_node');
@@ -60,8 +59,147 @@ assert.equal(state.lat[0], -1);
 assert.equal(state.nodes[0].probeFailure, 'timeout');
 console.log('PASS: single probes check request, current row and response identity');
 
+// Recreate the whole page with the same sessionStorage. Only the router RPC
+// and DOM are mocked, including delayed responses from the preceding batch.
+function openPage(sessionStorage) {
+  const pending = [], state = {nodes: [], lat: {}, status: {}}, elements = {};
+  let renders = 0;
+  const ui = vm.createContext({
+    SR_STATE: state, sessionStorage, window: context.window, nodeViewKey: n => n.test_id,
+    srElement: id => elements[id] ||= {showModal() { this.open = true; }},
+    renderNodes() { renders++; }, renderChrome() {}, srShowMsg() {},
+    setTimeout: () => 1, clearTimeout() {},
+    srApi: (action, data, ok, fail) => pending.push({action, data, ok, fail})
+  });
+  function take(action) {
+    const request = pending.shift();
+    assert.equal(request?.action, action);
+    return request;
+  }
+  vm.runInContext(source.slice(source.indexOf('function latText('), source.indexOf('var srMsgTimer')) +
+    source.slice(source.indexOf('var savedSpeedTests ='), source.indexOf('function renderNodes()')) +
+    source.slice(source.indexOf('function nodeSubscriptionList('), source.indexOf('function nextProbeOrder(')) + code, ui);
+  function catalog(keys = ['a', 'b']) {
+    ui.srLoadNodes();
+    take('node_details').ok({nodes: keys.map(test_id => ({test_id}))});
+  }
+  catalog();
+  return {ui, state, take, catalog, renders: () => renders};
+}
+for (const legacy of [false, true]) {
+  const stamp = t => legacy ? {} : {started_at_us: 1800000000000000 + t};
+  let cache;
+  const storage = {getItem: () => cache, setItem: (_, value) => {cache = value;}};
+  const page = openPage(storage), {ui, state, take} = page;
+  const oldPoll = take('speedtest_job');
+  ui.testNode(1);
+  const slowSingle = take('speedtest_node');
+  ui.testAllNodes();
+  const launch = take('speedtest_start');
+  const job = {id:'job1', request_id:launch.data.request_id, ...stamp(2),
+    state:'running', completed:0, total:2, results:[]};
+  launch.ok({ok:true, job});
+  oldPoll.ok({ok:true, job:{state:'finished', results:[{key:'a', latency:99}]}});
+  assert.equal(state.testingAll, true, 'a late page-load poll cannot finish the new batch');
+  assert.equal(state.lat[0], undefined);
+  job.results.push({key:'b', latency:23});
+  job.completed++;
+  take('speedtest_job').ok({ok:true, job});
+  slowSingle.ok({ok:false, test_id:'b', latency:-1, failure:'timeout', ...stamp(1)});
+  assert.equal(state.lat[1], 23, 'a slow earlier single cannot undo a newer batch score');
+  ui.testNode(0);
+  take('speedtest_node').ok({ok:true, test_id:'a', latency:35, ...stamp(3)});
+  page.catalog();
+  job.results.push({key:'a', latency:-1, failure:'timeout'});
+  job.completed++;
+  job.state = 'finished';
+  const before = page.renders();
+  ui.pollSpeedTestJob();
+  take('speedtest_job').ok({ok:true, job});
+  assert.equal(state.lat[0], 35, 'finishing the old batch cannot replace a newer single');
+  assert.equal(state.testingAll, false);
+  assert.equal(page.renders(), before, 'a repeated result needs no list rebuild');
+  const reload = openPage(storage);
+  reload.take('speedtest_job').ok({ok:true, job});
+  assert.equal(reload.state.lat[0], 35, 'reattaching after reload keeps the latest single');
+  assert.equal(reload.state.nodes[0].probeFailure, undefined);
+  assert.equal(reload.state.lat[1], 23);
+  reload.ui.applySpeedTestJob({...job, request_id:'other-tab', ...stamp(4)});
+  assert.equal(reload.state.lat[0], legacy ? 35 : -1, 'only a demonstrably newer external job wins');
+  reload.ui.applySpeedTestJob(job);
+  assert.equal(reload.state.lat[0], legacy ? 35 : -1);
+  reload.ui.testNode(0);
+  reload.take('speedtest_node').ok({ok:true, test_id:'a', latency:12, ...stamp(5)});
+  assert.equal(reload.state.lat[0], 12, 'launch order continues after reload');
+}
+const oldStorage = {getItem: () => JSON.stringify({results:[{key:'a', latency:31}]}), setItem() {}};
+const oldPage = openPage(oldStorage);
+oldPage.take('speedtest_job').ok({ok:true, job:{state:'finished', results:[{key:'a',latency:-1},{key:'b',latency:9}]}});
+assert.equal(oldPage.state.lat[0], 31);
+assert.equal(oldPage.state.lat[1], 9, 'a legacy job can still fill a missing result');
+assert.equal(oldPage.ui.probeDetailText(1), '9ms', 'a legacy job cannot establish its actual path');
+console.log('PASS: result ordering across overlapping requests, repeated polls, page reload and legacy routers');
+
+{
+  let cache, writes = 0;
+  const storage = {getItem: () => cache, setItem: (_, value) => {cache = value; writes++;}};
+  const page = openPage(storage), {ui, state, take} = page;
+  take('speedtest_job').ok({ok:true, job:{state:'idle'}});
+  ui.testAllNodes('http');
+  const launch = take('speedtest_start');
+  const job = {state:'running', request_id:launch.data.request_id, started_at_us:100,
+    completed:0, total:2, results:[]};
+  launch.ok({ok:true, job});
+  const pendingPoll = take('speedtest_job');
+  ui.testNode(0);
+  take('speedtest_node').ok({ok:true, test_id:'a', path:'tcp', latency:17, started_at_us:110});
+  ui.inspectNode(0);
+  const detail = ui.srElement('detail-latency');
+  assert.equal(detail.textContent, 'TCP 17ms');
+  const before = page.renders();
+  job.results.push({key:'a', path:'http', latency:-1, failure:'timeout'});
+  job.completed++;
+  pendingPoll.ok({ok:true, job});
+  assert.equal(page.renders(), before, 'a new result for the other path needs no list rebuild');
+  assert.equal(detail.textContent, 'TCP 17ms · HTTP 超时', 'the open dialog updates during a batch');
+  assert.equal(state.lat[0], 17);
+  assert.equal(state.nodes[0].probeFailure, undefined);
+  page.catalog(['b', 'a']);
+  assert.equal(ui.probeDetailText(0), '未测速');
+  assert.equal(ui.probeDetailText(1), detail.textContent, 'catalog refresh restores both paths by identity');
+  const beforeReload = writes;
+  const reload = openPage(storage);
+  reload.take('speedtest_job').ok({ok:true, job});
+  assert.equal(reload.state.testingAll, true);
+  assert.equal(reload.ui.probeDetailText(0), detail.textContent);
+  assert.equal(writes, beforeReload, 'polling a restored batch does not rewrite cached results');
+  reload.ui.testNode(0);
+  reload.take('speedtest_node').ok({ok:false, test_id:'a', path:'tcp', latency:-1, failure:'unreachable', started_at_us:120});
+  job.state = 'finished';
+  reload.ui.applySpeedTestJob(job);
+  reload.ui.testAllNodes();
+  const quick = reload.take('speedtest_start');
+  assert.equal(quick.data.mode, 'tcp');
+  const mixed = {state:'running', request_id:quick.data.request_id, started_at_us:130, results:[]};
+  quick.ok({ok:true, job:mixed});
+  mixed.state = 'finished';
+  mixed.results.push({key:'a', path:'http', latency:37}, {key:'b', path:'tcp', latency:5});
+  reload.take('speedtest_job').ok({ok:true, job:mixed});
+  reload.ui.applySpeedTestJob(job);
+  assert.equal(reload.ui.probeDetailText(0), 'HTTP 37ms · TCP 节点不可达', 'actual probe path overrides requested mode');
+  assert.equal(reload.state.lat[0], 37, 'an older HTTP job cannot undo the new HTTP measurement');
+  assert.equal(reload.ui.probeDetailText(1), 'TCP 5ms');
+  reload.ui.testAllNodes();
+  const retry = reload.take('speedtest_start');
+  retry.ok({ok:true, existing:true, job:{...mixed, request_id:retry.data.request_id, started_at_us:140}});
+  // catalog() expects node_details as the very next RPC.
+  reload.catalog(['replacement', 'b']);
+  assert.equal(reload.ui.probeDetailText(0), '未测速');
+}
+console.log('PASS: per-path probe history, active dialog, identity changes and in-progress reattachment');
+
 context.confirm = () => true;
-vm.runInContext(source.slice(source.indexOf('var nodeSwitchPending'), source.indexOf('function testNode(')) +
+vm.runInContext(source.slice(source.indexOf('var nodeSwitchPending'), source.indexOf('function nextProbeOrder(')) +
   source.slice(source.indexOf('function delNode('), source.indexOf('/* ══ Subscriptions')), context);
 context.setNode(1);
 context.delNode(0);

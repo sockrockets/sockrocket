@@ -225,6 +225,79 @@ fn renamed_list_follows_group_and_is_removed_on_group_deletion() {
 }
 
 #[test]
+fn mixed_lists_report_skips_and_only_block_effective_shrinkage() {
+    let _env = TestEnv::new(SAMPLE);
+    let link = import(URL, "DOMAIN,old.test", false);
+    let mixed =
+        "DOMAIN,old.test\nDOMAIN,new.test\nIP-ASN,64496\nIP-ASN,64497\nPROCESS-NAME,private";
+    // Both the first update and an unchanged retry should explain omissions.
+    for _ in 0..2 {
+        let result = sync(request(&link), mixed);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["skipped"], json!({"IP-ASN":2,"PROCESS-NAME":1}));
+        assert_eq!(result["retained_lists"], 0);
+        let message = result["msg"].as_str().unwrap();
+        assert!(message.contains("跳过 3 条") && message.contains("IP-ASN × 2"));
+        assert!(!result.to_string().contains("private"));
+        assert_eq!(saved().len(), 2);
+    }
+    let before = fs::read(conf_path()).unwrap();
+    let rejected = sync(request(&link), "DOMAIN,new.test\nGEOSITE,cn");
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["skipped"]["GEOSITE"], 1);
+    assert_eq!(rejected["retained_lists"], 1);
+    assert!(rejected["msg"].as_str().unwrap().contains("保留上次版本"));
+    assert_eq!(fs::read(conf_path()).unwrap(), before);
+    let complete = sync(request(&link), "DOMAIN,new.test");
+    assert_eq!(complete["ok"], true);
+    assert!(complete.get("skipped").is_none());
+    assert_eq!(saved().len(), 1);
+}
+
+#[test]
+fn scheduled_partial_refresh_respects_ownership_after_group_deduplication() {
+    let _env = TestEnv::new(SAMPLE);
+    let first = import(URL, "DOMAIN-SET,a.test|aa.test,PROXY", true);
+    let second = import(
+        "https://example.invalid/b",
+        "DOMAIN,b.test\nDOMAIN,bb.test",
+        true,
+    );
+    let third = import("https://example.invalid/c", "DOMAIN,c.test", true);
+    let original = saved();
+    let result = refresh(&J::Null, &mut |list| {
+        let text = if Some(list.id) == requested_id(&first) {
+            // This would have two members if the second list gave up b.test.
+            "DOMAIN,a.test\nDOMAIN,b.test\nIP-ASN,64496"
+        } else if Some(list.id) == requested_id(&second) {
+            // Two rows, just one actual match.
+            "DOMAIN,bb.test\nDOMAIN-SET,bb.test,PROXY\nIP-ASN,64497"
+        } else {
+            "DOMAIN-SET,aa.test|fresh.test,PROXY\nPROCESS-NAME,private"
+        };
+        preview_rule_list(text, &list.target, &list.group)
+    })
+    .unwrap();
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["saved"], true);
+    assert_eq!(result["retained_lists"], 2);
+    assert_eq!(result["skipped"], json!({"IP-ASN":2,"PROCESS-NAME":1}));
+    assert!(!result.to_string().contains("private"));
+    let current = saved();
+    for old in original
+        .iter()
+        .filter(|r| r.remote_id != requested_id(&third))
+    {
+        assert!(current.contains(old), "{old:?}");
+    }
+    let mut updated = current
+        .iter()
+        .filter(|r| r.remote_id == requested_id(&third));
+    assert_eq!(updated.next().unwrap().pattern, "fresh.test");
+    assert!(updated.next().is_none());
+}
+
+#[test]
 fn refreshes_large_mrs_and_then_replaces_it_with_clash() {
     let _env = TestEnv::new(SAMPLE);
     let link = import(URL, "DOMAIN,old.test", true);
@@ -241,6 +314,16 @@ fn refreshes_large_mrs_and_then_replaces_it_with_clash() {
             .sum::<usize>(),
         110_177
     );
+    let before = fs::read(conf_path()).unwrap();
+    // More rows than the packed MRS, but far fewer effective members.
+    let mut partial = String::from("IP-ASN,64496");
+    for i in 0..=saved().len() {
+        partial.push_str(&format!("\nDOMAIN,site{i}.test"));
+    }
+    let result = sync(J::Null, &partial);
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["retained_lists"], 1);
+    assert_eq!(fs::read(conf_path()).unwrap(), before);
     assert_eq!(
         sync(request(&link), "payload:\n  - '+.new.test'")["ok"],
         true

@@ -335,13 +335,90 @@ fn slow_refresh_does_not_block_edits_or_restore_a_deleted_subscription() {
     server.join().unwrap();
 }
 
+fn request_target(connection: &std::net::TcpStream) -> String {
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut lines = BufReader::new(connection).lines();
+    let request = lines.next().unwrap().unwrap();
+    let path = request
+        .strip_prefix("GET ")
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    // Read through the header terminator even if the request was fragmented.
+    assert!(lines.any(|line| line.unwrap().is_empty()));
+    path.to_owned()
+}
+
+#[test]
+fn partial_download_preserves_the_full_saved_node_list_and_selection() {
+    for status in [
+        "206 Partial Content",
+        "200 OK\r\nContent-Range: bytes 0-55/4096",
+    ] {
+        let fixture = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/partial", listener.local_addr().unwrap());
+        let mut config = sockrocket_core::AppConfig {
+            active_node: Some(1),
+            ..Default::default()
+        };
+        config.nodes = ["one", "two"]
+            .map(|name| {
+                sockrocket_core::config::v2ray::parse_ss_uri(&format!(
+                    "ss://YWVzLTEyOC1nY206Zml4dHVyZQ@{name}.invalid:8388#{name}"
+                ))
+                .unwrap()
+            })
+            .into();
+        sockrocket_core::config::dedup::tag_subscription_nodes(&mut config.nodes, &url);
+        config.subscriptions.push(sockrocket_core::Subscription {
+            name: "fixture".into(),
+            url,
+            format: "auto".into(),
+            last_updated: None,
+            refresh_interval_hours: 24,
+            refresh_revision: String::new(),
+        });
+        let file = fixture.0.join("config.yaml");
+        let before = serde_yaml::to_string(&config).unwrap();
+        fs::write(&file, &before).unwrap();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            assert_eq!(request_target(&connection), "/partial");
+            let body = "ss://YWVzLTEyOC1nY206Zml4dHVyZQ@one.invalid:8388#one";
+            write!(
+                connection,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let launch = fixture.call("subscription_start", json!({"action":"update_subs"}));
+        let result = fixture.finish(&launch["job"]["id"])["result"].clone();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["node_count"], 2);
+        assert_eq!(result["skipped_subscriptions"], 1);
+        assert_eq!(fs::read_to_string(file).unwrap(), before);
+        assert!(!fixture.0.join("lifecycle-called").exists());
+        server.join().unwrap();
+    }
+}
+
 #[test]
 fn partial_delete_during_refresh_counts_only_saved_nodes() {
     let fixture = Fixture::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let kept = format!("http://{addr}/kept");
-    let mut config = sockrocket_core::AppConfig::default();
+    // Do not let a delayed response trigger a request to the developer's proxy.
+    let standby = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = sockrocket_core::AppConfig {
+        socks_port: standby.local_addr().unwrap().port(),
+        ..Default::default()
+    };
     config.subscriptions.push(sockrocket_core::Subscription {
         name: "Slow".into(),
         url: format!("http://{addr}/slow"),
@@ -366,43 +443,28 @@ fn partial_delete_during_refresh_counts_only_saved_nodes() {
     let (arrived_tx, arrived_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let server = thread::spawn(move || {
-        let mut released = false;
-        loop {
-            let (mut connection, _) = listener.accept().unwrap();
-            connection
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = [0; 4096];
-            let Ok(n) = connection.read(&mut request) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            } // Cancelled concurrent request.
-            let request = String::from_utf8_lossy(&request[..n]);
-            let kept_request = request.starts_with("GET /kept ");
-            assert!(kept_request || request.starts_with("GET /slow "));
-            if !kept_request && !released {
-                arrived_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
-                released = true;
-            }
-            let body = if kept_request {
-                "ss://YWVzLTEyOC1nY206Zml4dHVyZQ@kept.invalid:8388#kept"
-            } else {
-                "ss://YWVzLTEyOC1nY206Zml4dHVyZQ@removed.invalid:8388#removed"
-            };
-            // More workers can have sent /slow before the first response;
-            // never serve /kept content based on connection arrival order.
-            let _ = write!(
+        // The two URLs may arrive in either order. Keep /slow pending while
+        // accepting /kept so the test also catches accidental serialization.
+        let mut pending = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let (connection, _) = listener.accept().unwrap();
+            let path = request_target(&connection);
+            assert!(pending.insert(path, connection).is_none(), "duplicate GET");
+        }
+        let reply = |mut connection: std::net::TcpStream, name: &str| {
+            let body = format!("ss://YWVzLTEyOC1nY206Zml4dHVyZQ@{name}.invalid:8388#{name}");
+            write!(
                 connection,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
-            );
-            if kept_request {
-                break;
-            }
-        }
+            )
+            .unwrap();
+        };
+        reply(pending.remove("/kept").unwrap(), "kept");
+        let slow = pending.remove("/slow").unwrap();
+        arrived_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        reply(slow, "removed");
     });
     let launch = fixture.call("subscription_start", json!({"action":"update_subs"}));
     assert_eq!(launch["ok"], true);
@@ -570,7 +632,14 @@ fn batch_reports_progress_through_slow_apply_and_keeps_failed_source_nodes() {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let mut config = sockrocket_core::AppConfig::default();
+    // The last source consistently returns 503. Give any SOCKS hedge a
+    // private, failing endpoint so it cannot alter the direct request counts.
+    let standby = TcpListener::bind("127.0.0.1:0").unwrap();
+    standby.set_nonblocking(true).unwrap();
+    let mut config = sockrocket_core::AppConfig {
+        socks_port: standby.local_addr().unwrap().port(),
+        ..Default::default()
+    };
     for index in 0..4 {
         let url = format!("{endpoint}/{index}");
         config.subscriptions.push(sockrocket_core::Subscription {
@@ -600,7 +669,11 @@ fn batch_reports_progress_through_slow_apply_and_keeps_failed_source_nodes() {
     let stopped = server_stop.clone();
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut requests = [0usize; 4];
         while !stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+            while let Ok((stream, _)) = standby.accept() {
+                drop(stream);
+            }
             let (mut connection, _) = match listener.accept() {
                 Ok(value) => value,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -609,32 +682,19 @@ fn batch_reports_progress_through_slow_apply_and_keeps_failed_source_nodes() {
                 }
                 Err(error) => panic!("fixture accept: {error}"),
             };
-            connection
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = [0; 4096];
-            let Ok(n) = connection.read(&mut request) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            let request = String::from_utf8_lossy(&request[..n]);
+            let path = request_target(&connection);
+            let index: usize = path.strip_prefix('/').unwrap().parse().unwrap();
+            requests[index] += 1;
             thread::sleep(Duration::from_millis(100));
-            if request.starts_with("GET /3 ") {
+            if index == 3 {
                 let _ = write!(
                     connection,
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
             } else {
-                let index = request
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .trim_start_matches('/');
                 let mut body =
                     format!("hy2://synthetic@new-{index}.invalid:443?fp=chrome#new-{index}");
-                if index == "2" {
+                if index == 2 {
                     body.push_str("\nhy2://synthetic@bad.invalid:443?obfs=salamander#invalid");
                 }
                 let _ = write!(
@@ -645,6 +705,7 @@ fn batch_reports_progress_through_slow_apply_and_keeps_failed_source_nodes() {
                 );
             }
         }
+        requests
     });
     let launch = fixture.call("subscription_start", json!({"action":"update_subs"}));
     assert_eq!(launch["ok"], true);
@@ -704,7 +765,7 @@ fn batch_reports_progress_through_slow_apply_and_keeps_failed_source_nodes() {
             .iter()
             .any(|node| node.server == "new-0.invalid")
     );
-    server.join().unwrap();
+    assert_eq!(server.join().unwrap(), [1, 1, 1, 4]);
 }
 
 #[test]

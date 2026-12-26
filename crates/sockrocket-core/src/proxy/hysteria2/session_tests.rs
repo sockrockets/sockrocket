@@ -118,6 +118,15 @@ pub(in crate::proxy) fn memory_endpoints_with_loss(
     rejected_client_batch: Option<Arc<tokio::sync::Notify>>,
     drop_client_packet: Option<Arc<AtomicBool>>,
 ) -> (quinn::Endpoint, quinn::Endpoint) {
+    configured_endpoints(delay, rejected_client_batch, drop_client_packet, true)
+}
+
+fn configured_endpoints(
+    delay: Duration,
+    rejected_client_batch: Option<Arc<tokio::sync::Notify>>,
+    drop_client_packet: Option<Arc<AtomicBool>>,
+    datagrams: bool,
+) -> (quinn::Endpoint, quinn::Endpoint) {
     ensure_quic_crypto_provider();
     let cert = rustls::pki_types::CertificateDer::from(
         include_bytes!("../testdata/localhost-cert.der").to_vec(),
@@ -156,15 +165,14 @@ pub(in crate::proxy) fn memory_endpoints_with_loss(
         )
         .unwrap()
     };
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    if !datagrams {
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(None);
+        config.transport_config(Arc::new(transport));
+    }
     (
-        endpoint(
-            Some(quinn::ServerConfig::with_crypto(Arc::new(crypto))),
-            server,
-            client,
-            to_client,
-            from_client,
-            None,
-        ),
+        endpoint(Some(config), server, client, to_client, from_client, None),
         endpoint(
             None,
             client,
@@ -178,6 +186,13 @@ pub(in crate::proxy) fn memory_endpoints_with_loss(
 
 async fn authenticate_peer(
     conn: &quinn::Connection,
+) -> (h3::server::Connection<h3_quinn::Connection, Bytes>, bool) {
+    authenticate_peer_with_udp(conn, None).await
+}
+
+async fn authenticate_peer_with_udp(
+    conn: &quinn::Connection,
+    udp: Option<&str>,
 ) -> (h3::server::Connection<h3_quinn::Connection, Bytes>, bool) {
     let negotiated = conn
         .handshake_data()
@@ -199,12 +214,96 @@ async fn authenticate_peer(
     assert_eq!(req.uri().path(), "/auth");
     assert_eq!(req.headers()["Hysteria-Auth"], "fixture");
     let status = if accepted { 233 } else { 404 };
+    let mut response = http::Response::builder().status(status);
+    if let Some(value) = udp {
+        response = response.header("Hysteria-UDP", value);
+    }
     stream
-        .send_response(http::Response::builder().status(status).body(()).unwrap())
+        .send_response(response.body(()).unwrap())
         .await
         .unwrap();
     stream.finish().await.unwrap();
     (h3, accepted)
+}
+
+#[tokio::test]
+async fn udp_negotiation_follows_each_new_session_and_transport() {
+    let mut outbound = Hysteria2Outbound::new("127.0.0.1", 9443, "fixture", None).unwrap();
+    outbound.alpn_candidates = vec!["h3".to_owned()];
+    outbound.skip_cert_verify = true;
+    for datagrams in [true, false] {
+        for header in [Some("false"), Some("true"), None] {
+            let (server, client) = configured_endpoints(Duration::ZERO, None, None, datagrams);
+            let peer = async {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let (_control, accepted) = authenticate_peer_with_udp(&conn, header).await;
+                assert!(accepted);
+                conn.closed().await;
+            };
+            let exercise = async {
+                let session = outbound
+                    .get_session_with(&|_| Ok(client.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(session.connection.max_datagram_size().is_some(), datagrams);
+                let result = outbound.connect_datagram("echo.invalid", 53).await;
+                if datagrams && header != Some("false") {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(crate::proxy::connector::udp_unsupported(
+                        &result.err().unwrap()
+                    ));
+                }
+                session.connection.close(0u32.into(), b"reconnect");
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(exercise, peer);
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn udp_refusal_overrides_quic_datagrams_without_breaking_tcp() {
+    let (server, client) = endpoints();
+    let mut outbound = Hysteria2Outbound::new("127.0.0.1", 9443, "fixture", None).unwrap();
+    outbound.alpn_candidates = vec!["h3".to_owned()];
+    outbound.skip_cert_verify = true;
+    let peer = async {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let (_h3, accepted) = authenticate_peer_with_udp(&conn, Some("false")).await;
+        assert!(accepted);
+        let (mut send, _recv) = accept_tcp(&conn).await;
+        send.write_all(b"\x00\x00\x00ok").await.unwrap();
+        send.finish().unwrap();
+        conn.closed().await;
+    };
+    let exercise = async {
+        let session = outbound
+            .get_session_with(&|_| Ok(client.clone()))
+            .await
+            .unwrap();
+        assert!(session.connection.max_datagram_size().is_some());
+        let err = outbound
+            .connect_datagram("echo.invalid", 53)
+            .await
+            .err()
+            .unwrap();
+        assert!(crate::proxy::connector::udp_unsupported(&err));
+        assert!(session.udp_hub.get().is_none());
+        let mut tcp = outbound.connect("echo.invalid", 443).await.unwrap();
+        let mut reply = [0; 2];
+        tcp.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+        session.connection.close(0u32.into(), b"done");
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(exercise, peer)
+    })
+    .await
+    .unwrap();
 }
 
 async fn accept_tcp(conn: &quinn::Connection) -> (quinn::SendStream, quinn::RecvStream) {
