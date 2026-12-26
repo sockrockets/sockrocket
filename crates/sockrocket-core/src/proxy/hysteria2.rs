@@ -45,6 +45,7 @@ struct AuthenticatedSession {
     connection: quinn::Connection,
     alpn: String,
     _control: tokio::task::JoinSet<()>,
+    udp_enabled: bool,
     udp_hub: std::sync::OnceLock<Arc<super::quic_datagram::Hub>>,
 }
 
@@ -102,14 +103,16 @@ impl Hysteria2Outbound {
                 )
             })?;
         tracing::info!("Hysteria2 QUIC connection established, ALPN={}", alpn);
-        let control = tokio::time::timeout(HY2_CONNECT_TIMEOUT, self.authenticate_h3(&connection))
-            .await
-            .map_err(|_| anyhow::anyhow!("Hysteria2 HTTP/3 authentication timed out"))??;
+        let (control, udp_enabled) =
+            tokio::time::timeout(HY2_CONNECT_TIMEOUT, self.authenticate_h3(&connection))
+                .await
+                .map_err(|_| anyhow::anyhow!("Hysteria2 HTTP/3 authentication timed out"))??;
         Ok(AuthenticatedSession {
             _endpoint: endpoint,
             connection,
             alpn: alpn.into(),
             _control: control,
+            udp_enabled,
             udp_hub: Default::default(),
         })
     }
@@ -391,7 +394,10 @@ impl Hysteria2Outbound {
     /// Per the Hysteria2 spec, the client sends an HTTP/3 request:
     ///   POST /auth with Hysteria-Auth header containing the password.
     /// The server responds with status 233 if authentication succeeds.
-    async fn authenticate_h3(&self, conn: &quinn::Connection) -> Result<tokio::task::JoinSet<()>> {
+    async fn authenticate_h3(
+        &self,
+        conn: &quinn::Connection,
+    ) -> Result<(tokio::task::JoinSet<()>, bool)> {
         let h3_conn = h3_quinn::Connection::new(conn.clone());
         let (mut driver, mut sender) = h3::client::new(h3_conn).await?;
         // RFC 9114 forbids closing the HTTP/3 control stream during the QUIC
@@ -426,7 +432,13 @@ impl Hysteria2Outbound {
 
         tracing::info!("Hysteria2 authentication successful (HTTP/3 status 233)");
 
-        Ok(control)
+        // Older peers omit this header. An explicit refusal takes precedence
+        // even if QUIC itself has negotiated DATAGRAM support.
+        let udp_enabled = resp
+            .headers()
+            .get("Hysteria-UDP")
+            .is_none_or(|value| !value.as_bytes().eq_ignore_ascii_case(b"false") && value != "0");
+        Ok((control, udp_enabled))
     }
 }
 
@@ -501,6 +513,11 @@ impl Outbound for Hysteria2Outbound {
         let host = host.to_owned();
         Box::pin(async move {
             let session = self.get_session().await?;
+            if !session.udp_enabled {
+                return Err(
+                    super::connector::UdpUnsupported::new("Hysteria2 server disabled UDP").into(),
+                );
+            }
             let hub = session.udp_hub.get_or_init(|| {
                 super::quic_datagram::Hub::new(
                     session.connection.clone(),

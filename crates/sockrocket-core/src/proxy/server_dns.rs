@@ -11,10 +11,15 @@ use crate::{
     dns::DnsResolver,
 };
 use anyhow::Result;
-use std::{future::Future, net::IpAddr, pin::Pin, sync::Mutex};
+use std::{
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
+};
 
 pub(super) async fn endpoint_addresses(resolver: &DnsResolver, host: &str) -> Result<Vec<IpAddr>> {
-    let ips = resolver
+    let mut ips = resolver
         .resolve_addresses(host)
         .await
         .map_err(|_| anyhow::anyhow!("Subscription proxy server DNS lookup failed"))?;
@@ -22,14 +27,26 @@ pub(super) async fn endpoint_addresses(resolver: &DnsResolver, host: &str) -> Re
         !ips.is_empty(),
         "Subscription proxy server DNS returned no address"
     );
+    if ips.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        ips.retain(|ip| seen.insert(*ip));
+    }
     Ok(ips)
+}
+
+#[derive(Default)]
+struct EndpointCache {
+    // Reuse in-progress sessions without allowing a failed attempt to change
+    // address preference or keeping losing connection pools alive.
+    candidates: Vec<(IpAddr, Weak<dyn Outbound>)>,
+    winner: Option<(IpAddr, SharedOutbound)>,
 }
 
 pub struct ServerDnsOutbound {
     node: Node,
     resolver: DnsResolver,
     warm: bool,
-    cached: Mutex<Option<(IpAddr, SharedOutbound)>>,
+    cached: Mutex<EndpointCache>,
 }
 impl ServerDnsOutbound {
     pub fn new(node: &Node, policy: ServerDns, warm: bool) -> Result<Self> {
@@ -42,24 +59,36 @@ impl ServerDnsOutbound {
             node,
             resolver,
             warm,
-            cached: Mutex::new(None),
+            cached: Mutex::default(),
         })
     }
-    async fn addresses(&self) -> Result<Vec<IpAddr>> {
-        let mut ips = endpoint_addresses(&self.resolver, &self.node.server).await?;
-        if let Some((cached_ip, _)) = self.cached.lock().unwrap().as_ref()
-            && let Some(index) = ips.iter().position(|ip| ip == cached_ip)
-        {
-            ips.swap(0, index);
+    fn candidates(&self, mut ips: Vec<IpAddr>) -> Vec<SocketAddr> {
+        let mut cache = self.cached.lock().unwrap();
+        if let Some((ip, _)) = &cache.winner {
+            if let Some(index) = ips.iter().position(|candidate| candidate == ip) {
+                ips[..=index].rotate_right(1);
+            } else {
+                cache.winner = None;
+            }
         }
-        Ok(ips)
+        drop(cache);
+        ips.into_iter()
+            .map(|ip| SocketAddr::new(ip, self.node.port))
+            .collect()
     }
+
     fn outbound(&self, ip: IpAddr) -> Result<SharedOutbound> {
         let mut cached = self.cached.lock().unwrap();
-        if let Some((cached_ip, outbound)) = cached.as_ref()
-            && *cached_ip == ip
+        cached
+            .candidates
+            .retain(|(_, weak)| weak.strong_count() != 0);
+        if let Some(outbound) = cached
+            .candidates
+            .iter()
+            .find(|(candidate, _)| *candidate == ip)
+            .and_then(|(_, weak)| weak.upgrade())
         {
-            return Ok(outbound.clone());
+            return Ok(SharedOutbound(outbound));
         }
         let mut node = self.node.clone();
         node.server = ip.to_string();
@@ -69,8 +98,31 @@ impl ServerDnsOutbound {
         } else {
             super::factory::create_outbound_unwarmed(&node)?
         };
-        *cached = Some((ip, outbound.clone()));
+        cached.candidates.push((ip, Arc::downgrade(&outbound.0)));
         Ok(outbound)
+    }
+
+    async fn connect_candidates<T, F>(
+        &self,
+        ips: Vec<IpAddr>,
+        connect: impl Fn(SharedOutbound) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let candidates = self.candidates(ips);
+        let (ip, outbound, value) = super::transport::race_addresses(&candidates, |addr| {
+            let connect = &connect;
+            async move {
+                let ip = addr.ip();
+                let outbound = self.outbound(ip)?;
+                let result = connect(outbound.clone()).await?;
+                Ok::<_, anyhow::Error>((ip, outbound, result))
+            }
+        })
+        .await?;
+        self.cached.lock().unwrap().winner = Some((ip, outbound));
+        Ok(value)
     }
 }
 fn preserve_identity(node: &mut Node, original: &Node) {
@@ -128,27 +180,24 @@ impl Outbound for ServerDnsOutbound {
     ) -> Pin<Box<dyn Future<Output = Result<BoxProxyStream>> + Send + '_>> {
         let host = host.to_owned();
         Box::pin(async move {
-            let mut error = None;
-            for ip in self.addresses().await? {
-                match self.outbound(ip)?.connect(&host, port).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => error = Some(e),
-                }
-            }
-            Err(error.unwrap_or_else(|| anyhow::anyhow!("Proxy server has no usable address")))
+            let ips = endpoint_addresses(&self.resolver, &self.node.server).await?;
+            let host = host.as_str();
+            self.connect_candidates(
+                ips,
+                |outbound| async move { outbound.connect(host, port).await },
+            )
+            .await
         })
     }
     fn connect_datagram(&self, host: &str, port: u16) -> DatagramFuture<'_, BoxDatagram> {
         let host = host.to_owned();
         Box::pin(async move {
-            let mut error = None;
-            for ip in self.addresses().await? {
-                match self.outbound(ip)?.0.connect_datagram(&host, port).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => error = Some(e),
-                }
-            }
-            Err(error.unwrap_or_else(|| anyhow::anyhow!("Proxy server has no usable address")))
+            let ips = endpoint_addresses(&self.resolver, &self.node.server).await?;
+            let host = host.as_str();
+            self.connect_candidates(ips, |outbound| async move {
+                outbound.0.connect_datagram(host, port).await
+            })
+            .await
         })
     }
     fn name(&self) -> &str {
@@ -218,6 +267,73 @@ mod tests {
         let b = w.outbound("192.0.2.1".parse().unwrap()).unwrap();
         assert!(std::sync::Arc::ptr_eq(&a.0, &b.0));
     }
+    #[tokio::test(start_paused = true)]
+    async fn stalled_endpoint_yields_to_a_reusable_winner_until_dns_changes() {
+        use tokio::time::{Duration, Instant};
+        let w = wrapper();
+        let a = IpAddr::from([192, 0, 2, 1]);
+        let b = IpAddr::from([192, 0, 2, 2]);
+        let slow = w.outbound(a).unwrap();
+        let start = Instant::now();
+        let selected = w
+            .connect_candidates(vec![a, b], |out| {
+                let stalled = Arc::ptr_eq(&out.0, &slow.0);
+                async move {
+                    if stalled {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(out)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+        assert_eq!(Arc::strong_count(&slow.0), 1, "losing dial was not dropped");
+        let winner = Arc::downgrade(&selected.0);
+        drop(selected);
+        let next = Instant::now();
+        let reused = w
+            .connect_candidates(vec![a, b], |out| std::future::ready(Ok(out)))
+            .await
+            .unwrap();
+        assert_eq!(next.elapsed(), Duration::ZERO);
+        assert!(Arc::ptr_eq(&reused.0, &winner.upgrade().unwrap()));
+        drop(reused);
+        assert_eq!(w.candidates(vec![a])[0].ip(), a);
+        assert!(winner.upgrade().is_none(), "stale endpoint kept alive");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_or_cancelled_endpoints_are_not_promoted() {
+        use tokio::time::{Duration, Instant, timeout};
+        let w = wrapper();
+        let ips = vec![IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2])];
+        let start = Instant::now();
+        let attempts = std::cell::Cell::new(0);
+        let result = w
+            .connect_candidates(ips.clone(), |_| {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<(), _>(anyhow::anyhow!("unreachable")))
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let pending = w.connect_candidates(ips, |out| async move {
+            std::future::pending::<()>().await;
+            Ok(out)
+        });
+        assert!(timeout(Duration::from_millis(400), pending).await.is_err());
+        let cache = w.cached.lock().unwrap();
+        assert!(cache.winner.is_none());
+        assert!(
+            cache
+                .candidates
+                .iter()
+                .all(|(_, weak)| weak.upgrade().is_none())
+        );
+    }
+
     #[tokio::test]
     async fn resolved_upgrade_transports_preserve_the_wire_host_and_path() {
         use tokio::io::{AsyncBufReadExt, BufReader};

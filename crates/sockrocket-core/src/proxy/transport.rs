@@ -290,10 +290,24 @@ const CONNECT_STAGGER: Duration = Duration::from_millis(300);
 /// sequential scan pays a full SYN timeout (≈20s on Windows) per dead entry.
 /// Instead, attempts start staggered 300ms apart and the first success wins.
 pub(super) async fn connect_staggered(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
-    use tokio::task::JoinSet;
+    race_addresses(addrs, connect_bound).await
+}
 
-    let mut set: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
-    let mut last_err: Option<std::io::Error> = None;
+/// Share address ordering and pacing between TCP probes and protocol dials.
+/// Poll attempts in the caller's task so cancellation drops all losing futures,
+/// and scoped DNS, VPN and traffic state are preserved across the handshake.
+pub(super) async fn race_addresses<T, E, F>(
+    addrs: &[SocketAddr],
+    dial: impl Fn(SocketAddr) -> F,
+) -> Result<T, E>
+where
+    E: From<std::io::Error>,
+    F: Future<Output = Result<T, E>>,
+{
+    use std::task::Poll;
+    if let [only] = addrs {
+        return dial(*only).await;
+    }
     // Keep the first answer preferred, then give the other family its turn
     // before trying the second address from the same family.
     let first_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
@@ -309,48 +323,43 @@ pub(super) async fn connect_staggered(addrs: &[SocketAddr]) -> std::io::Result<T
         next_preferred = !next_preferred;
         next
     });
-    for (i, sa) in order.enumerate() {
-        if i > 0 {
-            // Wait out the stagger delay, but bail early if a previous
-            // attempt already succeeded, and skip the rest of the delay if
-            // one already failed (fast failover).
-            tokio::select! {
-                _ = tokio::time::sleep(CONNECT_STAGGER) => {}
-                Some(res) = set.join_next() => {
-                    match res {
-                        Ok(Ok(stream)) => {
-                            set.abort_all();
-                            return Ok(stream);
-                        }
-                        Ok(Err(e)) => last_err = Some(e),
-                        Err(join_err) => {
-                            last_err = Some(std::io::Error::other(join_err));
-                        }
-                    }
+    // Keep the preferred attempt and rotate the oldest speculative attempt
+    // if a long DNS answer contains a run of unresponsive endpoints.
+    const MAX_IN_FLIGHT: usize = 6;
+    let mut pending: Vec<Pin<Box<F>>> = Vec::new();
+    let mut order = order.peekable();
+    let mut last_err = None;
+    loop {
+        if let Some(addr) = order.next() {
+            if pending.len() == MAX_IN_FLIGHT {
+                drop(pending.remove(1));
+            }
+            pending.push(Box::pin(dial(addr)));
+        }
+        if pending.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses to connect").into()
+            }));
+        }
+        let completed = std::future::poll_fn(|cx| {
+            for (i, attempt) in pending.iter_mut().enumerate() {
+                if let Poll::Ready(result) = attempt.as_mut().poll(cx) {
+                    return Poll::Ready((i, result));
                 }
             }
-        }
-        set.spawn(async move {
-            // Build the socket explicitly so the TUN-mode outbound-interface
-            // binding can be applied before connecting.
-            connect_bound(sa).await
+            Poll::Pending
         });
-    }
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(stream)) => {
-                set.abort_all();
-                return Ok(stream);
-            }
-            Ok(Err(e)) => last_err = Some(e),
-            Err(join_err) => {
-                last_err = Some(std::io::Error::other(join_err));
-            }
+        let (index, result) = tokio::select! {
+            biased;
+            event = completed => event,
+            _ = tokio::time::sleep(CONNECT_STAGGER), if order.peek().is_some() => continue,
+        };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => last_err = Some(error),
         }
+        drop(pending.remove(index));
     }
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses to connect")
-    }))
 }
 
 // --- Server-address DNS cache ---
@@ -1685,6 +1694,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn address_race_interleaves_families_and_reaches_late_answers() {
+        let mut addrs: Vec<_> = (1..=8)
+            .map(|i| SocketAddr::from(([192, 0, 2, i], 443)))
+            .collect();
+        let v6 = "[2001:db8::1]:443".parse().unwrap();
+        addrs.push(v6);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let winner = addrs[7];
+        let start = tokio::time::Instant::now();
+        let result = race_addresses(&addrs, |addr| {
+            seen.borrow_mut().push(addr);
+            async move {
+                if addr != winner {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, std::io::Error>(addr)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, winner);
+        let seen = seen.into_inner();
+        assert_eq!(&seen[..3], &[addrs[0], v6, addrs[1]]);
+        assert_eq!(seen.len(), addrs.len());
+        assert_eq!(start.elapsed(), CONNECT_STAGGER * 8);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dial_family_stagger_allows_early_winners_and_fast_failure() {
         use std::future::{pending, ready};
         let ip = IpAddr::from([127, 0, 0, 1]);
@@ -1898,12 +1935,16 @@ mod tests {
         assert_eq!(cache.get("other.example.com", t0), None);
     }
 
-    #[test]
-    fn failed_server_lookup_is_retried_only_after_the_window() {
+    #[tokio::test]
+    async fn failed_server_lookup_is_retried_only_after_the_window() {
         let host = "failed-window.example.test";
         let now = Instant::now();
         assert!(!recently_failed(host, now));
         assert_eq!(remember_resolution(host, None), None);
+        let error = super::super::quic_conn::resolve_server_addrs(host, 443)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Proxy server DNS lookup failed");
         assert!(recently_failed(host, Instant::now()));
         assert!(!recently_failed(
             host,
