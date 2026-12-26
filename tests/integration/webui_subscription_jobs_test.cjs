@@ -127,6 +127,7 @@ counted.request('subscriptions')[2]({subs:[
 assert.match(counted.element('sub-list').innerHTML,/已导入 71 个节点/);
 assert.match(counted.element('sub-list').innerHTML,/已导入 89 个节点/);
 assert.match(counted.element('sub-list').innerHTML,/6 个节点由多个订阅共用/);
+assert.match(counted.element('sub-list').innerHTML,/节点总数只计一次/);
 assert.doesNotMatch(counted.element('sub-list').innerHTML,/private-one|private-two/);
 console.log('PASS: per-subscription counts and shared-node explanation');
 
@@ -155,9 +156,14 @@ list.context.confirm = () => true;
 list.context.renameSub(0);
 list.context.delSub(0);
 for (const action of ['rename_sub', 'del_sub']) {
-  const body = list.request(action)[1];
+  const [, body, done] = list.request(action);
   assert.equal(body.expected_id, 'fixture-id');
   assert.doesNotMatch(JSON.stringify(body), /example\.invalid/);
+  if (action === 'rename_sub') {
+    done({ok:true});
+    assert.equal(list.nodeLoads.length, 1, 'renaming a subscription refreshes the node grouping labels');
+    assert.equal(list.context.SR_PAGE_LOADED.nodes, false, 'the next visit also refreshes the group editor');
+  }
 }
 
 const removed = fixture();

@@ -157,6 +157,30 @@
 #sockrocket-plugin #sr-msg.err {color:var(--danger);border-color:#f2d8d5}
 #sockrocket-plugin #sr-msg.ok {color:var(--success)}
 #sockrocket-plugin dialog {position:fixed;inset:0;margin:auto;border:1px solid var(--border);border-radius:14px;background:white;color:var(--text-primary);padding:26px;width:min(520px,calc(100vw - 32px));max-height:calc(100dvh - 40px);overflow:auto;box-shadow:0 20px 90px #0003}
+#sockrocket-plugin #sr-map-dialog {width:min(640px,calc(100vw - 32px));overflow-wrap:anywhere}
+#sockrocket-plugin #sr-map-dialog .form-grid {margin:12px 0}
+#sockrocket-plugin #sr-map-dialog h2 {font-size:19px;line-height:1.4;margin:0;flex:1}
+#sockrocket-plugin #sr-map-dialog-hint {margin:8px 0 16px}
+#sockrocket-plugin #sr-map-dialog-fields {border:0;padding:0;margin:0;min-width:0}
+#sockrocket-plugin #sr-map-dialog-status:not(:empty) {margin-top:12px;color:var(--danger)}
+#sockrocket-plugin #sr-map-dialog .map-list {max-height:230px;overflow:auto;margin-top:8px}
+#sockrocket-plugin #sr-map-dialog .map-list .row {flex:none;min-height:40px;flex-wrap:wrap}
+#sockrocket-plugin #sr-map-dialog .map-list .r-name {flex:1;white-space:normal;min-width:100px}
+#sockrocket-plugin #sr-map-dialog details {margin-top:14px}
+#sockrocket-plugin #sr-map-dialog .btn {max-width:100%;white-space:normal;overflow-wrap:anywhere}
+#sockrocket-plugin #sr-map-alias {flex:1;min-width:120px}
+#sockrocket-plugin #sr-map-dialog summary {cursor:pointer;font-weight:600}
+#sockrocket-plugin #sr-map-dialog #sr-rule-edit-title,#sockrocket-plugin #sr-map-dialog #sr-proxy-group-editor > h4 {display:none}
+#sockrocket-plugin #sr-map-dialog .dialog-actions:empty {display:none}
+@media(max-width:600px){#sockrocket-plugin #sr-map-dialog {padding:16px} #sockrocket-plugin #sr-map-dialog .form-grid {grid-template-columns:minmax(0,1fr)}}
+#sockrocket-plugin .node-group {margin:0 0 12px;min-width:0}
+#sockrocket-plugin .node-group:last-child {margin-bottom:0}
+#sockrocket-plugin .node-group-head {cursor:pointer;padding:9px 12px;border-radius:7px;background:var(--bg-hover);font-weight:600;overflow-wrap:anywhere}
+#sockrocket-plugin .node-group-head:is(:hover,:focus-visible),#sockrocket-plugin .node-group-head::marker {color:var(--text-accent)}
+#sockrocket-plugin .node-group-head span {margin-left:8px;color:var(--text-muted);font-weight:400;font-size:12px;white-space:nowrap}
+#sockrocket-plugin .pg-member-group {padding:8px 10px 4px;color:var(--text-muted);font-size:11px;font-weight:600;background:var(--bg-hover);overflow-wrap:anywhere}
+#sockrocket-plugin .pg-member label span {overflow-wrap:anywhere}
+#sockrocket-plugin .pg-member .hint {margin:0 0 0 auto;color:var(--text-muted);font-size:11px}
 #sockrocket-plugin dialog::backdrop {background:#20273366}
 #sockrocket-plugin dialog h2 {font-size:22px;margin-bottom:14px}
 #sockrocket-plugin dialog dl {display:grid;grid-template-columns:90px minmax(0,1fr);gap:14px;margin:22px 0}
@@ -474,7 +498,7 @@ body.bg {min-width:0!important}
           </form>
         </section>
         <section class="card"><h3>节点分组</h3><p class="hint">为不同规则选择独立出口。分组内选择节点不会改变全局节点；节点更名后仍保留成员关系。失效成员不会自动改走其他线路。</p><div class="toolbar"><button class="btn btn-sm" onclick="editProxyGroup(-1)">新建分组</button><button class="btn btn-sm" onclick="loadProxyGroups()">刷新分组</button></div><div id="sr-proxy-group-list" style="margin-top:12px"></div>
-        <div id="sr-proxy-group-editor" hidden><h4>编辑节点分组</h4><div class="form-grid proxy-group-grid"><div class="fg"><label for="sr-pg-name">名称（必填）</label><input id="sr-pg-name" type="text" maxlength="96" placeholder="例如：视频线路"></div><div class="fg"><label for="sr-pg-type">选择方式</label><select id="sr-pg-type" onchange="updateProxyGroupMode()"><option value="select">手动选择</option><option value="fallback">TCP 建连失败时按成员顺序尝试</option><option value="url-test">按连接延迟自动选择</option></select></div><div class="fg"><label id="sr-pg-members-label">组内成员</label><div id="sr-pg-members" class="pg-member-list" role="group" aria-labelledby="sr-pg-members-label"></div><span class="hint" id="sr-pg-member-hint">可勾选多个成员，再选择当前使用的节点。保存后生效。</span><div class="toolbar" id="sr-pg-member-tools"><button type="button" class="btn btn-sm" onclick="setProxyGroupMembers(true)">全选</button><button type="button" class="btn btn-sm" onclick="setProxyGroupMembers(false)">清空</button></div></div><div class="fg" id="sr-pg-current-field"><label for="sr-pg-current">当前使用节点</label><select id="sr-pg-current" onchange="pickProxyGroupMember(this.value)"></select><span class="hint">从已勾选成员中选择一个出口，保存后生效；不会自动切换。</span></div></div><div class="toolbar"><button class="btn btn-accent" id="sr-pg-save" onclick="saveProxyGroup()">保存分组</button><button class="btn" onclick="srElement('proxy-group-editor').hidden=true">取消</button></div></div></section>
+        <div id="sr-proxy-group-editor" hidden><h4>编辑节点分组</h4><div class="form-grid proxy-group-grid"><div class="fg"><label for="sr-pg-name">名称（必填）</label><input id="sr-pg-name" type="text" maxlength="96" placeholder="例如：视频线路"></div><div class="fg"><label for="sr-pg-type">选择方式</label><select id="sr-pg-type" onchange="updateProxyGroupMode()"><option value="select">手动选择</option><option value="fallback">TCP 建连失败时按成员顺序尝试</option><option value="url-test">按连接延迟自动选择</option></select></div><div class="fg"><label id="sr-pg-members-label">组内成员</label><div id="sr-pg-members" class="pg-member-list" role="group" aria-labelledby="sr-pg-members-label"></div><span class="hint" id="sr-pg-member-hint">可勾选多个成员，再选择当前使用的节点。保存后生效。</span><div class="toolbar" id="sr-pg-member-tools"><button type="button" class="btn btn-sm" onclick="setProxyGroupMembers(true)">全选</button><button type="button" class="btn btn-sm" onclick="setProxyGroupMembers(false)">清空</button></div></div><div class="fg" id="sr-pg-current-field"><label for="sr-pg-current">当前使用节点</label><select id="sr-pg-current" onchange="pickProxyGroupMember(this.value)"></select><span class="hint">从已勾选成员中选择一个出口，保存后生效；不会自动切换。</span></div></div><div class="toolbar"><button class="btn btn-accent" id="sr-pg-save" onclick="saveProxyGroup()">保存分组</button><button class="btn" onclick="if(MAP_DIALOG)closeMapDialog();else srElement('proxy-group-editor').hidden=true">取消</button></div></div></section>
         <p class="hint">快速测速测量到节点的 TCP 建连时间。TUIC、Hysteria2 和 WireGuard 使用 HTTP 首次请求，包含代理握手和等待测试站响应的时间。</p>
         <div class="toolbar">
           <button class="btn btn-accent btn-sm" id="sr-test-all-btn" onclick="testAllNodes()">快速测速</button>
@@ -483,7 +507,7 @@ body.bg {min-width:0!important}
           <button type="button" class="btn btn-sm" id="sr-node-import" onclick="srElement('node-file').click()">从配置文件导入节点</button>
           <input type="file" id="sr-node-file" accept=".yaml,.yml,.json,.conf,.txt" hidden onchange="importNodeFile(this)">
           <div class="spacer"></div>
-          <input type="search" id="sr-node-search" aria-label="搜索节点" placeholder="搜索名称或协议" oninput="renderNodes()"><span class="hint" id="sr-nodes-count"></span>
+          <input type="search" id="sr-node-search" aria-label="搜索节点" placeholder="搜索名称、协议或订阅" oninput="renderNodes()"><span class="hint" id="sr-nodes-count"></span>
         </div>
         <div class="card collapsible" id="sr-add-node-card">
           <h3>添加节点</h3>
@@ -615,7 +639,7 @@ body.bg {min-width:0!important}
           </div>
           <div class="toolbar"><button type="button" class="btn btn-accent btn-sm" id="sr-rule-flow-check" onclick="traceRuleFlow()">检查分流</button><button type="button" class="btn btn-sm" onclick="previewDeviceFlow()">只看配置流程</button><button type="button" class="btn btn-sm" onclick="resetDeviceFlow()">清除检查</button></div>
           <details><summary>DNS 与目的 IP</summary><div class="fg" style="margin-top:10px"><label for="sr-rule-flow-ip">真实目的 IP（选填，用于复现设备实际解析结果）</label><input id="sr-rule-flow-ip" type="text" autocomplete="off" placeholder="留空时按需解析" oninput="invalidateRuleTrace()"></div><label class="hint"><input id="sr-rule-flow-resolve" type="checkbox" checked onchange="invalidateRuleTrace()"> 遇到 IP / GeoIP 规则时查询 DNS</label></details>
-          <p class="hint" id="sr-rule-flow-query-state" role="status" aria-live="polite">连线表示可能的出口，每次匹配只选一个。输入目的地址可检查命中路径；点击规则组可查看规则。</p>
+          <p class="hint" id="sr-rule-flow-query-state" role="status" aria-live="polite">连线表示可能的出口，每次匹配只选一个。输入目的地址可检查命中路径；点击图上的节点可弹窗编辑配置。</p>
           <div id="sr-rule-flow" aria-label="分流配置路径"><p class="hint">正在加载规则…</p></div>
         </section>
         <details class="card" id="sr-builtin-route-settings"><summary>内置国内 / 局域网分流</summary>
@@ -888,7 +912,7 @@ body.bg {min-width:0!important}
   </div>
 </div>
 <div id="sr-msg" role="status" aria-live="polite"></div>
-<dialog id="sr-node-dialog" aria-labelledby="sr-node-dialog-title"><h2 id="sr-node-dialog-title">节点详情</h2><p class="hint">查看详情不会改变当前连接。</p><dl><dt>名称</dt><dd id="sr-detail-name"></dd><dt>协议</dt><dd id="sr-detail-protocol"></dd><dt>服务器地址</dt><dd id="sr-detail-endpoint">已隐藏</dd><dt>延迟</dt><dd id="sr-detail-latency"></dd></dl><label class="hint"><input type="checkbox" id="sr-detail-reveal" onchange="revealNodeEndpoint()"> 显示私有服务器地址</label><div class="dialog-actions"><button class="btn" onclick="srElement('node-dialog').close()">关闭</button><button class="btn btn-accent" id="sr-detail-connect" onclick="useInspectedNode()">使用该节点</button></div></dialog>
+<dialog id="sr-node-dialog" aria-labelledby="sr-node-dialog-title"><h2 id="sr-node-dialog-title">节点详情</h2><p class="hint">查看详情不会改变当前连接。</p><dl><dt>名称</dt><dd id="sr-detail-name"></dd><dt>来源</dt><dd id="sr-detail-subscriptions"></dd><dt>协议</dt><dd id="sr-detail-protocol"></dd><dt>服务器地址</dt><dd id="sr-detail-endpoint">已隐藏</dd><dt>延迟</dt><dd id="sr-detail-latency"></dd></dl><label class="hint"><input type="checkbox" id="sr-detail-reveal" onchange="revealNodeEndpoint()"> 显示私有服务器地址</label><div class="dialog-actions"><button class="btn" onclick="srElement('node-dialog').close()">关闭</button><button class="btn btn-accent" id="sr-detail-connect" onclick="useInspectedNode()">使用该节点</button></div></dialog>
 
 <dialog id="sr-sub-dialog" aria-labelledby="sr-sub-dialog-title"><h2 id="sr-sub-dialog-title">订阅详情</h2><dl><dt>名称</dt><dd id="sr-sub-detail-name"></dd><dt>格式</dt><dd id="sr-sub-detail-format"></dd><dt>地址</dt><dd id="sr-sub-detail-url">已隐藏</dd></dl><label class="hint"><input type="checkbox" id="sr-sub-detail-reveal" onchange="revealSubscriptionUrl()"> 显示私有订阅地址</label><p class="hint">地址可能包含访问令牌，请勿分享截图。</p><div class="dialog-actions"><button class="btn" onclick="srElement('sub-dialog').close()">关闭</button></div></dialog>
 
@@ -897,6 +921,12 @@ body.bg {min-width:0!important}
 <dialog id="sr-rule-preview-dialog" aria-labelledby="sr-rule-preview-title"><h2 id="sr-rule-preview-title">确认规则更改</h2><p class="hint" id="sr-rule-preview-summary"></p><pre id="sr-rule-preview-text" class="rule-preview"></pre><p class="hint">确认后由路由器校验并保存；任一行格式有误将不保存。<span id="sr-rule-preview-effect"></span></p><div class="dialog-actions"><button class="btn" onclick="srElement('rule-preview-dialog').close()">返回编辑</button><button type="button" class="btn btn-accent" id="sr-rule-preview-apply" onclick="applyRulePreview()">确认应用</button></div></dialog>
 
 <dialog id="sr-rule-export-dialog" aria-labelledby="sr-rule-export-title"><h2 id="sr-rule-export-title">导出全部规则</h2><p class="hint" id="sr-rule-export-count"></p><textarea id="sr-rule-export-text" readonly aria-label="导出的规则" spellcheck="false"></textarea><div class="dialog-actions"><button class="btn" onclick="srElement('rule-export-dialog').close()">关闭</button><button class="btn btn-accent" onclick="srCopyText(srElement('rule-export-text').value)">复制规则</button></div></dialog>
+<dialog id="sr-map-dialog" aria-labelledby="sr-map-dialog-title" aria-describedby="sr-map-dialog-hint">
+  <div class="toolbar"><h2 id="sr-map-dialog-title">编辑配置</h2><button type="button" class="btn btn-sm" onclick="closeMapDialog()">关闭</button></div>
+  <p class="hint" id="sr-map-dialog-hint"></p>
+  <fieldset id="sr-map-dialog-fields"><div id="sr-map-dialog-body"></div><div class="dialog-actions" id="sr-map-dialog-actions"></div></fieldset>
+  <p role="status" id="sr-map-dialog-status"></p>
+</dialog>
 
 <script>
 /* ══ API ═══════════════════════════════════════════════════════════ */
@@ -1251,6 +1281,7 @@ function latText(ms, node) {
 var srMsgTimer;
 function srShowMsg(msg, type) {
   clearTimeout(srMsgTimer);
+  if (typeof MAP_DIALOG!=='undefined' && MAP_DIALOG && type==='err') srElement('map-dialog-status').textContent=msg;
   var el = srElement('msg');
   el.textContent = msg;
   el.className = type || 'info';
@@ -1292,6 +1323,7 @@ var SR_STATE = {
   statusKnown: false,
   status: {},        // status action result
   nodes: [],         // node_details
+  nodeSubscriptions: [],
   subs: [],          // subscriptions (for copy-url by index)
   lat: {},           // index -> ms (-1 = probe failure)
   testingAll: false,
@@ -2006,7 +2038,7 @@ function srLoadNodes() {
     var previous = Object.create(null);
     (savedSpeedTests.results || []).forEach(function (entry) { previous[entry.key] = entry; });
     SR_STATE.nodes.forEach(function (n,i) { if (SR_STATE.lat[i] != null) previous[nodeViewKey(n)] = {latency: SR_STATE.lat[i], failure: n.probeFailure}; });
-    SR_STATE.nodes = d.nodes; SR_STATE.lat = {};
+    SR_STATE.nodes = d.nodes; SR_STATE.nodeSubscriptions = Array.isArray(d.subscriptions) ? d.subscriptions : []; SR_STATE.lat = {};
     SR_STATE.nodes.forEach(function(n,i) {
       var saved = previous[nodeViewKey(n)];
       if (saved) { SR_STATE.lat[i] = saved.latency; n.probeFailure = saved.failure; }
@@ -2030,24 +2062,75 @@ function renderNodes() {
   }
   srElement('nodes-count').textContent = SR_STATE.nodes.length + ' 个节点';
   if (!SR_STATE.nodes.length) { el.innerHTML = '<div class="hint">还没有节点，请添加订阅或手动添加节点。</div>'; return; }
-  var html = '';
-  var activeIdx = Number(SR_STATE.status.active_node);
+  var activeIdx = SR_STATE.status.active_node == null ? -1 : Number(SR_STATE.status.active_node);
   var query = srElement('node-search').value.toLowerCase().trim();
-  SR_STATE.nodes.forEach(function (n, i) {
-    if (query && (n.name + ' ' + n.protocol).toLowerCase().indexOf(query) < 0) return;
-    var lat = SR_STATE.lat[i];
-    html += '<div class="row' + (i === activeIdx ? ' active' : '') + '">' +
-      '<span class="badge">' + srEsc(n.protocol || '?') + '</span>' +
-      '<button class="r-name node-inspect" onclick="inspectNode(' + i + ')">' + srEsc(n.name) + '</button>' +
-      '<span class="r-sub">' + (i === activeIdx ? '使用中' : '') + '</span>' +
-      '<span class="lat ' + (lat != null ? latClass(lat) : '') + '" id="sr-lat-' + i + '">' + (lat != null ? latText(lat, n) : '—') + '</span>' +
-      '<button class="btn btn-sm" onclick="inspectNode(' + i + ')">详情</button>' +
-      '<button class="btn btn-sm" onclick="event.stopPropagation();testNode(' + i + ')">测速</button>' +
-      '<button class="btn btn-accent btn-sm"' + (i === activeIdx || nodeSwitchPending ? ' disabled' : '') + ' onclick="setNode(' + i + ')">' + (i === activeIdx ? '使用中' : '使用') + '</button>' +
-      '<button class="btn btn-danger btn-sm" onclick="event.stopPropagation();delNode(' + i + ')">删除</button>' +
-      '</div>';
+  var items = SR_STATE.nodes.map(function (node, index) { return {node: node, index: index, subscriptions: node.subscriptions}; });
+  var groups = groupNodesBySubscription(items, SR_STATE.nodeSubscriptions);
+  var html = '', matches = new Set();
+  groups.forEach(function (group) {
+    var rows = '', count = 0, active = false;
+    var matchGroup = group.name.toLowerCase().indexOf(query) >= 0;
+    group.rows.forEach(function (item) {
+      var n = item.node, i = item.index;
+      if (!matchGroup && (n.name + ' ' + n.protocol).toLowerCase().indexOf(query) < 0) return;
+      if (query) matches.add(i);
+      if (i === activeIdx) active = true;
+      count++;
+      rows += nodeRowHtml(n, i, activeIdx);
+    });
+    if (!rows) return;
+    // Searching temporarily opens results without changing the user's folded groups.
+    var state = query ? ' open' : ' data-group="' + srEsc(group.id) + '" ontoggle="rememberNodeGroup(this)"' + (collapsedNodeGroups.has(group.id) ? '' : ' open');
+    html += '<details class="node-group"' + state + '><summary class="node-group-head">' + srEsc(group.name) +
+      '<span>' + count + ' 个节点' + (active ? ' · 使用中' : '') + '</span></summary><div class="rows">' + rows + '</div></details>';
   });
+  if (query) srElement('nodes-count').textContent = '匹配 ' + matches.size + ' / ' + SR_STATE.nodes.length + ' 个节点';
   el.innerHTML = html || '<div class="hint">没有匹配的节点，请更换搜索条件。</div>';
+}
+var collapsedNodeGroups = new Set();
+function rememberNodeGroup(details) {
+  if (!details.isConnected) return;
+  if (details.open) collapsedNodeGroups.delete(details.dataset.group);
+  else collapsedNodeGroups.add(details.dataset.group);
+}
+function nodeSubscriptionList(n) {
+  return Array.isArray(n && n.subscriptions) ? n.subscriptions.filter(function (s) { return s && typeof s.id === 'string' && typeof s.name === 'string'; }) : [];
+}
+function nodeRowHtml(n, i, activeIdx) {
+  var lat = SR_STATE.lat[i];
+  var testing = SR_STATE.testingNodes && SR_STATE.testingNodes.has(n.test_id);
+  var shared = nodeSubscriptionList(n).length > 1;
+  return '<div class="row' + (i === activeIdx ? ' active' : '') + '">' +
+    '<span class="badge">' + srEsc(n.protocol || '?') + '</span>' +
+    '<button class="r-name node-inspect" onclick="inspectNode(' + i + ')">' + srEsc(n.name) + '</button>' +
+    (shared ? '<span class="r-sub">共用</span>' : '') +
+    '<span class="lat ' + (!testing && lat != null ? latClass(lat) : '') + '">' + (testing ? '…' : lat != null ? latText(lat, n) : '—') + '</span>' +
+    '<button class="btn btn-sm" onclick="inspectNode(' + i + ')">详情</button>' +
+    '<button class="btn btn-sm"' + (testing ? ' disabled' : '') + ' onclick="event.stopPropagation();testNode(' + i + ')">测速</button>' +
+    '<button class="btn btn-accent btn-sm"' + (i === activeIdx || nodeSwitchPending ? ' disabled' : '') + ' onclick="setNode(' + i + ')">' + (i === activeIdx ? '使用中' : '使用') + '</button>' +
+    '<button class="btn btn-danger btn-sm" onclick="event.stopPropagation();delNode(' + i + ')">删除</button>' +
+    '</div>';
+}
+function groupNodesBySubscription(rows, catalog) {
+  var groups = new Map();
+  function addGroup(sub) {
+    if (!sub || typeof sub.id !== 'string') return;
+    if (!groups.has(sub.id)) groups.set(sub.id, {id: sub.id, name: sub.name || '订阅', rows: []});
+    return groups.get(sub.id);
+  }
+  if (Array.isArray(catalog)) catalog.forEach(addGroup);
+  var removed = {id: 'removed', name: '已移除的订阅', rows: []};
+  var manual = {id: '', name: '手动添加', rows: []};
+  rows.forEach(function (row) {
+    var labels = nodeSubscriptionList(row);
+    if (!labels.length) { manual.rows.push(row); return; }
+    labels.forEach(function (sub) {
+      var group = groups.get(sub.id) || (sub.name === removed.name ? removed : addGroup(sub));
+      // Several former subscriptions can refer to the same physical node.
+      if (group.rows[group.rows.length - 1] !== row) group.rows.push(row);
+    });
+  });
+  return Array.from(groups.values()).concat(removed, manual).filter(function (group) { return group.rows.length; });
 }
 var nodeSwitchPending = false, inspectedNodeKey = null;
 function nodeViewKey(n) { return n.test_id || JSON.stringify([n.name, n.protocol, n.server, n.port]); }
@@ -2055,11 +2138,12 @@ function inspectNode(i) {
   var n = SR_STATE.nodes[i]; if (!n) return;
   inspectedNodeKey = nodeViewKey(n);
   srElement('detail-name').textContent = n.name;
+  srElement('detail-subscriptions').textContent = nodeSubscriptionList(n).map(function (s) { return s.name; }).join(' · ') || '手动添加';
   srElement('detail-protocol').textContent = n.protocol || '未知';
   srElement('detail-endpoint').textContent = '已隐藏';
   srElement('detail-reveal').checked = false;
   srElement('detail-latency').textContent = SR_STATE.lat[i] == null ? '未测速' : latText(SR_STATE.lat[i], n);
-  srElement('detail-connect').disabled = i === Number(SR_STATE.status.active_node);
+  srElement('detail-connect').disabled = SR_STATE.status.active_node != null && i === Number(SR_STATE.status.active_node);
   srElement('node-dialog').showModal();
 }
 function inspectedNodeIndex() { for (var i=0;i<SR_STATE.nodes.length;i++) if(nodeViewKey(SR_STATE.nodes[i])===inspectedNodeKey) return i; return -1; }
@@ -2087,11 +2171,14 @@ function setNode(i) {
 function testNode(i) {
   var key = SR_STATE.nodes[i] && SR_STATE.nodes[i].test_id;
   if (!key) { srShowMsg('请刷新节点列表后再测速。', 'err'); return; }
-  var el = srElement('lat-' + i);
-  if (el) el.textContent = '…';
+  var pending = SR_STATE.testingNodes || (SR_STATE.testingNodes = new Set());
+  if (pending.has(key)) return;
+  pending.add(key);
+  renderNodes();
   // Both the selected row and the returned measurement must belong to this node.
   function finish(d) {
-    if (!SR_STATE.nodes[i] || SR_STATE.nodes[i].test_id !== key) return;
+    pending.delete(key);
+    if (!SR_STATE.nodes[i] || SR_STATE.nodes[i].test_id !== key) { renderNodes(); return; }
     if (!d || d.test_id !== key) {
       renderNodes();
       srShowMsg(d && d.msg || '节点列表已变化，请刷新后重新测速。', 'err');
@@ -2103,7 +2190,7 @@ function testNode(i) {
     renderNodes();
     renderChrome();
   }
-  srApi('speedtest_node', { index: i, expected_id: key }, finish, function () { renderNodes(); }, 60000);
+  srApi('speedtest_node', { index: i, expected_id: key }, finish, function () { pending.delete(key); renderNodes(); }, 60000);
 }
 var speedTestPollPending = false;
 var speedTestPollTimer = null;
@@ -2279,7 +2366,9 @@ async function importNodeFile(input) {
 }
 function delNode(i) {
   var node = SR_STATE.nodes[i];
-  if (!node || !confirm('删除节点「' + node.name + '」？')) return;
+  if (!node) return;
+  var shared = Array.isArray(node.subscriptions) && node.subscriptions.length > 1;
+  if (!confirm('删除节点「' + node.name + '」？' + (shared ? '该节点由多个订阅共用，删除后会从所有订阅分组中移除。' : ''))) return;
   srApi('del_node', { index: i, expected_id: node.test_id }, function (d) {
     toastResp(d);
     if (d.ok !== false) { refreshNodeCatalogs(); refreshStatus(); }
@@ -2303,7 +2392,7 @@ function srLoadSubs() {
     SR_STATE.subs = subs;
     if (!subs.length) { el.innerHTML = '<div class="hint">还没有订阅，请先添加订阅。</div>'; return; }
     var shared = Number(d.shared_nodes || 0);
-    var sharedHint = shared > 0 ? '<div class="hint">其中 ' + shared + ' 个节点由多个订阅共用，节点列表中各只显示一次。</div>' : '';
+    var sharedHint = shared > 0 ? '<div class="hint">其中 ' + shared + ' 个节点由多个订阅共用，分别显示在各自的订阅下，节点总数只计一次。</div>' : '';
     el.innerHTML = sharedHint + subs.map(function (s) {
       return '<div class="row">' +
         '<span class="badge acc">' + srEsc(s.format || 'auto') + '</span>' +
@@ -2343,7 +2432,7 @@ function renameSub(i) {
   if (!next) { srShowMsg('名称不能为空', 'err'); return; }
   srApi('rename_sub', { index: i, expected_id: s.id, name: next }, function (d) {
     toastResp(d);
-    if (d.ok !== false) srLoadSubs();
+    if (d.ok !== false) refreshNodeCatalogs();
   });
 }
 function copySubUrl(i) {
@@ -2591,26 +2680,35 @@ function renderProxyGroups(){
 function editProxyGroup(i){
   if(PG_BUSY||!PG_REVISION){srShowMsg('请先刷新分组。','err');return;}
   var g=PG_GROUPS[i]||{name:'',type:'select',members:[],current:null};
-  PG_ORIGINAL=g.name;PG_EDIT_REVISION=PG_REVISION;
+  populateProxyGroup(g,PG_NODES,PG_REVISION);
+}
+function populateProxyGroup(g,nodes,revision){
+  PG_ORIGINAL=g.name;PG_EDIT_REVISION=revision;
   srElement('pg-name').value=g.name;srElement('pg-type').value=g.type;
-  var ns=g.members.map(function(fp){return PG_NODES.find(function(n){return n.fingerprint===fp;})||{fingerprint:fp,name:'失效成员（可移除）'};}).concat(PG_NODES.filter(function(n){return g.members.indexOf(n.fingerprint)<0;}));
+  // A shared node has several checkboxes, but only one place in the failover order.
+  var members=new Map();
+  g.members.forEach(function(fp){
+    members.set(fp,{value:fp,text:'失效成员（可移除）',selected:true,missing:true,subscriptions:[]});
+  });
+  nodes.forEach(function(n){
+    var row=members.get(n.fingerprint);
+    if(!row){
+      row={value:n.fingerprint,text:n.name,selected:false,subscriptions:[]};
+      members.set(n.fingerprint,row);
+    }else if(row.missing){
+      row.text=n.name;row.missing=false;
+    }
+    nodeSubscriptionList(n).forEach(function(sub){
+      if(!row.subscriptions.some(function(s){return s.id===sub.id;}))row.subscriptions.push(sub);
+    });
+  });
+  PG_MEMBER_ROWS=Array.from(members.values());
   PG_KEEP_CURRENT=g.current||'';
-  var rows=ns.map(function(n){return {value:n.fingerprint,text:n.name,selected:g.members.indexOf(n.fingerprint)>=0};});
-  writeProxyGroupMembers(rows);
   updateProxyGroupMode();
   srElement('proxy-group-editor').hidden=false;
 }
-function proxyGroupMemberState(){
-  var host=srElement('pg-members');
-  if(host&&typeof host.querySelectorAll==='function'){
-    return Array.from(host.querySelectorAll('.pg-member')).map(function(row){
-      var input=row.querySelector('input');
-      var span=row.querySelector('span');
-      return {value:input.value,selected:!!input.checked,text:span?span.textContent:''};
-    });
-  }
-  return (host.options||[]).map(function(option){return {value:option.value,selected:!!option.selected,text:option.textContent||''};});
-}
+var PG_MEMBER_ROWS=[];
+function proxyGroupMemberState(){return PG_MEMBER_ROWS;}
 function renderProxyGroupCurrent(){
   var chosen=proxyGroupMemberState().filter(function(row){return row.selected;});
   if(!chosen.some(function(row){return row.value===PG_KEEP_CURRENT;}))PG_KEEP_CURRENT=chosen.length?chosen[0].value:'';
@@ -2619,26 +2717,38 @@ function renderProxyGroupCurrent(){
   picker.value=PG_KEEP_CURRENT;picker.disabled=!chosen.length;
   srElement('pg-current-field').hidden=srElement('pg-type').value!=='select';
 }
+function proxyGroupMemberHtml(row, ordered){
+  var input='<input type="checkbox" value="'+srEsc(row.value)+'"'+(row.selected?' checked':'')+' onchange="setProxyGroupMember(this.value,this.checked)">';
+  var labels=ordered?row.subscriptions.map(function(s){return s.name;}).join(' · '):row.subscriptions.length>1?'共用':'';
+  var sub=labels?'<span class="hint">'+srEsc(labels)+'</span>':'';
+  var move=ordered?'<span class="pg-member-move"><button type="button" class="btn btn-sm" onclick="moveProxyGroupMember(this,-1)">上移</button><button type="button" class="btn btn-sm" onclick="moveProxyGroupMember(this,1)">下移</button></span>':'';
+  return '<div class="pg-member"><label>'+input+'<span>'+srEsc(row.text)+'</span>'+sub+'</label>'+move+'</div>';
+}
+function groupedProxyGroupMembers(rows){
+  var groups=groupNodesBySubscription(rows.filter(function(row){return !row.missing;}),SR_STATE.nodeSubscriptions);
+  var missing=rows.filter(function(row){return row.missing;});
+  if(missing.length)groups.push({name:'失效成员',rows:missing});
+  return groups;
+}
 function writeProxyGroupMembers(rows){
-  var type=srElement('pg-type').value,manual=type==='select',ordered=type==='fallback';
-  srElement('pg-members').innerHTML=rows.map(function(row){
-    var input='<input type="checkbox" value="'+srEsc(row.value)+'"'+(row.selected?' checked':'')+' onchange="setProxyGroupMember(this.value,this.checked)">';
-    var move=ordered?'<span class="pg-member-move"><button type="button" class="btn btn-sm" onclick="moveProxyGroupMember(this,-1)">上移</button><button type="button" class="btn btn-sm" onclick="moveProxyGroupMember(this,1)">下移</button></span>':'';
-    return '<div class="pg-member"><label>'+input+'<span>'+srEsc(row.text)+'</span></label>'+move+'</div>';
+  var type=srElement('pg-type').value,ordered=type==='fallback';
+  var html;
+  if(ordered)html=rows.map(function(row){return proxyGroupMemberHtml(row,true);}).join('');
+  else html=groupedProxyGroupMembers(rows).map(function(group){
+    return '<div class="pg-member-group">'+srEsc(group.name)+' · '+group.rows.length+'</div>'+group.rows.map(function(row){return proxyGroupMemberHtml(row,false);}).join('');
   }).join('');
+  srElement('pg-members').innerHTML=html;
   renderProxyGroupCurrent();
 }
 function pickProxyGroupMember(value){PG_KEEP_CURRENT=value;}
 function setProxyGroupMember(value,selected){
-  var rows=proxyGroupMemberState();
-  rows.forEach(function(row){if(row.value===value)row.selected=!!selected;});
-  writeProxyGroupMembers(rows);
+  PG_MEMBER_ROWS.forEach(function(row){if(value===null||row.value===value)row.selected=!!selected;});
+  srElement('pg-members').querySelectorAll('input').forEach(function(input){
+    if(value===null||input.value===value)input.checked=!!selected;
+  });
+  renderProxyGroupCurrent();
 }
-function setProxyGroupMembers(selected){
-  var rows=proxyGroupMemberState();
-  rows.forEach(function(row){row.selected=!!selected;});
-  writeProxyGroupMembers(rows);
-}
+function setProxyGroupMembers(selected){setProxyGroupMember(null,selected);}
 function updateProxyGroupMode(){
   var type=srElement('pg-type').value,manual=type==='select',ordered=type==='fallback';
   var rows=proxyGroupMemberState();
@@ -2695,7 +2805,10 @@ function mutateProxyGroup(action,body){
   },unconfirmed,60000);
 }
 function saveProxyGroup(){
-  mutateProxyGroup('save_proxy_group',{revision:PG_EDIT_REVISION,original_name:PG_ORIGINAL,group:{name:srElement('pg-name').value.trim(),type:srElement('pg-type').value,members:proxyGroupMemberState().filter(function(row){return row.selected;}).map(function(row){return row.value;}),current:proxyGroupCurrent()}});
+  var body={revision:PG_EDIT_REVISION,original_name:PG_ORIGINAL,group:{name:srElement('pg-name').value.trim(),type:srElement('pg-type').value,members:proxyGroupMemberState().filter(function(row){return row.selected;}).map(function(row){return row.value;}),current:proxyGroupCurrent()}};
+  if(typeof MAP_DIALOG!=='undefined' && MAP_DIALOG && MAP_DIALOG.kind==='proxy-group'){
+    ruleApi('save_proxy_group',body,function(d){SR_PAGE_LOADED.nodes=false;toastResp(d);});
+  }else mutateProxyGroup('save_proxy_group',body);
 }
 function deleteProxyGroup(i){var g=PG_GROUPS[i];if(!g||!confirm('删除分组 '+g.name+'？被规则引用时会拒绝删除。'))return;mutateProxyGroup('delete_proxy_group',{revision:PG_REVISION,name:g.name});}
 function deviceOption(value, label) {
@@ -2913,7 +3026,7 @@ function addDeviceGroups() {
 }
 function editDeviceBinding(group) {
   if(changedBinding() && !confirm('放弃这条绑定尚未保存的修改？'))return;
-  FLOW_EDIT_GROUP=group;
+  FLOW_EDIT_GROUP=group;FLOW_BINDING_SOURCE=deviceSource();
   srElement('device-add-groups').hidden=true;srElement('device-add-groups').open=false;srElement('device-fallback').hidden=true;srElement('device-alias-panel').hidden=true;
   srElement('device-group').value=group;
   renderDeviceBinding();
@@ -2925,7 +3038,7 @@ function renderDeviceBinding() {
   srElement('binding-name').textContent='编辑「'+group+'」';
   var bind=(SR_STATE.deviceBindings||[]).find(function(b){return sameDeviceSource(b.source,deviceSource()) && b.group===group;});
   var target=srElement('device-group-target');
-  target.innerHTML=deviceOption('','沿用组内各条规则的出口')+Object.keys(RULE_TARGET_LABEL).map(function(key){return deviceOption(key,RULE_TARGET_LABEL[key]);}).join('');
+  target.innerHTML=deviceOption('','沿用组内各条规则的出口')+ruleTargetOptions();
   if(bind && bind.target && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,bind.target))target.innerHTML+=deviceOption(bind.target,'已失效 · '+bind.target);
   target.value=bind?bind.target:'';
   srElement('device-group-priority').value=String(bind && bind.priority || 0);
@@ -2948,9 +3061,16 @@ function saveDeviceBinding(remove) {
   var target=srElement('device-group-target').value;
   if(!remove && target && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,target)){srShowMsg('请选择有效出口。','err');return;}
   var priority=remove?undefined:readBindingPriority('device-group-priority');if(priority===null)return;
-  var who=source||'全局设备';
+  submitDeviceBinding(source,group,target,priority,remove,source||'全局设备');
+}
+function submitDeviceBinding(source,group,target,priority,remove,who){
   var ask=remove?'解除 '+who+' 与「'+group+'」的关联？':'将「'+group+'」用于 '+who+'，优先级 '+priority+'，命中后'+(RULE_TARGET_LABEL[target]?'使用「'+RULE_TARGET_LABEL[target]+'」':'沿用各条规则的出口')+'？';
-  if(confirm(ask))ruleApi('save_device_binding',{revision:RULE_RULE_REVISION,source:source,all_devices:picker==='global',group:group,target:target,priority:priority,remove:remove},toastResp);
+  if(!confirm(ask))return;
+  var bind=(SR_STATE.deviceBindings||[]).some(function(b){return sameDeviceSource(source,b.source)&&b.group===group;});
+  var payload={revision:RULE_RULE_REVISION,source:source,all_devices:source==='',target:target,priority:priority};
+  if(bind)payload.group=group;else payload.groups=[group];
+  if(remove){if(!bind)return;payload.remove=true;}
+  ruleApi('save_device_binding',payload,toastResp);
 }
 function toggleDevicePause() {
   var source=deviceSource(), button=srElement('device-pause');
@@ -2977,14 +3097,18 @@ function saveDevicePolicy() {
   if(ruleWorkspaceLocked())return;
   var picker=srElement('device-picker').value,source=deviceSource(),target=srElement('device-target').value;
   if(!picker || (picker!=='global' && !sourceNetwork(source)) || !target)return;
+  var field=srElement('device-target'), warning=field._draftBase===field._savedValue?'':'未命中规则时的处理方式已更新。';
+  submitDevicePolicy(source,target,warning);
+}
+function submitDevicePolicy(source,target,warning){
+  if(ruleWorkspaceLocked() || (source!=='' && !sourceNetwork(source)))return;
   var who=source||'全局设备';
   if(target!=='inherit' && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,target)){
     srShowMsg('所选出口已失效，请重新选择。','err');return;
   }
-  var field=srElement('device-target'), warning=field._draftBase===field._savedValue?'':'未命中规则时的处理方式已更新。';
   var question=target==='inherit'?'清除「'+who+'」单独设置的未命中规则处理方式？':'「'+who+'」未命中任何规则时，使用「'+RULE_TARGET_LABEL[target]+'」？';
   if(!confirm(warning+question))return;
-  ruleApi('save_device_policy',{revision:RULE_RULE_REVISION,source:source,all_devices:picker==='global',target:target},toastResp);
+  ruleApi('save_device_policy',{revision:RULE_RULE_REVISION,source:source,all_devices:source==='',target:target},toastResp);
 }
 
 /* ══ Routing rules ═════════════════════════════════════════════════ */
@@ -3334,6 +3458,21 @@ function ruleActiveNodeName() {
   var node=(SR_STATE.nodes||[])[i] || SR_RULE_NODES[i];
   return node?node.name:'';
 }
+function mapOption(value,label){
+  return '<option value="'+srEsc(value)+'">'+srEsc(label)+'</option>';
+}
+function subscriptionOptions(nodes, render){
+  if(!nodes.length)return '';
+  return groupNodesBySubscription(nodes,SR_STATE.nodeSubscriptions).map(function(group){
+    return '<optgroup label="'+srEsc(group.name)+'">'+group.rows.map(render).join('')+'</optgroup>';
+  }).join('');
+}
+function ruleTargetOptions(){
+  var options=['proxy','direct','reject'].map(function(t){return mapOption(t,RULE_TARGET_LABEL[t]);}).join('');
+  options+=subscriptionOptions(SR_RULE_NODES,function(n){return mapOption('node:'+n.id,'节点 · '+n.name);});
+  if(SR_PROXY_GROUPS.length)options+='<optgroup label="节点分组">'+SR_PROXY_GROUPS.map(function(g){return mapOption('group:'+g.name,'分组 · '+g.name);}).join('')+'</optgroup>';
+  return options;
+}
 function setProxyGroupTargets(groups, nodes) {
   SR_PROXY_GROUPS = groups || [];
   if (nodes !== undefined) {
@@ -3342,8 +3481,7 @@ function setProxyGroupTargets(groups, nodes) {
   Object.keys(RULE_TARGET_LABEL).forEach(function(k){if(k.indexOf('group:')===0 || k.indexOf('node:')===0)delete RULE_TARGET_LABEL[k];});
   SR_RULE_NODES.forEach(function(n){RULE_TARGET_LABEL['node:'+n.id]='节点 · '+n.name;});
   (SR_PROXY_GROUPS||[]).forEach(function(g){RULE_TARGET_LABEL['group:'+g.name]='分组 · '+g.name;});
-  var values=['proxy','direct','reject'].concat(SR_RULE_NODES.map(function(n){return 'node:'+n.id;})).concat((SR_PROXY_GROUPS||[]).map(function(g){return 'group:'+g.name;}));
-  var options=values.map(function(t){return '<option value="'+srEsc(t)+'">'+srEsc(RULE_TARGET_LABEL[t])+'</option>';}).join('');
+  var options=ruleTargetOptions();
   ['rule-target','edit-rule-target','rule-filter-target','device-target','device-add-target','preset-route-target'].forEach(function(id){
     var el=srElement(id);if(!el)return;var old=el.value;
     var prefix=id==='device-add-target'?'<option value="">沿用组内各条规则的出口</option>':id==='rule-filter-target'?'<option value="">全部处理方式</option>':id==='device-target'?'<option value="inherit">清除单独设置</option>':id==='preset-route-target'?'<option value="">使用预设默认</option>':'';
@@ -3543,7 +3681,7 @@ function chooseFlowHost(ip) {
   if(picker.value==='manual')srElement('rule-flow-client').value=ip;
   previewDeviceFlow();
 }
-var FLOW_EDIT_NETWORK='',FLOW_EDIT_GROUP=null;
+var FLOW_EDIT_NETWORK='',FLOW_EDIT_GROUP=null,FLOW_BINDING_SOURCE='';
 function setFlowEditorSource(source) {
   var picker=srElement('device-picker');
   var option=source && Array.from(picker.options).find(function(o){return sameDeviceSource(o.value,source);});
@@ -3562,6 +3700,249 @@ function syncSimulatedSource() {
   }
   else setFlowEditorSource('');
 }
+var MAP_DIALOG=null;
+function mapDialogNode(){return srElement('map-dialog');}
+function closeMapDialog(){
+  var state=MAP_DIALOG,dialog=mapDialogNode();
+  MAP_DIALOG=null;
+  if(state && state.panel){
+    state.panel.hidden=true;
+    state.placeholder.replaceWith(state.panel);
+    if(state.kind==='rule'){resetRuleEditor();renderRules(false);}
+  }
+  if(dialog && dialog.open)dialog.close();
+}
+function syncMapLock(){
+  if(!MAP_DIALOG)return;
+  var stale=MAP_DIALOG.revision!==RULE_RULE_REVISION || (MAP_DIALOG.kind==='source' && MAP_DIALOG.identity!==RULE_DEVICE_REVISION);
+  srElement('map-dialog-fields').disabled=ruleWorkspaceLocked() || stale;
+  srElement('map-dialog-status').textContent=rulePending?'正在保存并核对配置…':RULE_READ_PENDING?'正在刷新配置…':
+    RULE_FLOW_ERROR?'读取失败，请关闭弹窗后刷新。':stale?'配置已变化，请关闭弹窗并重新打开，核对后再保存。':'';
+}
+function openMapDialog(state){
+  if(ruleWorkspaceLocked()){
+    srShowMsg('请等待配置刷新完成，读取失败时请先刷新。','err');return;
+  }
+  state.revision=RULE_RULE_REVISION;
+  state.identity=RULE_DEVICE_REVISION;
+  MAP_DIALOG=state;
+  renderMapDialog();
+  syncMapLock();
+  var dialog=mapDialogNode();
+  if(!dialog.open)dialog.showModal();
+  dialog.scrollTop=0;
+}
+// Use the original editors and their validation, without duplicating IDs or scrolling the page.
+function mountMapEditor(kind,id,title,hint){
+  var panel=srElement(id),placeholder=document.createComment(id);
+  panel.before(placeholder);
+  MAP_DIALOG.kind=kind;MAP_DIALOG.panel=panel;MAP_DIALOG.placeholder=placeholder;
+  srElement('map-dialog-title').textContent=title;
+  srElement('map-dialog-hint').textContent=hint;
+  srElement('map-dialog-body').replaceChildren(panel);
+  srElement('map-dialog-actions').innerHTML='';
+  mapDialogNode().scrollTop=0;
+}
+function mapScopeName(source){
+  if(!source)return '全局设备';
+  var record=(SR_STATE.devices||[]).find(function(d){return sameDeviceSource(d.source,source);});
+  var label=record && (record.alias||record.host);
+  return label?label+' · '+source:source;
+}
+function mapTargetOptions(prefix,current){
+  var options=prefix+ruleTargetOptions();
+  if(current && current!=='inherit' && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,current)){
+    options+=mapOption(current,'已失效 · '+current);
+  }
+  return options;
+}
+function mapSaveButton(handler,label){
+  return '<button type="button" class="btn btn-accent" onclick="'+handler+'">'+label+'</button>';
+}
+function renderMapDialog(){
+  var state=MAP_DIALOG,source=state.source||'';
+  var title=srElement('map-dialog-title'),hint=srElement('map-dialog-hint'),body=srElement('map-dialog-body'),actions=srElement('map-dialog-actions');
+  var html='',buttons='';
+  if(state.kind==='source' || state.kind==='fallback'){
+    var editSource=state.kind==='source';
+    title.textContent=(editSource?'编辑来源 · ':'默认出口 · ')+mapScopeName(source);
+    hint.textContent='规则模式下，前面的规则都未命中时才使用默认出口。';
+    if(editSource && source){
+      var pause=pausedDeviceScope(source),inherited=pause && !sameDeviceSource(pause,source);
+      state.device=(SR_STATE.devices||[]).find(function(d){return sameDeviceSource(d.source,source);});
+      if(flowHost(source)){
+        html+='<div class="fg"><label for="sr-map-alias">设备名称</label><div class="toolbar"><input type="text" id="sr-map-alias" maxlength="48" value="'+srEsc(state.device && state.device.alias || '')+'" placeholder="例如 客厅电视"><button type="button" class="btn btn-sm" onclick="saveMapAlias()">保存名称</button></div></div>';
+      }
+      html+=inherited?'<p class="hint">请在网段 '+srEsc(pause)+' 恢复设备规则。</p>':'<button type="button" class="btn btn-sm" onclick="toggleMapPause()">'+(pause?'恢复设备规则':'暂停设备规则')+'</button>';
+    }
+    var policy=orderedRules((SR_STATE.ruleRows||[]).filter(function(r){
+      return isFinalRule(r) && r.enabled!==false && sameDeviceSource(r.source||'',source);
+    }))[0];
+    var current=policy?policy.target:'inherit';
+    html+='<div class="form-grid"><div class="fg"><label for="sr-map-fallback">未命中规则时</label><select id="sr-map-fallback">'+mapTargetOptions(mapOption('inherit',policy?'清除单独设置':'未单独设置'),current)+'</select></div></div>';
+    if(editSource){
+      var bindings=(SR_STATE.deviceBindings||[]).filter(function(b){return sameDeviceSource(source,b.source);}).sort(byBindingPriority);
+      html+='<strong>关联规则组 · '+bindings.length+'</strong><div class="rows map-list">'+bindings.map(function(b){
+        return '<div class="row"><span class="r-name">'+srEsc(b.group)+'</span><span class="r-sub">优先级 '+Number(b.priority||0)+' · '+srEsc(b.target?(RULE_TARGET_LABEL[b.target]||b.target):'沿用规则出口')+'</span><button type="button" class="btn btn-sm" data-group="'+srEsc(b.group)+'" onclick="openMapBinding(this.dataset.group)">编辑</button></div>';
+      }).join('')+'</div>';
+      var names=new Set();
+      (SR_STATE.ruleRows||[]).forEach(function(r){if(!r.source && !isFinalRule(r) && (r.group||'').trim())names.add(r.group.trim());});
+      bindings.forEach(function(b){names.delete(b.group);});
+      if(names.size)html+='<div class="form-grid"><div class="fg"><label for="sr-map-link">添加关联</label><select id="sr-map-link" onchange="if(this.value)openMapBinding(this.value)">'+mapOption('','选择规则组…')+Array.from(names,function(name){return mapOption(name,name);}).join('')+'</select></div></div>';
+    }
+    body.innerHTML=html;
+    srElement('map-fallback').value=current;
+    actions.innerHTML=mapSaveButton('saveMapFallback()','保存默认出口');
+    return;
+  }
+  if(state.kind==='builtin'){
+    title.textContent='编辑内置国内 / 局域网分流';
+    hint.textContent='适用于国内域名、国内 IP 和局域网地址。选择代理或拒绝会关闭国内 IP 直连加速。';
+    body.innerHTML='<div class="fg"><label for="sr-map-builtin">命中时的处理方式</label><select id="sr-map-builtin"><option value="direct">直连</option><option value="proxy">代理</option><option value="reject">拒绝</option></select></div>';
+    srElement('map-builtin').value=SR_STATE.builtinRoute||'direct';
+    actions.innerHTML=SR_STATE.builtinRoute?mapSaveButton('saveMapBuiltin()','保存'):'当前版本不支持修改内置分流。';
+    return;
+  }
+  if(state.kind==='mode'){
+    title.textContent='修改分流模式';
+    hint.textContent='对全部设备生效。使用规则模式可按设备与规则组分流。';
+    body.innerHTML='<div class="fg"><label for="sr-map-mode">分流模式</label><select id="sr-map-mode"><option value="rule">规则模式</option><option value="global">全局代理</option><option value="direct">全部直连</option></select></div>';
+    srElement('map-mode').value=RULE_SNAPSHOT_MODE||SR_STATE.status.proxy_mode;
+    actions.innerHTML=mapSaveButton('saveMapMode()','应用模式');
+    return;
+  }
+  if(state.kind==='outlet'){
+    var target=state.target;
+    title.textContent='出口 · '+(RULE_TARGET_LABEL[target]||target);
+    hint.textContent='选择下方使用此出口的策略，单独修改它的处理方式。';
+    if(target==='proxy' && SR_STATE.nodes.length){
+      hint.textContent='修改全局节点会影响所有使用「代理」的策略。';
+      state.nodes=SR_STATE.nodes.slice();
+      html+='<div class="form-grid"><div class="fg"><label for="sr-map-node">全局代理节点</label><select id="sr-map-node">'+subscriptionOptions(state.nodes,function(n){return mapOption(n.test_id,n.name);})+'</select></div></div>';
+      buttons+=mapSaveButton('useMapNode()','切换全局节点');
+    }else if(target.indexOf('group:')===0){
+      state.proxyGroup=SR_PROXY_GROUPS.find(function(g){return g.name===target.slice(6);});
+      hint.textContent=state.proxyGroup?'当前成员 · '+(state.proxyGroup.selected_node||'不可用')+'（共 '+state.proxyGroup.members.length+' 个节点）':'此节点分组已失效，请修改相关策略。';
+      if(state.proxyGroup)buttons+=mapSaveButton('editMapProxyGroup()','编辑节点分组');
+    }
+    if(state.routes.length){
+      html+='<strong>使用此出口的策略</strong><div class="rows map-list">'+state.routes.map(function(r,i){
+        return '<div class="row"><span class="r-name">'+srEsc(r.title)+'</span><span class="r-sub">'+srEsc(mapScopeName(r.source))+'</span><button type="button" class="btn btn-sm" onclick="editMapRoute('+i+')">编辑</button></div>';
+      }).join('')+'</div>';
+    }
+    if(state.binding)buttons+='<button type="button" class="btn" onclick="applyMapOutlet()">用于「'+srEsc(state.binding.group)+'」</button>';
+    body.innerHTML=html;
+    if(state.nodes){
+      var active=state.nodes[Number(SR_STATE.status.active_node)];
+      srElement('map-node').value=active?active.test_id:'';
+    }
+    actions.innerHTML=buttons;
+    return;
+  }
+  var group=state.group,members=ruleGroupMembers(group),enabled=members.filter(function(r){return r.enabled!==false;}).length;
+  title.textContent='编辑规则组 · '+(group||'未分组');
+  hint.textContent='共 '+members.length+' 条规则，已启用 '+enabled+' 条。修改组内规则会影响使用该组的所有来源。';
+  if(group && members.some(function(r){return !r.source;})){
+    var links=(SR_STATE.deviceBindings||[]).filter(function(b){return b.group===group;});
+    var bind=links.find(function(b){return sameDeviceSource(source,b.source);});
+    FLOW_EDIT_GROUP=bind?group:null;
+    FLOW_BINDING_SOURCE=source;
+    var scopes=new Map();
+    function addScope(s){if(!scopes.has(flowSourceKey(s)))scopes.set(flowSourceKey(s),s);}
+    addScope(source);links.forEach(function(b){addScope(b.source);});addScope('');
+    var value=state.target!==undefined?state.target:(bind && bind.target || '');
+    html+='<div class="fg"><label for="sr-map-scope">应用来源</label><select id="sr-map-scope" onchange="changeMapScope(this.value)">'+Array.from(scopes.values(),function(s){return mapOption(s,mapScopeName(s));}).join('')+'</select></div>';
+    html+='<div class="form-grid"><div class="fg"><label for="sr-map-priority">关联优先级</label><input id="sr-map-priority" type="number" min="0" max="65535" step="1" value="'+Number(bind && bind.priority || 0)+'"></div><div class="fg"><label for="sr-map-target">命中该组时</label><select id="sr-map-target">'+mapTargetOptions(mapOption('','沿用组内各条规则的出口'),value)+'</select></div></div>';
+    html+='<p class="hint">'+(bind?'优先级越高，越早匹配。更改仅影响所选来源。':'保存后将此组关联到所选来源。')+'</p>';
+    if(bind)buttons+='<button type="button" class="btn btn-danger" onclick="saveMapGroupBinding(true)">解除关联</button>';
+    buttons+=mapSaveButton('saveMapGroupBinding(false)',bind?'保存绑定':'确认关联');
+  }
+  html+='<details'+(buttons?'':' open')+'><summary>组内规则 · '+members.length+'</summary><div class="rows map-list">'+members.slice(0,8).map(function(r){
+    return '<div class="row"><span class="badge">'+srEsc(RULE_TYPE_LABEL[r.rule_type]||r.rule_type)+'</span><span class="r-name">'+srEsc(rulePatternSummary(r))+'</span><span class="r-sub">'+srEsc((r.source?r.source+' · ':'')+(RULE_TARGET_LABEL[r.target]||r.target))+(r.enabled===false?' · 已停用':'')+'</span><button type="button" class="btn btn-sm" onclick="editMapRule('+Number(r.index)+')">编辑</button></div>';
+  }).join('')+'</div>';
+  html+='<div class="toolbar"><button type="button" class="btn btn-sm" onclick="openMapGroupRules()">查看全部规则</button>';
+  if(enabled<members.length)html+='<button type="button" class="btn btn-sm" onclick="toggleMapGroup(true)">启用全部</button>';
+  if(enabled)html+='<button type="button" class="btn btn-sm" onclick="toggleMapGroup(false)">停用全部</button>';
+  body.innerHTML=html+'</div></details>';
+  if(buttons){srElement('map-scope').value=source;srElement('map-target').value=value;}
+  actions.innerHTML=buttons;
+}
+function saveMapAlias(){
+  var state=MAP_DIALOG,d=state.device;
+  if(state.kind!=='source' || !flowHost(state.source))return;
+  ruleApi('save_device_alias',{source:state.source,key:d?d.alias_key:'',previous:d?d.alias:'',name:srElement('map-alias').value.trim()},toastResp);
+}
+function toggleMapPause(){
+  var source=MAP_DIALOG.source,paused=pausedDeviceScope(source);
+  if(!sourceNetwork(source) || (paused && !sameDeviceSource(paused,source)))return;
+  ruleApi('set_device_paused',{revision:MAP_DIALOG.revision,source:source,paused:!paused},toastResp);
+}
+function saveMapFallback(){
+  submitDevicePolicy(MAP_DIALOG.source,srElement('map-fallback').value,'');
+}
+function saveMapBuiltin(){saveBuiltinRoute(srElement('map-builtin').value);}
+function saveMapMode(){
+  var mode=srElement('map-mode').value;
+  if(!SR_STATE.statusKnown){srShowMsg('请等待路由器状态刷新。','err');return;}
+  closeMapDialog();setProxyMode(mode);
+}
+function useMapNode(){
+  var id=srElement('map-node').value;
+  var index=id?SR_STATE.nodes.findIndex(function(n){return n.test_id===id;}):-1;
+  if(index<0){srShowMsg('节点已变化，请重新打开弹窗。','err');return;}
+  if(index!==Number(SR_STATE.status.active_node) && confirm('切换全局代理节点到「'+SR_STATE.nodes[index].name+'」？')){
+    closeMapDialog();setNode(index);
+  }
+}
+function openMapBinding(group){
+  openMapDialog({kind:'group',source:MAP_DIALOG.source,group:group});
+}
+function changeMapScope(source){
+  MAP_DIALOG.source=source;
+  delete MAP_DIALOG.target;
+  renderMapDialog();renderRuleFlow();
+}
+function saveMapGroupBinding(remove){
+  if(!MAP_DIALOG || MAP_DIALOG.kind!=='group' || ruleWorkspaceLocked())return;
+  var source=MAP_DIALOG.source,group=MAP_DIALOG.group;
+  if((source!=='' && !sourceNetwork(source)) || !group)return;
+  var target=srElement('map-target').value;
+  if(!remove && target && !Object.prototype.hasOwnProperty.call(RULE_TARGET_LABEL,target)){srShowMsg('请选择有效出口。','err');return;}
+  var priority=remove?undefined:readBindingPriority('map-priority');if(priority===null)return;
+  var who=mapScopeName(source);
+  submitDeviceBinding(source,group,target,priority,remove,who);
+}
+function toggleMapGroup(enabled){
+  var name=MAP_DIALOG.group;
+  if(confirm((enabled?'启用':'停用')+'「'+(name||'未分组')+'」内所有来源的规则？'))setRuleGroupEnabled(encodeURIComponent(name),enabled);
+}
+function openMapGroupRules(){
+  if(changeRuleGroup(MAP_DIALOG.group)){
+    closeMapDialog();
+    srElement('rule-workspace').scrollIntoView({behavior:'smooth',block:'start'});
+  }
+}
+function editMapRule(index){
+  if(editRule(index,true))mountMapEditor('rule','rule-edit-panel','编辑规则','修改后会影响使用这条规则的所有来源。');
+}
+function applyMapOutlet(){
+  var binding=MAP_DIALOG.binding;
+  if(binding)openMapDialog({kind:'group',group:binding.group,source:binding.source,target:MAP_DIALOG.target});
+}
+function editMapProxyGroup(){
+  if(PG_BUSY || !MAP_DIALOG.proxyGroup)return;
+  if(!srElement('proxy-group-editor').hidden && !confirm('放弃节点页尚未保存的分组修改？'))return;
+  var nodes=SR_RULE_NODES.map(function(n){return {name:n.name,fingerprint:n.id,subscriptions:n.subscriptions};});
+  populateProxyGroup(MAP_DIALOG.proxyGroup,nodes,MAP_DIALOG.revision);
+  mountMapEditor('proxy-group','proxy-group-editor','编辑节点分组','分组成员和选择方式会影响使用该分组的所有策略。');
+}
+function editMapRoute(index){
+  var r=MAP_DIALOG.routes[index];
+  if(r.kind==='builtin')openBuiltinSettings();
+  else if(r.kind==='mode')openMapDialog({kind:'mode'});
+  else if(r.kind==='global_final' || r.kind==='device_final' || r.kind==='device_default')openDeviceFallback(r.source);
+  else openMapGroup(r.index,r.source);
+}
 function pickMapSource(source) {
   if(source && !flowHost(source)){
     srElement('rule-flow-device').value='manual';changeFlowDevice();
@@ -3570,6 +3951,10 @@ function pickMapSource(source) {
   }else if(source)chooseFlowHost(flowHost(source));else chooseGlobalFlow();
   setFlowEditorSource(source);
 }
+function editMapSource(source) {
+  pickMapSource(source);
+  openMapDialog({kind:'source',source:source||''});
+}
 function syncEditorToMap() {
   var value=srElement('device-picker').value,source=deviceSource();
   if(value==='global')chooseGlobalFlow();
@@ -3577,54 +3962,36 @@ function syncEditorToMap() {
   else if(sourceNetwork(source))pickMapSource(source);
   else resetDeviceFlow();
 }
-function openMapGlobalFallback() {
-  if(ruleWorkspaceLocked())return;
-  openDeviceFallback('');
-}
-function openDeviceFallback(source) {
-  setFlowEditorSource(source);
-  switchDevicePanel('fallback');
-  srElement('device-target').focus();
-}
-function openBuiltinSettings() {
-  srElement('builtin-route-settings').open=true;
-  srElement('builtin-route-target').focus();
-}
+function openMapGlobalFallback(){openDeviceFallback('');}
+function openDeviceFallback(source){openMapDialog({kind:'fallback',source:source});}
+function openBuiltinSettings(){openMapDialog({kind:'builtin'});}
 function ruleByIndex(index) {
   if(index==null)return;
   var rows=SR_STATE.ruleRows||[],i=Number(index),row=rows[i];
   // Saved rules arrive in configuration order. Also accept sparse snapshots.
   return row && Number(row.index)===i ? row : rows.find(function(r){return Number(r.index)===i;});
 }
-function openMapGroup(index) {
+function openMapGroup(index,owner) {
   var rule=ruleByIndex(index);
   if(!rule)return;
-  if(isFinalRule(rule)){openDeviceFallback(rule.source || '');return;}
-  var name=(rule.group||'').trim(), source=FLOW_EDIT_NETWORK||RULE_FLOW_CLIENT;
-  FLOW_EDIT_GROUP=null;
-  if((source || srElement('device-picker').value==='global') && name && (SR_STATE.ruleRows||[]).some(function(r){return !r.source && !isFinalRule(r) && (r.group||'').trim()===name;})){
-    setFlowEditorSource(source);
-      var bound=(SR_STATE.deviceBindings||[]).some(function(link){return sameDeviceSource(source,link.source)&&link.group===name;});
-    if(bound){
-      FLOW_EDIT_GROUP=name;
-      editDeviceBinding(name);
-      srElement('device-group-target').focus();
-    }else{
-      var boxes=srElement('device-available-groups').querySelectorAll('input');
-      Array.from(boxes).forEach(function(box){if(box.value===name)box.checked=true;});
-      switchDevicePanel('add');updateDeviceAddCount();
-      srElement('device-add-selected').focus();
-    }
-    renderRuleFlow();
-  }else if(changeRuleGroup(name,rule.source?'device':'global')){
-    srElement('rule-workspace').scrollIntoView({behavior:'smooth',block:'start'});
+  if(isFinalRule(rule)){openDeviceFallback(rule.source||'');return;}
+  var name=(rule.group||'').trim();
+  var links=(SR_STATE.deviceBindings||[]).filter(function(b){return b.group===name;});
+  var source=owner;
+  if(source===undefined){
+    source=FLOW_EDIT_NETWORK || RULE_FLOW_CLIENT || rule.source || '';
+    // In the overview, a group used only by specific devices belongs to those devices.
+    if(!source && srElement('rule-flow-device').value!=='global' && links.length && !links.some(function(b){return !b.source;}) && SR_STATE.globalBindings)source=links[0].source;
   }
+  if(!changeRuleGroup(name,rule.source?'device':'global'))return;
+  FLOW_EDIT_GROUP=null;
+  openMapDialog({kind:'group',index:Number(index),group:name,source:source});
+  renderRuleFlow();
 }
 function pickMapExit(target) {
-  if(ruleWorkspaceLocked() || FLOW_EDIT_GROUP===null || srElement('device-group').value!==FLOW_EDIT_GROUP)return;
-  var select=srElement('device-group-target');
-  if(!Array.from(select.options).some(function(o){return o.value===target;}))return;
-  select.value=target;srElement('device-bound-editor').hidden=false;srElement('device-link').focus();
+  var routes=sharedMapCache && sharedMapCache.routes.get(target);
+  var binding=FLOW_EDIT_GROUP && (SR_STATE.deviceBindings||[]).find(function(b){return b.group===FLOW_EDIT_GROUP && sameDeviceSource(b.source,FLOW_BINDING_SOURCE);});
+  openMapDialog({kind:'outlet',target:target,routes:routes?Array.from(routes.values()):[],binding:binding});
 }
 
 // Connections represent possible routes. Per-source membership on each edge
@@ -3636,7 +4003,7 @@ function sharedFlowGraph(all,mode,activeStages,winner) {
   // Router status polls reuse the topology until a snapshot or selection changes.
   var inputs=[all,mode,selected,FLOW_EDIT_GROUP,winner,RULE_TRACE,SR_STATE.pausedSources,SR_STATE.devices,SR_STATE.deviceBindings,SR_STATE.globalBindings,SR_STATE.compiledTargets,SR_STATE.builtinRoute,ruleActiveNodeName(),SR_PROXY_GROUPS,SR_RULE_NODES];
   if(sharedMapCache && inputs.every(function(value,i){return sharedMapCache.inputs[i]===value;}))return sharedMapCache.html;
-  var names=new Map(),scopes=new Map([['','']]),groups=new Map(),exits=new Map(),edges=new Map();
+  var routes=new Map(),names=new Map(),scopes=new Map([['','']]),groups=new Map(),exits=new Map(),edges=new Map();
   (SR_STATE.devices||[]).forEach(function(d){
     var key=flowSourceKey(d.source);
     names.set(key,d.alias||d.host||'');
@@ -3648,9 +4015,11 @@ function sharedFlowGraph(all,mode,activeStages,winner) {
   if(selected!==null)scopes.set(flowSourceKey(selected),selected);
   var sources=Array.from(scopes.values()), original=new Map(all.map(function(r){return [Number(r.index),r];}));
   function groupKey(stage,scope){
+    // Every device owns its fallback, even when several finals have the same display name.
+    if(stage.kind==='device_default' || stage.kind==='device_final')return 'fallback:'+flowSourceKey(scope);
     if(!stage.indices)return 'stage:'+stage.kind;
     var name=String(original.get(stage.indices[0]).group||'').trim();
-    if(stage.kind==='global_final' && name==='设备默认策略')return 'stage:global_final';
+    if(stage.kind==='global_final')return !name || name==='设备默认策略'?'stage:global_final':'final:'+name;
     // Unnamed rules have no shared group identity across sources or matching phases.
     return name?'group:'+name:'unnamed:'+stage.kind+':'+flowSourceKey(scope);
   }
@@ -3674,9 +4043,13 @@ function sharedFlowGraph(all,mode,activeStages,winner) {
     var ownsMatch=!!matched && flowSourceKey(scope)===matchedSource;
     stages.forEach(function(stage){
       var key=groupKey(stage,scope),g=groups.get(key);
-      var unnamedFinal=key.indexOf('unnamed:')===0 && (stage.kind==='global_final'||stage.kind==='device_final');
-      if(!g){g={index:groups.size,title:key==='stage:global_final'?'全局设备兜底':unnamedFinal?stage.phaseLabel:stage.title,kind:stage.kind,globalFallback:stage.kind==='global_final' && (unnamedFinal || key==='stage:global_final'),ruleIndex:stage.indices?stage.indices[0]:null,phases:new Set(),enabled:false,selected:false};groups.set(key,g);}
-      g.phases.add(unnamedFinal?'前序规则均未命中时使用':stage.phaseLabel||stage.title);
+      var fallback=stage.kind==='device_default' || stage.kind==='device_final';
+      if(!g){
+        var title=key==='stage:global_final'?'全局设备兜底':fallback && stage.title==='未分组'?'设备默认出口':stage.title;
+        g={index:groups.size,title:title,kind:stage.kind,scope:scope,ruleIndex:stage.indices?stage.indices[0]:null,phases:new Set(),enabled:false,selected:false};
+        groups.set(key,g);
+      }
+      g.phases.add(fallback?mapScopeName(scope):stage.phaseLabel||stage.title);
       if(scope===selected && stage.bindingPriority!=null)g.bindingPriority=stage.bindingPriority;
       if(stage.disabled)return;
       g.enabled=true;
@@ -3685,7 +4058,9 @@ function sharedFlowGraph(all,mode,activeStages,winner) {
       if(hit || (!matched && scope===selected && (FLOW_EDIT_GROUP===null||key==='group:'+FLOW_EDIT_GROUP)))g.selected=true;
       edge(true,i,g.index,scope,hit);
       stage.targets.forEach(function(action){
-        if(!exits.has(action))exits.set(action,exits.size);
+        if(!exits.has(action)){exits.set(action,exits.size);routes.set(action,new Map());}
+        // Record the owner on each route. The same exit can serve different bindings.
+        routes.get(action).set(i+'/'+g.index+'/'+stage.kind,{kind:stage.kind,source:scope,title:g.title,index:stage.indices && stage.indices[0]});
         edge(false,g.index,exits.get(action),scope,hit && RULE_TRACE.trace.action===action);
       });
     });
@@ -3699,24 +4074,30 @@ function sharedFlowGraph(all,mode,activeStages,winner) {
     return '<path data-from="'+(e.left?'s':'g')+e.a+'" data-to="'+(e.left?'g':'e')+e.b+'" class="'+style+'" d="M '+x+' '+y+' C '+mid+' '+y+', '+mid+' '+dest+', '+end+' '+dest+'"/>';
   }).join('');
   function box(kind,y,title,sub,cls,button){
-    var tag=button?'button':'div';
-    return '<'+tag+(button?' type="button" '+button:'')+' class="map-node '+kind+cls+'" style="top:'+(y-27)+'px" title="'+srEsc(title+(sub?' · '+sub:''))+'"><strong>'+srEsc(title)+'</strong><small>'+srEsc(sub)+'</small></'+tag+'>';
+    return '<button type="button" aria-haspopup="dialog" '+button+' class="map-node '+kind+cls+'" style="top:'+(y-27)+'px" title="'+srEsc(title+(sub?' · '+sub:''))+'"><strong>'+srEsc(title)+'</strong><small>'+srEsc(sub)+'</small></button>';
   }
   var nodes=sources.map(function(scope,i){
     var name=names.get(flowSourceKey(scope));
-    return box('source',center(i,sources.length),name||scope||'全局设备',pausedDeviceScope(scope)?'已暂停 · 使用全部设备规则':scope?(name?scope:'配置此来源'):'全局规则',scope===selected?' selected':'','data-source="'+srEsc(scope)+'" onclick="pickMapSource(this.dataset.source)"');
+    return box('source',center(i,sources.length),name||scope||'全局设备',pausedDeviceScope(scope)?'已暂停 · 使用全部设备规则':scope?(name?scope:'配置此来源'):'全局规则',scope===selected?' selected':'','data-source="'+srEsc(scope)+'" onclick="editMapSource(this.dataset.source)"');
   }).join('');
   groups.forEach(function(g){
-    nodes+=box('group',center(g.index,groups.size),g.title,g.enabled?(g.bindingPriority!=null?'关联优先级 '+g.bindingPriority+' · ':'')+Array.from(g.phases).join(' / '):'已停用',g.selected?' selected':g.enabled?'':' inactive',g.globalFallback?'onclick="openMapGlobalFallback()"':g.kind==='builtin'?'onclick="openBuiltinSettings()"':g.ruleIndex==null?'':'data-index="'+g.ruleIndex+'" onclick="openMapGroup(this.dataset.index)"');
+    var button;
+    if(g.kind==='global_final')button='onclick="openMapGlobalFallback()"';
+    else if(g.kind==='device_default' || g.kind==='device_final')button='data-scope="'+srEsc(g.scope)+'" onclick="openDeviceFallback(this.dataset.scope)"';
+    else if(g.kind==='builtin')button='onclick="openBuiltinSettings()"';
+    else if(g.kind==='mode')button='onclick="openMapDialog({kind:&quot;mode&quot;})"';
+    else button='data-index="'+g.ruleIndex+'" onclick="openMapGroup(this.dataset.index)"';
+    var detail=(g.bindingPriority!=null?'关联优先级 '+g.bindingPriority+' · ':'')+Array.from(g.phases).join(' / ');
+    nodes+=box('group',center(g.index,groups.size),g.title,g.enabled?detail:'已停用',g.selected?' selected':g.enabled?'':' inactive',button);
   });
   exits.forEach(function(i,action){
     var sub='';
     if(action==='proxy')sub=ruleActiveNodeName()||'当前所选节点';
     else if(action.indexOf('group:')===0){var g=(SR_PROXY_GROUPS||[]).find(function(g){return g.name===action.slice(6);});sub=g&&g.selected_node||'';}
-    nodes+=box('outlet',center(i,exits.size),RULE_TARGET_LABEL[action]||action,sub,matched && RULE_TRACE.trace.action===action?' selected':'',FLOW_EDIT_GROUP===null?'':'data-target="'+srEsc(action)+'" onclick="pickMapExit(this.dataset.target)"');
+    nodes+=box('outlet',center(i,exits.size),RULE_TARGET_LABEL[action]||action,sub,matched && RULE_TRACE.trace.action===action?' selected':'','data-target="'+srEsc(action)+'" onclick="pickMapExit(this.dataset.target)"');
   });
   var html='<div class="map-head"><span>来源</span><span>规则组 / 策略</span><span>出口</span></div><div class="routing-map" aria-label="设备与全局规则共享分流图" style="height:'+height+'px"><svg class="flow-lines" aria-hidden="true" viewBox="0 0 1000 '+height+'" preserveAspectRatio="none">'+paths+'</svg>'+nodes+'</div>';
-  sharedMapCache={inputs:inputs,html:html};
+  sharedMapCache={inputs:inputs,html:html,routes:routes};
   return html;
 }
 function chooseGlobalFlow() {
@@ -3743,7 +4124,7 @@ function resetDeviceFlow() {
   srElement('rule-flow-device').value='';srElement('rule-flow-manual').hidden=true;
   ['rule-flow-client','rule-flow-destination','rule-flow-port','rule-flow-ip'].forEach(function(id){srElement(id).value='';});
   srElement('rule-flow-resolve').checked=true;
-  invalidateRuleTrace('连线表示可能的出口，每次匹配只选一个。输入目的地址可检查命中路径；点击规则组可查看规则。');
+  invalidateRuleTrace('连线表示可能的出口，每次匹配只选一个。输入目的地址可检查命中路径；点击图上的节点可弹窗编辑配置。');
 }
 function traceRuleFlow() {
   if(RULE_TRACE_PENDING)return;
@@ -3977,10 +4358,12 @@ function ruleRowHtml(r, position, ordered, visible) {
     '<button class="btn btn-danger btn-sm" onclick="delRule(' + Number(r.index) + ')">删除</button></div></details></div></div>';
 }
 var rulePending = false;
-function renderRuleBusy() {srElement('device-form').disabled=ruleWorkspaceLocked();renderRulePreset();if(Array.isArray(SR_STATE.ruleRows))renderRules(false);}
+function renderRuleBusy() {syncMapLock();srElement('device-form').disabled=ruleWorkspaceLocked();renderRulePreset();if(Array.isArray(SR_STATE.ruleRows))renderRules(false);}
 function ruleApi(action, data, cb, errCb) {
   if (action === 'get_rules' || action === 'export_rules') return srApi(action, data, cb, errCb);
   if (rulePending||RULE_READ_PENDING||RULE_FLOW_ERROR) { srShowMsg('请等待规则保存、应用及刷新完成；读取失败时请先刷新。','err'); return; }
+  var dialog=MAP_DIALOG;
+  if(dialog && (dialog.revision!==RULE_RULE_REVISION || srElement('map-dialog-fields').disabled))return;
   rulePending = true;
   RULE_LOAD_GENERATION++;
   var renaming=action==='save_device_alias';
@@ -3994,6 +4377,10 @@ function ruleApi(action, data, cb, errCb) {
       if(!fresh)message+=' 最新状态读取失败，当前为上次快照，请先刷新。';
       srElement('rule-operation-state').textContent=message;
       if(fresh&&!RULE_TRACE&&!RULE_TRACE_PENDING)srElement('rule-flow-query-state').textContent='已核对保存的配置，输入网站可重新检查规则判定。';
+      if(dialog && dialog===MAP_DIALOG){
+        if(!failed && (d.ok===true || d.saved===true))closeMapDialog();
+        else srElement('map-dialog-status').textContent=message;
+      }
       if(failed){srShowMsg(message,'err');if(errCb)errCb(d);}
       else if(cb)cb(d);
     });
@@ -4035,6 +4422,7 @@ function srLoadRules(after) {
     if(changed && (RULE_TRACE || RULE_TRACE_PENDING))invalidateRuleTrace('规则、设备地址或模式已更新，请重新检查。');
     refreshRuleGroupList(rules);
     renderRules(false);
+    syncMapLock();
     if(typeof after==='function')after(true);
     else srElement('rule-operation-state').textContent='';
   }, function () {fail('规则读取失败，请刷新后重试。');});
@@ -4095,7 +4483,7 @@ function inspectRule(index) {
   srElement('rule-dialog').showModal();
 }
 var RULE_EDIT_ROW = null;
-function editRule(index) {
+function editRule(index,inDialog) {
   var r = ruleByIndex(index);
   if (!r || isFinalRule(r) || ruleWorkspaceLocked() || !discardRuleDraft()) return;
   resetRuleEditor();RULE_SELECTED_GROUP=(r.group||'').trim();
@@ -4103,7 +4491,9 @@ function editRule(index) {
   ['source','group','pattern','target','priority'].forEach(function(k) { srElement('edit-rule-' + k).value = r[k] == null ? '' : r[k]; });
   srElement('edit-rule-type').value = r.rule_type === 'match' ? 'final' : r.rule_type === 'port' ? 'dst-port' : r.rule_type;
   srElement('edit-rule-enabled').checked = r.enabled !== false;
-  editRuleTypeChanged();srElement('rule-edit-panel').hidden=false;RULE_ROW_BASELINE=ruleRowSnapshot();renderRules(false);srElement('rule-edit-panel').scrollIntoView({block:'center',behavior:'smooth'});
+  editRuleTypeChanged();srElement('rule-edit-panel').hidden=false;RULE_ROW_BASELINE=ruleRowSnapshot();renderRules(false);
+  if(!inDialog)srElement('rule-edit-panel').scrollIntoView({block:'center',behavior:'smooth'});
+  return true;
 }
 function editRuleTypeChanged() {
   var t = srElement('edit-rule-type').value;
@@ -4127,7 +4517,11 @@ function saveRuleEdit() {
     if (d.ok !== false) { if (RULE_EDIT_ROW === original && draft===ruleRowSnapshot()) { resetRuleEditor();RULE_SELECTED_GROUP=data.group;renderRules(false); } }
   },function() { srElement('rule-edit-save').disabled = false; });
 }
-function cancelRuleEditor() {if(discardRuleDraft()){resetRuleEditor();renderRules(false);}}
+function cancelRuleEditor() {
+  if(!discardRuleDraft())return;
+  if(MAP_DIALOG && MAP_DIALOG.kind==='rule'){closeMapDialog();return;}
+  resetRuleEditor();renderRules(false);
+}
 function resetRuleEditor() {
   RULE_OPTIONS_OPEN=false;
   closeRuleCreateMenu();srElement('rule-group-creator').hidden=true;
@@ -4659,6 +5053,7 @@ srElement('sidebar').addEventListener('keydown', function (event) {
   event.preventDefault(); srShowPage(order[index]); srElement('nav-' + order[index]).focus();
 });
 srElement('rule-dialog').addEventListener('close', function () {srElement('rule-detail-text').textContent='';});
+srElement('map-dialog').addEventListener('cancel', function (event) {event.preventDefault();closeMapDialog();});
 ['node-dialog', 'sub-dialog'].forEach(function (id) {
   srElement(id).addEventListener('close', function () {
     if (id === 'node-dialog') { srElement('detail-endpoint').textContent = '已隐藏'; srElement('detail-reveal').checked = false; }
