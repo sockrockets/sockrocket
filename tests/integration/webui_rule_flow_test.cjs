@@ -3,8 +3,9 @@ const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/st
 const source=fs.readFileSync('merlin/webui/sockrocket.asp','utf8');
 function fixture() {
   const elements={},requests=[],inspected=[],edited=[];
-  const element=id=>elements[id]||=( {value:'',checked:true,hidden:false,style:{},parentElement:{style:{}},innerHTML:'',textContent:'',setAttribute(){},focus(){},scrollIntoView(){}} );
-  const context=vm.createContext({confirm:()=>true,toastResp(){},SR_PROXY_GROUPS:[],setProxyGroupTargets(){},renderDevicePolicies(){},srElement:element,srApi:(...args)=>requests.push(args),srEsc:v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),srShowMsg(){},inspectRule:i=>inspected.push(i),editRule:i=>edited.push(i),SR_PAGE_LOADED:{},SR_STATE:{statusKnown:true,status:{running:true,proxy_mode:'rule',active_node:0},nodes:[{name:'Example node'}],ruleRows:[]}});
+  const element=id=>elements[id]||=( {value:'',checked:true,hidden:false,style:{},parentElement:{style:{}},innerHTML:'',textContent:'',open:false,dataset:{},setAttribute(){},focus(){},scrollIntoView(){},showModal(){this.open=true;},close(){this.open=false;},querySelectorAll(){return [];}} );
+  const context=vm.createContext({confirm:()=>true,toastResp(){},SR_PROXY_GROUPS:[],setProxyGroupTargets(){},renderDevicePolicies(){},selectPolicyDevice(){},updateDevicePolicySelection(){},srElement:element,srApi:(...args)=>requests.push(args),srEsc:v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),srShowMsg(){},inspectRule:i=>inspected.push(i),editRule:i=>edited.push(i),SR_PAGE_LOADED:{},SR_STATE:{statusKnown:true,status:{running:true,proxy_mode:'rule',active_node:0},nodes:[{name:'Example node'}],ruleRows:[]}});
+  vm.runInContext(source.slice(source.indexOf('function nodeSubscriptionList('),source.indexOf('var nodeSwitchPending')), context);
   vm.runInContext(source.slice(source.indexOf('var RULE_TYPE_LABEL'),source.indexOf('var ruleExportPending')), context);
   context.inspectRule=i=>inspected.push(i);context.editRule=i=>edited.push(i);
   context.RULE_RULE_REVISION='revision';element('rule-flow-device').value='global';
@@ -42,6 +43,8 @@ f.request('get_rules')[2]({ok:true,rules:c.SR_STATE.ruleRows,revision:'newest'})
 req[2](result(c.SR_STATE.ruleRows[1]));assert.equal(c.RULE_TRACE,null,'refresh while pending invalidates response');
 assert.match(f.element('rule-flow').innerHTML,/data-index="0" onclick="openMapGroup\(this.dataset.index\)"/);
 c.openMapGroup(0);assert.match(f.element('rule-count').textContent,/当前显示 12 条/,'unnamed group contains only destination rules');
+assert.equal(f.element('map-dialog').open,true,'clicking a map group opens the editor dialog');
+assert.match(f.element('map-dialog-title').textContent,/编辑规则组/);
 const unsafe=rule(20,{name:'<img src=x onerror=alert(1)>'});c.SR_STATE.ruleRows=[unsafe];
 const provisional=result(unsafe);provisional.trace.definitive=false;provisional.trace.dns='failed';
 const html=c.flowTraceHtml(provisional);
@@ -212,7 +215,7 @@ console.log('PASS: partially disabled groups expose only effective outlets; full
 
 // Read the rendered wires and their endpoints independently of the flow model.
 function deviceConnections(html, source, hitsOnly=false) {
- const sources=Array.from(html.matchAll(/data-source="([^"]*)" onclick="pickMapSource/g),m=>m[1]);
+ const sources=Array.from(html.matchAll(/data-source="([^"]*)" onclick="editMapSource/g),m=>m[1]);
  const groups=Array.from(html.matchAll(/class="map-node group[^"]*"[^>]*><strong>([^<]*)<\/strong>/g),m=>m[1]);
  const index=sources.indexOf(source);
  assert.ok(index>=0,'source is present on the shared canvas');
@@ -300,4 +303,60 @@ function deviceConnections(html, source, hitsOnly=false) {
  c.openMapGlobalFallback();
  assert.deepEqual(edits,[''],'the fallback editor must always target global settings');
  console.log('PASS: unnamed destination rule and global fallback have separate outlets and exclusive trace paths');
+}
+
+{
+ const f=fixture(),c=f.context,el=f.element,tv='192.0.2.10',phone='192.0.2.11',guest='192.0.2.12';
+ // Use the live submit helpers. The inline device form is independent of the dialog.
+ vm.runInContext(source.slice(source.indexOf('function readBindingPriority('),source.indexOf('function addDeviceGroups('))+
+   source.slice(source.indexOf('function submitDeviceBinding('),source.indexOf('function toggleDevicePause('))+
+   source.slice(source.indexOf('function submitDevicePolicy('),source.indexOf('/* ══ Routing rules')),c);
+ const rows=[rule(0,{source:tv,group:'设备默认策略',rule_type:'final',target:'reject'}),
+   rule(1,{source:phone,group:'设备默认策略',rule_type:'final',target:'direct'}),
+   rule(2,{source:phone,group:'设备默认策略',rule_type:'final',target:'proxy',priority:9}),
+   rule(3,{group:'Media'}),rule(4,{group:'Personal',source:guest})];
+ const snapshot={ok:true,revision:'cfg',rules:rows,builtin_route:'reject',devices:[{source:tv+'/32',alias:'TV',alias_key:'key'}],
+   device_rule_groups:[{source:tv+'/32',group:'Media',target:'proxy',priority:11},{source:phone,group:'Media',target:'reject',priority:12}],
+   global_rule_groups:[{source:'',group:'Media',target:'direct',priority:5}],
+   nodes:[{id:'a'.repeat(64),name:'Shared',subscriptions:[{id:'A',name:'A <unsafe>'},{id:'B',name:'B'}]}]};
+ const refresh=()=>f.request('get_rules')[2](snapshot);
+ c.srLoadRules();refresh();
+ const graph=el('rule-flow').innerHTML;
+ for(const source of [tv,phone,guest]){
+   assert.ok(graph.includes('data-scope="'+source+'" onclick="openDeviceFallback(this.dataset.scope)"'),'each explicit and implicit fallback is clickable');
+ }
+ assert.doesNotMatch(graph,/<div[^>]+class="map-node/);
+ assert.match(el('rule-target').innerHTML,/optgroup label="A &lt;unsafe&gt;"/);
+ assert.equal((el('rule-target').innerHTML.match(/节点 · Shared/g)||[]).length,2);
+ c.openDeviceFallback(phone);assert.equal(el('map-fallback').value,'proxy','highest priority enabled final is edited');
+ el('map-fallback').value='direct';c.saveMapFallback();
+ let req=f.request('save_device_policy');
+ assert.equal(req[1].source,phone);assert.equal(req[1].target,'direct');assert.equal(req[1].all_devices,false);
+ assert.ok(el('map-dialog-fields').disabled);
+ req[2]({ok:true});refresh();assert.equal(el('map-dialog').open,false);
+ c.openBuiltinSettings();assert.equal(el('map-builtin').value,'reject');assert.equal(el('map-dialog-fields').disabled,false);
+ el('map-builtin').value='proxy';c.saveMapBuiltin();req=f.request('save_builtin_route');
+ assert.equal(req[1].target,'proxy');req[2]({ok:false,msg:'retry'});refresh();
+ assert.ok(el('map-dialog').open);assert.equal(el('map-builtin').value,'proxy','failed save preserves input');
+ assert.equal(el('map-dialog-fields').disabled,false);assert.equal(el('map-dialog-status').textContent,'retry');
+ c.closeMapDialog();
+ c.openMapDialog({kind:'source',source:tv});el('map-alias').value='Updated';c.saveMapAlias();
+ req=f.request('save_device_alias');assert.equal(req[1].key,'key');assert.equal(req[1].name,'Updated');req[2]({ok:true});refresh();
+ c.chooseFlowHost(phone);c.openMapGroup(3);assert.equal(el('map-target').value,'reject');
+ c.closeMapDialog();el('device-group-target').value='untouched';
+ c.pickMapExit('direct');assert.equal(el('device-group-target').value,'untouched');
+ c.applyMapOutlet();assert.equal(el('map-target').value,'direct');assert.equal(c.MAP_DIALOG.source,phone);
+ el('map-priority').value='65536';c.saveMapGroupBinding(false);assert.equal(f.requests.length,0);
+ el('map-priority').value='22';c.saveMapGroupBinding(false);req=f.request('save_device_binding');
+ assert.equal(req[1].source,phone);assert.equal(req[1].group,'Media');assert.equal(req[1].priority,22);assert.equal(req[1].target,'direct');
+ req[2]({ok:true});refresh();
+ c.pickMapExit('direct');const route=c.MAP_DIALOG.routes.findIndex(r=>r.title==='Media' && r.source==='');
+ assert.notEqual(route,-1);c.editMapRoute(route);assert.equal(c.MAP_DIALOG.source,'','global owner survives active phone simulation');
+ c.saveMapGroupBinding(true);req=f.request('save_device_binding');assert.equal(req[1].all_devices,true);
+ assert.equal(req[1].source,'');assert.equal(req[1].remove,true);req[2]({ok:true});refresh();
+ c.openMapGroup(4);assert.doesNotMatch(el('map-dialog-body').innerHTML,/sr-map-priority/,'private rules cannot be bound as public groups');
+ c.closeMapDialog();c.openMapGroup(3);el('map-priority').value='18';snapshot.revision='newer';c.srLoadRules();refresh();
+ assert.equal(el('map-priority').value,'18');assert.equal(el('map-dialog-fields').disabled,true);
+ c.saveMapGroupBinding(false);assert.equal(f.requests.length,0,'stale popup never submits against a new revision');
+ console.log('PASS: editable per-device fallbacks, route owners, group drafts, shared labels, failed saves and revision changes');
 }

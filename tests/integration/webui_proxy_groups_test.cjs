@@ -8,24 +8,27 @@ const el=id=>elements[id]||=( {
   appendChild(o){this.options.push(o);}
 });
 const c=vm.createContext({srElement:el,srEsc:v=>String(v??''),srApi:(...args)=>requests.push(args),srShowMsg(){},toastResp(){},invalidateRuleTrace(){},confirm:()=>true,document:{createElement:()=>({})},RULE_TARGET_LABEL:{proxy:'代理',direct:'直连',reject:'拒绝'},SR_PAGE_LOADED:{},SR_STATE:{ruleRows:[]},RULE_RULE_REVISION:'r1',isFinalRule:r=>['final','match'].includes(r.rule_type),ruleApi:(...args)=>requests.push(args)});
+el('pg-members').querySelectorAll=()=>el('pg-members').options;
+vm.runInContext(source.slice(source.indexOf('function nodeSubscriptionList('),source.indexOf('var nodeSwitchPending')),c);
 vm.runInContext(source.slice(source.indexOf('var SR_PROXY_GROUPS='),source.indexOf('/* ══ Routing rules')),c);
 vm.runInContext(source.slice(source.indexOf('var SR_RULE_NODES ='), source.indexOf('function ruleTargetKnown')), c);
 const take=action=>{const i=requests.findIndex(r=>r[0]===action);assert.ok(i>=0,action);return requests.splice(i,1)[0];};
 const nodes=[{name:'Example A',fingerprint:'a'.repeat(64)},{name:'Example B',fingerprint:'b'.repeat(64)}];
 const group={name:'Video',type:'select',members:nodes.map(n=>n.fingerprint),current:nodes[1].fingerprint,selected_node:'Example B'};
+const checkedMembers=()=>Array.from(c.proxyGroupMemberState()).filter(row=>row.selected).map(row=>row.value);
 c.loadProxyGroups();take('proxy_groups')[2]({ok:true,revision:'r1',groups:[group],nodes});
 assert.equal(el('rule-target').options.at(-1).value,'group:Video');
 c.editProxyGroup(0);
-assert.deepEqual(c.proxyGroupMemberState().filter(row=>row.selected).map(row=>row.value),nodes.map(n=>n.fingerprint),'manual mode retains all members');
+assert.deepEqual(checkedMembers(),nodes.map(n=>n.fingerprint),'manual mode retains all members');
 assert.equal(el('pg-member-tools').hidden,false);
 assert.equal(el('pg-current').value,nodes[1].fingerprint);
 assert.equal(el('pg-current-field').hidden,false);
 c.setProxyGroupMember(nodes[0].fingerprint,true);
-assert.deepEqual(c.proxyGroupMemberState().filter(row=>row.selected).map(row=>row.value),nodes.map(n=>n.fingerprint),'checking a member does not remove other members');
+assert.deepEqual(checkedMembers(),nodes.map(n=>n.fingerprint),'checking a member does not remove other members');
 c.pickProxyGroupMember(nodes[0].fingerprint);
 el('pg-name').value='Media';c.saveProxyGroup();let req=take('save_proxy_group');
 assert.equal(req[1].original_name,'Video');assert.equal(req[1].revision,'r1');
-assert.deepEqual(req[1].group.members,nodes.map(n=>n.fingerprint),'manual save retains multiple members');
+assert.deepEqual([...req[1].group.members],nodes.map(n=>n.fingerprint),'manual save retains multiple members');
 assert.equal(req[1].group.current,nodes[0].fingerprint);
 c.saveProxyGroup();assert.equal(requests.length,0,'double save is blocked');
 req[2]({ok:false,msg:'stale'});assert.equal(el('proxy-group-editor').hidden,false,'failed saves retain draft');
@@ -35,7 +38,7 @@ c.setProxyGroupMembers(true);
 assert.equal(c.proxyGroupMemberState().filter(row=>row.selected).length,2,'fallback can include every node');
 assert.equal(c.proxyGroupCurrent(),nodes[0].fingerprint,'fallback keeps the node chosen in manual mode');
 el('pg-type').value='select';c.updateProxyGroupMode();
-assert.deepEqual(c.proxyGroupMemberState().filter(row=>row.selected).map(row=>row.value),nodes.map(n=>n.fingerprint));
+assert.deepEqual(checkedMembers(),nodes.map(n=>n.fingerprint));
 assert.equal(c.proxyGroupCurrent(),nodes[0].fingerprint);
 c.setProxyGroupMember(nodes[0].fingerprint,false);
 assert.equal(c.proxyGroupCurrent(),nodes[1].fingerprint,'removing current selects a remaining member');
@@ -70,7 +73,7 @@ take('proxy_groups')[2]({ok:true,revision:'after-add',groups:[group],nodes:nodes
 assert.equal(el('pg-name').value,'Media');
 assert.equal(c.PG_EDIT_REVISION,'r1', 'a refresh preserves both the draft and its conflict check');
 c.editProxyGroup(-1);
-assert.deepEqual(c.proxyGroupMemberState().map(row=>row.value),[nodes[1].fingerprint], 'new groups use the updated node list');
+assert.deepEqual(Array.from(c.proxyGroupMemberState(),row=>row.value),[nodes[1].fingerprint], 'new groups use the updated node list');
 c.setProxyGroupTargets([{...group,name:'Rule page snapshot'}]);
 c.editProxyGroup(0);
 assert.equal(el('pg-name').value,group.name,'buttons address the same snapshot as the displayed group list');
@@ -275,3 +278,44 @@ c.switchDevicePanel('add');assert.equal(el('device-add-groups').hidden,false);
 c.switchDevicePanel('fallback');assert.equal(el('device-add-groups').hidden,true);assert.equal(el('device-fallback').hidden,false);
 c.switchDevicePanel('alias');assert.equal(el('device-fallback').hidden,true);assert.equal(el('device-alias-panel').hidden,false);
 c.cancelDevicePanel();assert.equal(el('device-alias-panel').hidden,true);
+
+// A shared endpoint can appear in more than one subscription. The editor
+// should still have exactly one selection and one fallback rank per identity.
+const first={id:'s1',name:'Provider A'},second={id:'s2',name:'Provider B'};
+const [a,b]=group.members,missing='d'.repeat(64),manual='e'.repeat(64);
+c.SR_STATE.nodeSubscriptions=[second,first];
+c.loadProxyGroups();
+take('proxy_groups')[2]({ok:true,revision:'r3',
+  groups:[{...group,members:[a,b,missing]}],
+  nodes:[{...nodes[0],subscriptions:[first,second]},
+    {...nodes[1],subscriptions:[second]},
+    {...nodes[0],name:'Alias',subscriptions:[second]},
+    {name:'Local',fingerprint:manual}]});
+c.editProxyGroup(0);
+const list=el('pg-members');
+assert.match(list.innerHTML,/Provider B · 2[\s\S]*Provider A · 1[\s\S]*手动添加 · 1[\s\S]*失效成员 · 1/);
+const sharedChecks=()=>list.options.filter(box=>box.value===a).map(box=>box.checked);
+assert.deepEqual(sharedChecks(),[true,true]);
+assert.deepEqual(checkedMembers(),[a,b,missing]);
+assert.equal(el('pg-current').options.length,3);
+c.setProxyGroupMember(a,false);
+assert.deepEqual(sharedChecks(),[false,false]);
+c.setProxyGroupMember(a,true);
+c.setProxyGroupMember(missing,false);
+assert.deepEqual(sharedChecks(),[true,true]);
+assert.equal(c.proxyGroupCurrent(),b);
+el('pg-type').value='fallback';c.updateProxyGroupMode();
+assert.deepEqual(sharedChecks(),[true]);
+assert.match(list.innerHTML,/Provider A · Provider B/);
+c.moveProxyGroupMember(b,-1);
+assert.deepEqual(checkedMembers(),[b,a]);
+el('pg-type').value='url-test';c.updateProxyGroupMode();
+assert.deepEqual(sharedChecks(),[true,true]);
+assert.match(list.innerHTML,/Provider B · 2/);
+el('pg-type').value='fallback';c.updateProxyGroupMode();
+assert.deepEqual(list.options.map(box=>box.value),[b,a,missing,manual]);
+c.saveProxyGroup();
+const saved=take('save_proxy_group')[1].group;
+assert.deepEqual([...saved.members],[b,a]);
+assert.equal(saved.current,b);
+console.log('PASS: subscription headings, shared selections, unavailable members and failover order survive mode changes');

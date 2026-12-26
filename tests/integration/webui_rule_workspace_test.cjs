@@ -72,6 +72,7 @@ for(const [name,view,scope] of [
   for(const id of ['rule-search','rule-filter-target','rule-filter-state'])assert.equal(element(id).value,'',name+' clears '+id);
   assert.equal(element('rule-filter-scope').value,scope);
   assert.match(element('rule-count').textContent,scope==='global'?/当前显示 2 条/:/当前显示 3 条/);
+  if(name==='diagram'){assert.equal(element('map-dialog').open,true);c.closeMapDialog();}
 }
 // Cancellation also protects an inline row draft in the same group.
 c.editRule(2);element('edit-rule-pattern').value='203.0.113.0/24';allowDiscard=false;c.viewRulePreset();
