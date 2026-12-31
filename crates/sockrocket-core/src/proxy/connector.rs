@@ -418,12 +418,13 @@ impl SwappableOutbound {
         (state.failover_index.or(active), CatalogEdit(self.clone()))
     }
 
-    /// Commit a health failover only if no manual switch/reload superseded it.
+    /// Commit a verified health recovery or failover only if no manual
+    /// switch/reload superseded it. A same-node recovery has no new index.
     pub(crate) fn set_if_current(
         &self,
         expected: &SharedOutbound,
         outbound: SharedOutbound,
-        index: usize,
+        new_index: Option<usize>,
     ) -> bool {
         loop {
             let dns = {
@@ -446,7 +447,9 @@ impl SwappableOutbound {
                 continue;
             }
             state.outbound = outbound;
-            state.failover_index = Some(index);
+            if let Some(index) = new_index {
+                state.failover_index = Some(index);
+            }
             state.resolver = resolver;
             return true;
         }
@@ -618,7 +621,7 @@ mod tests {
         let b = SharedOutbound::direct();
         let live = Arc::new(SwappableOutbound::new(a.clone()));
         // A -> B is committed, but the desktop still displays A (index 0).
-        assert!(live.set_if_current(&a, b.clone(), 1));
+        assert!(live.set_if_current(&a, b.clone(), Some(1)));
         let (active, edit) = live.begin_catalog_edit(Some(0));
         let old = [
             crate::parse_proxy_uri("trojan://test@192.0.2.1:443#A").unwrap(),
@@ -631,7 +634,7 @@ mod tests {
             &Default::default(),
         );
         assert_eq!(index, Some(0));
-        assert!(!live.set_if_current(&b, a.clone(), 0));
+        assert!(!live.set_if_current(&b, a.clone(), Some(0)));
         assert!(Arc::ptr_eq(&live.current().0, &b.0));
 
         let refreshed = SharedOutbound::direct();
@@ -644,8 +647,8 @@ mod tests {
         let (now, edit) = live.begin_catalog_edit(index);
         assert_eq!(now, Some(0));
         drop(edit);
-        assert!(!live.set_if_current(&b, a.clone(), 0));
-        assert!(live.set_if_current(&refreshed, a, 1));
+        assert!(!live.set_if_current(&b, a.clone(), Some(0)));
+        assert!(live.set_if_current(&refreshed, a, Some(1)));
     }
 
     #[test]

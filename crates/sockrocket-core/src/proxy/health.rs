@@ -3,7 +3,8 @@
 //!
 //! The monitor snapshots the current [`SwappableOutbound`] and checks its
 //! default proxy with HTTPS, independently of domain routing rules. After `failure_threshold`
-//! consecutive failures (and with `auto_switch` on) it compares candidate
+//! consecutive failures it first tries a fresh session on the same HY2 node.
+//! If that fails and `auto_switch` is on, it compares candidate
 //! HTTPS probes within a time budget and swaps the shared outbound to the best
 //! one, provided the active node still fails a final confirmation. Healthy
 //! nodes are kept regardless of candidate latency; recovered nodes are not
@@ -17,6 +18,7 @@
 //! Monitoring and failover have separate switches. Monitoring alone never switches.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -28,6 +30,9 @@ use crate::proxy::speedtest::https_health_probe;
 
 /// Timeout for a single health probe of the active node.
 const PROBE_TIMEOUT_SECS: u64 = 5;
+/// Bound the entire recovery, including fresh DNS and all candidate probes.
+const RECOVERY_BUDGET: Duration = Duration::from_secs(8);
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(45);
 /// Timeout for testing one candidate node during failover.
 const CANDIDATE_TIMEOUT_SECS: u64 = 5;
 /// How many probes to run back-to-back at monitor start (boot / restart /
@@ -121,6 +126,7 @@ struct FailureTracker {
     current: Option<usize>,
     avoided: Avoided,
     last_outbound: Option<SharedOutbound>,
+    last_recovery: Option<tokio::time::Instant>,
 }
 
 impl FailureTracker {
@@ -132,7 +138,29 @@ impl FailureTracker {
             current: None,
             avoided: Default::default(),
             last_outbound: None,
+            last_recovery: None,
         }
+    }
+
+    fn recovery_node<'a>(&self, nodes: &'a [Node], active: &SharedOutbound) -> Option<&'a Node> {
+        let node = nodes.get(self.current?)?;
+        if active.0.is_direct()
+            || !matches!(
+                node.protocol,
+                crate::config::model::ProxyProtocol::Hysteria2 { .. }
+            )
+            || active.0.name() != node.protocol.name()
+            || node
+                .extra
+                .get(crate::config::v2ray::UDP_ONLY)
+                .is_some_and(|v| v == "true")
+            || self
+                .last_recovery
+                .is_some_and(|at| at.elapsed() < RECOVERY_COOLDOWN)
+        {
+            return None;
+        }
+        Some(node)
     }
 
     fn record_success(&mut self) {
@@ -176,7 +204,13 @@ impl HealthMonitor {
         avoided: Avoided,
     ) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = tokio::spawn(run(setup, shutdown_rx, events_tx, avoided));
+        // Capture the selection before spawning. A manual change can arrive
+        // between this call and the monitor's first poll.
+        let mut tracker = FailureTracker::new(setup.config.failure_threshold);
+        tracker.current = setup.active_node;
+        tracker.last_outbound = Some(setup.swappable.current());
+        tracker.avoided = avoided;
+        let handle = tokio::spawn(run(setup, shutdown_rx, events_tx, tracker));
         Self {
             shutdown_tx: Some(shutdown_tx),
             handle: Some(handle),
@@ -224,10 +258,26 @@ where
 /// signalled mid-probe so the outer loop can exit cleanly.
 async fn probe_once(
     setup: &HealthCheckSetup,
-    config: &HealthCheckConfig,
     tracker: &mut FailureTracker,
     events_tx: &watch::Sender<Option<HealthEvent>>,
     shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    probe_once_with(
+        setup,
+        tracker,
+        events_tx,
+        shutdown_rx,
+        |outbound| async move { https_health_probe(&outbound, PROBE_TIMEOUT_SECS).await },
+    )
+    .await
+}
+
+async fn probe_once_with<F: std::future::Future<Output = anyhow::Result<u32>>>(
+    setup: &HealthCheckSetup,
+    tracker: &mut FailureTracker,
+    events_tx: &watch::Sender<Option<HealthEvent>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    probe: impl Fn(SharedOutbound) -> F + Copy,
 ) -> bool {
     let snapshot = setup.swappable.current();
     if tracker
@@ -237,6 +287,7 @@ async fn probe_once(
     {
         // A manual switch owns the decision; do not quarantine the old index.
         tracker.current = None;
+        tracker.last_recovery = None;
         tracker.reset();
     }
     tracker.last_outbound = Some(snapshot.clone());
@@ -246,21 +297,21 @@ async fn probe_once(
         .unwrap_or_else(|| snapshot.clone());
     // Direct mode has no active proxy to replace. A failed direct probe must
     // never turn a direct connection into a proxied one.
-    let auto_switch = config.auto_switch && !probe_outbound.0.is_direct();
-    let probe = tokio::select! {
-        result = confirm_probe(auto_switch, || https_health_probe(&probe_outbound, PROBE_TIMEOUT_SECS)) => result,
+    let auto_switch = setup.config.auto_switch && !probe_outbound.0.is_direct();
+    let result = tokio::select! {
+        result = confirm_probe(auto_switch, || probe(probe_outbound.clone())) => result,
         _ = shutdown_rx.changed() => return false,
     };
     if !Arc::ptr_eq(&snapshot.0, &setup.swappable.current().0) {
         return true;
     }
-    match probe {
+    match result {
         Ok(ms) => {
             tracker.record_success();
             let _ = events_tx.send(Some(HealthEvent::ProbeOk { latency_ms: ms }));
         }
         Err(e) => {
-            let should_switch = tracker.record_failure();
+            let threshold_reached = tracker.record_failure();
             let consecutive = tracker.consecutive;
             tracing::warn!(
                 "health probe failed ({}/{}): {:#}",
@@ -273,7 +324,42 @@ async fn probe_once(
                 error: format!("{:#}", e),
             }));
 
-            if !(should_switch && auto_switch) {
+            if !threshold_reached {
+                return true;
+            }
+            // The switch controls changing nodes, not repairing this one.
+            if let Some(node) = tracker.recovery_node(&setup.nodes, &probe_outbound) {
+                tracker.last_recovery = Some(tokio::time::Instant::now());
+                let recovery = super::factory::recover_hysteria2(node, probe);
+                let recovered = tokio::select! {
+                    result = tokio::time::timeout(RECOVERY_BUDGET, recovery) => result,
+                    _ = shutdown_rx.changed() => return false,
+                };
+                if !Arc::ptr_eq(&snapshot.0, &setup.swappable.current().0) {
+                    return true;
+                }
+                if let Ok(Ok((candidate, latency_ms))) = recovered {
+                    let outbound = snapshot
+                        .0
+                        .with_default_proxy(candidate.clone())
+                        .unwrap_or(candidate);
+                    if setup
+                        .swappable
+                        .set_if_current(&snapshot, outbound.clone(), None)
+                    {
+                        tracker.last_outbound = Some(outbound);
+                        tracker.record_success();
+                        tracing::info!(
+                            "health check: recovered selected Hysteria2 node with a new QUIC session ({} ms)",
+                            latency_ms
+                        );
+                        let _ = events_tx.send(Some(HealthEvent::ProbeOk { latency_ms }));
+                    }
+                    return true;
+                }
+                tracing::warn!("health check: Hysteria2 recovery found no verified endpoint");
+            }
+            if !auto_switch {
                 return true;
             }
             // Reset so a failed failover does not re-trigger on every tick.
@@ -295,7 +381,7 @@ async fn probe_once(
                     // have cleared by now; keep the selected global node if it
                     // recovered rather than switching just because a backup works.
                     let recovered = tokio::select! {
-                        result = confirm_probe(true, || https_health_probe(&probe_outbound, PROBE_TIMEOUT_SECS)) => result,
+                        result = confirm_probe(true, || probe(probe_outbound.clone())) => result,
                         _ = shutdown_rx.changed() => return false,
                     };
                     if !Arc::ptr_eq(&snapshot.0, &setup.swappable.current().0) {
@@ -319,13 +405,15 @@ async fn probe_once(
                             if !Arc::ptr_eq(&snapshot.0, &setup.swappable.current().0) {
                                 return true;
                             }
-                            if !setup
-                                .swappable
-                                .set_if_current(&snapshot, outbound.clone(), index)
-                            {
+                            if !setup.swappable.set_if_current(
+                                &snapshot,
+                                outbound.clone(),
+                                Some(index),
+                            ) {
                                 return true;
                             }
                             tracker.last_outbound = Some(outbound);
+                            tracker.last_recovery = None;
                             let previous_node_key = tracker
                                 .current
                                 .replace(index)
@@ -369,17 +457,13 @@ async fn run(
     setup: HealthCheckSetup,
     mut shutdown_rx: watch::Receiver<bool>,
     events_tx: watch::Sender<Option<HealthEvent>>,
-    avoided: Avoided,
+    mut tracker: FailureTracker,
 ) {
-    let config = setup.config.clone();
+    let config = &setup.config;
     let interval_secs = config.interval_secs.clamp(5, 3600);
 
-    let mut tracker = FailureTracker::new(config.failure_threshold);
-    tracker.current = setup.active_node;
-    tracker.avoided = avoided;
-
     tracing::info!(
-        "health check started: startup burst {}×{}s then every {}s, {} consecutive failure(s) trigger failover (auto_switch={})",
+        "health check started: startup burst {}×{}s then every {}s, {} consecutive failure(s) trigger recovery (auto_switch={})",
         STARTUP_BURST,
         STARTUP_GAP_SECS,
         interval_secs,
@@ -400,7 +484,7 @@ async fn run(
                 }
             }
         }
-        if !probe_once(&setup, &config, &mut tracker, &events_tx, &mut shutdown_rx).await {
+        if !probe_once(&setup, &mut tracker, &events_tx, &mut shutdown_rx).await {
             tracing::info!("health check stopped");
             return;
         }
@@ -417,7 +501,7 @@ async fn run(
             _ = shutdown_rx.changed() => break,
         }
 
-        if !probe_once(&setup, &config, &mut tracker, &events_tx, &mut shutdown_rx).await {
+        if !probe_once(&setup, &mut tracker, &events_tx, &mut shutdown_rx).await {
             break;
         }
     }
@@ -559,12 +643,18 @@ mod tests {
         let live = SwappableOutbound::new(old.clone());
         let manual = SharedOutbound::direct();
         live.set(manual.clone());
-        assert!(!live.set_if_current(&old, SharedOutbound::direct(), 3));
+        assert!(!live.set_if_current(&old, SharedOutbound::direct(), Some(3)));
         assert!(Arc::ptr_eq(&manual.0, &live.current().0));
         assert_eq!(live.failover_index(), None);
-        assert!(live.set_if_current(&manual, old.clone(), 1));
+        assert!(live.set_if_current(&manual, old.clone(), Some(1)));
         assert_eq!(live.failover_index(), Some(1));
         assert!(Arc::ptr_eq(&old.0, &live.current().0));
+        assert!(live.set_if_current(&old, SharedOutbound::direct(), None));
+        assert_eq!(
+            live.failover_index(),
+            Some(1),
+            "recovery must preserve the pending selection"
+        );
         live.set(manual);
         assert_eq!(live.failover_index(), None);
     }
@@ -783,6 +873,126 @@ mod tests {
         }
     }
 
+    fn hy2_setup(auto_switch: bool) -> (HealthCheckSetup, FailureTracker) {
+        let node = crate::parse_proxy_uri("hy2://fixture@192.0.2.10:443#pinned").unwrap();
+        let active = create_outbound_unwarmed(&node).unwrap();
+        let live = Arc::new(SwappableOutbound::new(active));
+        let setup = HealthCheckSetup::for_live_proxy(
+            HealthCheckConfig {
+                enabled: true,
+                interval_secs: 5,
+                failure_threshold: 2,
+                auto_switch,
+            },
+            vec![node, dead_node("other")],
+            Some(0),
+            live,
+        );
+        let mut tracker = FailureTracker::new(setup.config.failure_threshold);
+        tracker.current = setup.active_node;
+        (setup, tracker)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hy2_recovery_publishes_only_the_verified_session_and_preserves_rules() {
+        use crate::proxy::routing::RoutingOutbound;
+        for auto_switch in [false, true] {
+            let (setup, mut tracker) = hy2_setup(auto_switch);
+            let old = setup.swappable.current();
+            let router = Arc::new(crate::router::Router::new(Default::default()));
+            let routed =
+                SharedOutbound(Arc::new(RoutingOutbound::new(router.clone(), old.clone())));
+            setup.swappable.set(routed.clone());
+            let verified = std::cell::OnceCell::new();
+            let probe = |out: SharedOutbound| {
+                std::future::ready(if Arc::ptr_eq(&out.0, &old.0) {
+                    Err(anyhow::anyhow!("stale session"))
+                } else {
+                    assert_eq!(out.0.name(), "hysteria2");
+                    assert!(verified.set(out).is_ok());
+                    Ok(41)
+                })
+            };
+            let (tx, rx) = watch::channel(None);
+            let (_stop, mut shutdown) = watch::channel(false);
+            assert!(probe_once_with(&setup, &mut tracker, &tx, &mut shutdown, probe).await);
+            assert!(verified.get().is_none());
+            assert!(Arc::ptr_eq(&setup.swappable.current().0, &routed.0));
+            assert!(probe_once_with(&setup, &mut tracker, &tx, &mut shutdown, probe).await);
+            let current = setup.swappable.current();
+            assert!(Arc::ptr_eq(&current.0.routing_policy().unwrap(), &router));
+            assert!(Arc::ptr_eq(
+                &current.0.default_proxy().unwrap().0,
+                &verified.get().unwrap().0
+            ));
+            assert_eq!(setup.swappable.failover_index(), None);
+            assert_eq!(tracker.current, Some(0));
+            assert_eq!(tracker.consecutive, 0);
+            assert!(tracker.avoided.lock().unwrap().is_empty());
+            assert_eq!(*rx.borrow(), Some(HealthEvent::ProbeOk { latency_ms: 41 }));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hy2_recovery_bounds_attempts_and_keeps_failed_probes_visible() {
+        let (setup, mut tracker) = hy2_setup(false);
+        let original = setup.swappable.current();
+        let attempts = std::cell::Cell::new(0);
+        let probe = |out: SharedOutbound| {
+            let fresh = !Arc::ptr_eq(&original.0, &out.0);
+            if fresh {
+                attempts.set(attempts.get() + 1);
+            }
+            async move {
+                if fresh {
+                    std::future::pending::<()>().await;
+                }
+                anyhow::bail!("unreachable")
+            }
+        };
+        let (tx, rx) = watch::channel(None);
+        let (_stop, mut shutdown) = watch::channel(false);
+        let start = tokio::time::Instant::now();
+        for _ in 0..3 {
+            assert!(probe_once_with(&setup, &mut tracker, &tx, &mut shutdown, probe).await);
+        }
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(start.elapsed(), RECOVERY_BUDGET);
+        assert!(matches!(
+            *rx.borrow(),
+            Some(HealthEvent::ProbeFailed {
+                consecutive_failures: 3,
+                ..
+            })
+        ));
+        tokio::time::advance(RECOVERY_COOLDOWN).await;
+        assert!(probe_once_with(&setup, &mut tracker, &tx, &mut shutdown, probe).await);
+        assert_eq!(attempts.get(), 2);
+        assert!(Arc::ptr_eq(&original.0, &setup.swappable.current().0));
+        assert!(tracker.avoided.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_selection_wins_over_pending_hy2_recovery() {
+        let (setup, mut tracker) = hy2_setup(false);
+        tracker.record_failure();
+        let original = setup.swappable.current();
+        let manual = SharedOutbound::direct();
+        let probe = |out: SharedOutbound| {
+            std::future::ready(if Arc::ptr_eq(&out.0, &original.0) {
+                Err(anyhow::anyhow!("stale session"))
+            } else {
+                setup.swappable.set(manual.clone());
+                Ok(7)
+            })
+        };
+        let (tx, rx) = watch::channel(None);
+        let (_stop, mut shutdown) = watch::channel(false);
+        assert!(probe_once_with(&setup, &mut tracker, &tx, &mut shutdown, probe).await);
+        assert!(Arc::ptr_eq(&manual.0, &setup.swappable.current().0));
+        assert!(!matches!(*rx.borrow(), Some(HealthEvent::ProbeOk { .. })));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn monitoring_only_and_direct_mode_keep_selection_after_repeated_failures() {
         for (direct, auto_switch) in [(false, false), (true, true)] {
@@ -795,16 +1005,7 @@ mod tests {
             let mut tracker = FailureTracker::new(1);
             tracker.current = Some(0);
             for expected in 1..=3 {
-                assert!(
-                    probe_once(
-                        &setup,
-                        &setup.config,
-                        &mut tracker,
-                        &events_tx,
-                        &mut shutdown_rx
-                    )
-                    .await
-                );
+                assert!(probe_once(&setup, &mut tracker, &events_tx, &mut shutdown_rx).await);
                 assert!(
                     matches!(&*events_rx.borrow(), Some(HealthEvent::ProbeFailed {consecutive_failures, ..}) if *consecutive_failures == expected)
                 );

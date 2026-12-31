@@ -443,7 +443,7 @@ body.bg {min-width:0!important}
           <button type="button" class="chip toggle" id="sr-chip-auto-switch" aria-describedby="sr-auto-switch-hint" onclick="toggleAutoSwitch()" disabled>
             <span class="dot" id="sr-auto-switch-dot"></span>故障自动切换 <b id="sr-auto-switch-state">—</b>
           </button>
-          <span class="hint" id="sr-auto-switch-hint" style="flex:1 1 280px;margin-top:0">开启后会检查全局节点。仅当连续探测失败、复查仍未恢复时，才切到本轮 HTTPS 延迟最低的可用节点。关闭后仍可查看健康检查结果。</span>
+          <span class="hint" id="sr-auto-switch-hint" style="flex:1 1 280px;margin-top:0">关闭时保留当前节点。健康检查连续失败后，HY2 会先尝试重新解析并重连原节点。开启后，若复查仍失败，才切到本轮 HTTPS 延迟最低的可用节点。</span>
         </div>
 </div>
         <div class="toolbar" style="margin-top:12px">

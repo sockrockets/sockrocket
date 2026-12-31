@@ -90,12 +90,11 @@ impl DnsResolver {
         Ok(reply)
     }
 
-    async fn exchange_raw_uncached(
+    fn query_servers(
         &self,
         query: &[u8],
-        key: Vec<u8>,
         servers: &[DnsServer],
-    ) -> Result<Vec<u8>> {
+    ) -> tokio::task::JoinSet<Result<Vec<u8>>> {
         let mut pending = tokio::task::JoinSet::new();
         for server in servers {
             let resolver = self.clone();
@@ -107,6 +106,74 @@ impl DnsResolver {
                     .await
             });
         }
+        pending
+    }
+
+    /// Probe only this endpoint resolver's own upstreams after a failed dial.
+    /// A fast but obsolete answer must not hide another server's working IP.
+    /// Keep these trial addresses out of the normal address and wire caches.
+    pub(crate) async fn fresh_endpoint_addresses(&self, host: &str) -> Result<Vec<IpAddr>> {
+        const LIMIT: usize = 16;
+        let domain = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        anyhow::ensure!(
+            crate::config::dns::valid_domain(&domain) && domain.parse::<IpAddr>().is_err(),
+            "Invalid proxy server domain"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let collect = async |kind: Option<u16>| {
+            let mut answers = Vec::new();
+            if let Some(qtype) = kind {
+                let query = build_dns_query(&domain, qtype);
+                let mut pending = self.query_servers(&query, &self.config.servers);
+                while let Ok(Some(result)) =
+                    tokio::time::timeout_at(deadline, pending.join_next()).await
+                {
+                    if let Ok(Ok(reply)) = result
+                        && let Ok(ips) = cn_preference::address_records(&reply, qtype)
+                    {
+                        answers.push(ips.into_iter());
+                    }
+                }
+            }
+            answers
+        };
+        let (first, other) = self.dial_query_types(None);
+        let (mut answers, alternate) = tokio::join!(collect(Some(first)), collect(other));
+        answers.extend(alternate);
+
+        // Take one unique address per reply per round so one large answer
+        // cannot consume the whole dial budget before a slower upstream.
+        let mut ips = Vec::new();
+        loop {
+            let before = ips.len();
+            for answer in &mut answers {
+                if let Some(ip) = answer.find(|ip| {
+                    !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && fakeip::fake_ipv4(ip.to_canonical()).is_none()
+                        && !ips.contains(ip)
+                }) {
+                    ips.push(ip);
+                    if ips.len() == LIMIT {
+                        return Ok(ips);
+                    }
+                }
+            }
+            if ips.len() == before {
+                break;
+            }
+        }
+        anyhow::ensure!(!ips.is_empty(), "No fresh proxy server addresses");
+        Ok(ips)
+    }
+
+    async fn exchange_raw_uncached(
+        &self,
+        query: &[u8],
+        key: Vec<u8>,
+        servers: &[DnsServer],
+    ) -> Result<Vec<u8>> {
+        let mut pending = self.query_servers(query, servers);
         let mut error = anyhow::anyhow!("No DNS servers configured");
         while let Some(result) = pending.join_next().await {
             match result {

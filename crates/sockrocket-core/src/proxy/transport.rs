@@ -647,6 +647,43 @@ pub(super) async fn resolve_proxy_endpoint_ips(host: &str) -> Result<Vec<IpAddr>
         .context("Proxy server DNS lookup failed")
 }
 
+/// On recovery bypass both the 60s endpoint cache and cached DNS answers.
+/// Use the same resolver boundary as a normal dial, including desktop TUN.
+pub(super) async fn fresh_proxy_endpoint_ips(
+    host: &str,
+    subscription: Option<&crate::dns::DnsResolver>,
+) -> Result<Vec<IpAddr>> {
+    let host = host.trim_matches(['[', ']']);
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![ip]);
+    }
+    if let Some(resolver) = subscription {
+        return resolver.fresh_endpoint_addresses(host).await;
+    }
+    if super::outbound_bind::outbound_bind().is_some() {
+        let mut ips = resolve_via_system(host)
+            .await
+            .context("System DNS lookup failed")?;
+        ips.retain(|ip| crate::dns::fakeip::fake_ipv4(*ip).is_none());
+        anyhow::ensure!(!ips.is_empty(), "No usable proxy server addresses");
+        return Ok(ips);
+    }
+    let configured = crate::dns::bootstrap_resolver(host);
+    let resolver = configured
+        .as_ref()
+        .map(|(r, _)| r)
+        .unwrap_or_else(|| bootstrap_dns_resolver());
+    match resolver.fresh_endpoint_addresses(host).await {
+        Ok(ips) => Ok(ips),
+        Err(_) if crate::dns::bootstrap_is_default() => {
+            global_bootstrap_dns_resolver()
+                .fresh_endpoint_addresses(host)
+                .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn resolve_host_ips(host: &str, proxy_endpoint: bool) -> Option<Vec<IpAddr>> {
     // Node configs may carry bracketed IPv6 literals (`[2001:db8::1]` from
     // url-crate parsing); normalize before the literal check and lookup.
@@ -1691,6 +1728,30 @@ mod tests {
             })
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn recovery_never_uses_shared_cache_or_other_resolvers_for_subscription_dns() {
+        let host = "recovery-cache.example.test";
+        let old = IpAddr::from([192, 0, 2, 5]);
+        server_addr_cache().insert(host, vec![old], Instant::now());
+        let resolver = crate::dns::DnsResolver::with_config(crate::dns::DnsConfig {
+            servers: vec![],
+            fallback: vec![],
+            ..Default::default()
+        });
+        assert!(
+            fresh_proxy_endpoint_ips(host, Some(&resolver))
+                .await
+                .is_err()
+        );
+        assert_eq!(resolve_proxy_endpoint_ips(host).await.unwrap(), [old]);
+        assert_eq!(
+            fresh_proxy_endpoint_ips("[2001:db8::7]", Some(&resolver))
+                .await
+                .unwrap(),
+            ["2001:db8::7".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[tokio::test(start_paused = true)]
