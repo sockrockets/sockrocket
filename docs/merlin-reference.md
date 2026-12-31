@@ -122,7 +122,11 @@ health_check:
   auto_switch: false
 ```
 
-The monitor checks HTTPS through the selected node twice at startup, about three seconds apart, then every `interval_secs` (5 to 3600 seconds). When failover is enabled, it retries a failed probe after two seconds. Two consecutive failed rounds by default trigger a candidate search. A final check keeps the original node if it has recovered.
+The monitor checks HTTPS through the selected node twice at startup, about three seconds apart, then every `interval_secs` (5 to 3600 seconds). When failover is enabled, it retries a failed probe after two seconds. The default failure threshold is two consecutive rounds.
+
+For a selected Hysteria2 (HY2) node, the monitor first tries to reconnect to that same node, even with `auto_switch: false`. It bypasses cached endpoint answers and collects addresses from the node’s DNS servers. An explicit subscription DNS policy stays in effect. A literal IP skips DNS. Each candidate keeps the original TLS identity and must pass an HTTPS 204 check. Only the successful session receives new traffic. Existing streams keep their original sessions and the saved node address stays unchanged.
+
+Each recovery round has an eight-second deadline and starts at most once every 45 seconds. If all addresses fail, monitoring continues. Only when failover is enabled does the monitor search other nodes. A final check keeps the original node if it has recovered.
 
 The search runs up to four probes at a time for 20 seconds. The lowest measured HTTPS latency among successful candidates wins. This includes connecting through the proxy and receiving a valid 204 response. Node-list TCP latency and download throughput measure different things. Large lists may take more than one round to cover. The daemon saves the new `active_node` in `config.yaml`. It never switches back just because another node becomes faster. Fixed rule targets and explicit group policies are independent.
 

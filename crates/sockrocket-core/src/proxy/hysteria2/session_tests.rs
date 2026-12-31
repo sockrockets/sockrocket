@@ -356,10 +356,10 @@ async fn authenticated_alpn_keeps_http3_control_alive_for_tcp_and_udp() {
         let mut outbound =
             Hysteria2Outbound::new("127.0.0.1", address.port(), "fixture", None).unwrap();
         outbound.skip_cert_verify = true;
-        *outbound.working_alpn.lock().unwrap() = Some("hysteria".into());
+        outbound.dial.lock().unwrap().working_alpn = Some("hysteria".into());
         outbound.get_session_with(&endpoint).await.unwrap();
         assert_eq!(
-            outbound.working_alpn.lock().unwrap().as_deref(),
+            outbound.dial.lock().unwrap().working_alpn.as_deref(),
             Some("h3"),
             "a stale ALPN must not prevent authenticated fallback"
         );
@@ -388,6 +388,129 @@ async fn authenticated_alpn_keeps_http3_control_alive_for_tcp_and_udp() {
     tokio::time::timeout(std::time::Duration::from_secs(5), exercise)
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_dial_rechecks_rotating_dns_without_discarding_the_shared_cache() {
+    use crate::dns::{DnsConfig, DnsResolver, DnsServer};
+    use crate::proxy::connector::SharedOutbound;
+    use std::sync::atomic::AtomicUsize;
+
+    // Simulate a 300s TTL on a dead address. Only an uncached retry can
+    // obtain the next answer. Use duplex streams so no host DNS is involved.
+    struct RotatingDns(Arc<AtomicUsize>);
+    impl Outbound for RotatingDns {
+        fn name(&self) -> &str {
+            "rotating test DNS"
+        }
+        fn connect(
+            &self,
+            _: &str,
+            _: u16,
+        ) -> crate::proxy::datagram::DatagramFuture<'_, BoxProxyStream> {
+            let (client, mut peer) = tokio::io::duplex(1024);
+            let calls = self.0.clone();
+            tokio::spawn(async move {
+                while let Ok(len) = peer.read_u16().await {
+                    let mut query = vec![0; usize::from(len)];
+                    peer.read_exact(&mut query).await.unwrap();
+                    let index = calls.fetch_add(1, Ordering::Relaxed);
+                    let ip = IpAddr::from([192, 0, 2, 1 + index as u8]);
+                    let reply = crate::dns::build_dns_response(&query, &[ip]).unwrap();
+                    peer.write_u16(reply.len() as u16).await.unwrap();
+                    peer.write_all(&reply).await.unwrap();
+                }
+            });
+            Box::pin(async move { Ok(Box::new(client) as BoxProxyStream) })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut dns = DnsResolver::with_config(DnsConfig {
+        strategy: crate::config::dns::AddressStrategy::Ipv4Only,
+        servers: vec![DnsServer::ProxyTcp(([192, 0, 2, 53], 53).into())],
+        fallback: vec![],
+        ..Default::default()
+    });
+    dns.set_outbound(SharedOutbound(Arc::new(RotatingDns(calls.clone()))));
+    let mut outbound = Hysteria2Outbound::new("node.example.test", 9443, "fixture", None).unwrap();
+    outbound.server_dns = Some(Arc::new(dns.clone()));
+    let address = |n| SocketAddr::from(([192, 0, 2, n], 9443));
+    let cancelled = async {
+        assert_eq!(outbound.server_addresses().await.unwrap(), [address(1)]);
+        std::future::pending::<()>().await;
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), cancelled)
+            .await
+            .is_err()
+    );
+    for _ in 0..3 {
+        assert_eq!(outbound.server_addresses().await.unwrap(), [address(2)]);
+    }
+    assert_eq!(
+        dns.resolve_addresses(&outbound.server).await.unwrap(),
+        [address(1).ip()]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    tokio::time::advance(DNS_REFRESH_INTERVAL).await;
+    assert_eq!(outbound.server_addresses().await.unwrap(), [address(3)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_address_preserves_sni_and_expires_after_verification() {
+    let (server, client) = endpoints();
+    let initial = server.local_addr().unwrap();
+    let next: SocketAddr = "192.0.2.2:9443".parse().unwrap();
+    let host = "node.example.test";
+    let mut outbound = Hysteria2Outbound::new(host, initial.port(), "fixture", None).unwrap();
+    outbound.skip_cert_verify = true;
+    outbound.alpn_candidates = vec!["h3".into()];
+    outbound.set_verification_address(Some(initial));
+    let mut dns = crate::dns::DnsConfig::default();
+    dns.servers.clear();
+    dns.hosts.insert(host.into(), vec![next.ip()]);
+    outbound.server_dns = Some(Arc::new(crate::dns::DnsResolver::with_config(dns)));
+
+    let peer = async {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let handshake = conn
+            .handshake_data()
+            .unwrap()
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .unwrap();
+        assert_eq!(handshake.server_name.as_deref(), Some(host));
+        let (_control, accepted) = authenticate_peer(&conn).await;
+        assert!(accepted);
+        conn.closed().await;
+    };
+    let exercise = async {
+        let first = outbound
+            .get_session_with(&|addr| {
+                assert_eq!(addr, initial);
+                Ok(client.clone())
+            })
+            .await
+            .unwrap();
+        first.connection.close(0u32.into(), b"reconnect");
+        assert_eq!(outbound.server_addresses().await.unwrap(), [initial]);
+        outbound.set_verification_address(None);
+        let redialed = AtomicBool::new(false);
+        let result = outbound
+            .get_session_with(&|addr| {
+                assert_eq!(addr, next);
+                redialed.store(true, Ordering::Relaxed);
+                anyhow::bail!("stop before dialing the new address")
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(redialed.load(Ordering::Relaxed));
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(exercise, peer);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(start_paused = true)]

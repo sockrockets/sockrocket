@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::dns::AddressStrategy;
 use crate::proxy::connector::Outbound;
 use crate::proxy::datagram::DatagramFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +16,8 @@ enum Answer {
     Silent,
     Recovers,
     RegionalPrimary,
+    RotatingEndpoint,
+    SlowEndpoint,
 }
 
 struct Upstreams {
@@ -79,6 +82,23 @@ impl Outbound for Upstreams {
                         Answer::Recovers => {
                             build_dns_response_with_ttl(&query, &[CN.parse().unwrap()], 20).unwrap()
                         }
+                        Answer::RotatingEndpoint => {
+                            assert_eq!(
+                                parse_dns_query(&query).unwrap(),
+                                (HOST.to_owned(), QTYPE_A)
+                            );
+                            let mut ips = vec![IpAddr::from([192, 0, 2, 99])];
+                            if request_index > 0 {
+                                ips = vec!["198.18.0.2".parse().unwrap(), CN.parse().unwrap()];
+                                ips.extend((1..=30).map(|i| IpAddr::from([192, 0, 2, i])));
+                            }
+                            build_dns_response(&query, &ips).unwrap()
+                        }
+                        Answer::SlowEndpoint => {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            let ips = [1, 77, 77].map(|i| IpAddr::from([192, 0, 2, i]));
+                            build_dns_response(&query, &ips).unwrap()
+                        }
                     };
                     server.write_u16(reply.len() as u16).await.unwrap();
                     server.write_all(&reply).await.unwrap();
@@ -107,6 +127,76 @@ fn fixture(primary: Answer, direct: Answer, cache_enabled: bool) -> (DnsResolver
     });
     resolver.set_outbound(SharedOutbound(upstreams.clone()));
     (resolver, upstreams)
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_endpoint_addresses_include_slower_answers_and_isolate_both_caches() {
+    let (mut resolver, servers) = fixture(Answer::RotatingEndpoint, Answer::SlowEndpoint, true);
+    let config = Arc::make_mut(&mut resolver.config);
+    config.strategy = AddressStrategy::Ipv4Only;
+    config.prefer_cn_answers = false;
+    let cached = IpAddr::from([192, 0, 2, 99]);
+    assert_eq!(resolver.resolve_addresses(HOST).await.unwrap(), [cached]);
+    assert_eq!(servers.probes.load(Ordering::Relaxed), 0);
+
+    // Keep both caches warm and let the second server participate in recovery.
+    let config = Arc::make_mut(&mut resolver.config);
+    config.servers.append(&mut config.fallback);
+    let found = resolver
+        .fresh_endpoint_addresses("Dual.Cdn-Check.Com.")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 16);
+    assert_eq!(
+        &found[..2],
+        &[IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 77])]
+    );
+    assert_eq!(
+        found.iter().collect::<std::collections::HashSet<_>>().len(),
+        found.len()
+    );
+    assert!(
+        found
+            .iter()
+            .all(|ip| ip.is_ipv4() && fakeip::fake_ipv4(*ip).is_none())
+    );
+    assert_eq!(resolver.resolve_addresses(HOST).await.unwrap(), [cached]);
+    let reply = resolver
+        .exchange_raw(&build_dns_query(HOST, QTYPE_A))
+        .await
+        .unwrap();
+    assert_eq!(parse_dns_response(&reply).unwrap(), [cached]);
+    assert_eq!(servers.primary_queries.load(Ordering::Relaxed), 2);
+    assert_eq!(servers.probes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_endpoint_addresses_bound_silent_peers_and_respect_ipv6_only() {
+    let (mut resolver, servers) = fixture(Answer::Addresses(&[CN], 60), Answer::Silent, true);
+    let config = Arc::make_mut(&mut resolver.config);
+    config.strategy = AddressStrategy::Ipv6Only;
+    config.timeout_secs = 5;
+    for invalid in ["", "node..test", "192.0.2.1"] {
+        assert!(resolver.fresh_endpoint_addresses(invalid).await.is_err());
+    }
+    let expected = [CN.parse::<IpAddr>().unwrap()];
+    assert_eq!(
+        resolver.fresh_endpoint_addresses(HOST).await.unwrap(),
+        expected
+    );
+    assert_eq!(servers.primary_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(servers.probes.load(Ordering::Relaxed), 0);
+
+    let config = Arc::make_mut(&mut resolver.config);
+    config.servers.append(&mut config.fallback);
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        resolver.fresh_endpoint_addresses(HOST).await.unwrap(),
+        expected
+    );
+    assert!((Duration::from_millis(1500)..=Duration::from_millis(1501)).contains(&start.elapsed()));
+    assert_eq!(servers.primary_queries.load(Ordering::Relaxed), 2);
+    assert_eq!(servers.probes.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(start_paused = true)]

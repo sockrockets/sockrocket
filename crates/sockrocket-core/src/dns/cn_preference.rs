@@ -323,7 +323,7 @@ fn read_name(data: &[u8], mut pos: usize) -> Option<(Vec<u8>, usize)> {
 // The upstream has already validated the response against the question. Only
 // addresses owned by its terminal CNAME belong to that lookup. Unrelated
 // answer records and records in additional/authority cannot select a route.
-fn address_records(reply: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
+pub(super) fn address_records(reply: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
     anyhow::ensure!(
         reply.len() >= 12 && reply[3] & 15 == 0,
         "no successful DNS answer"

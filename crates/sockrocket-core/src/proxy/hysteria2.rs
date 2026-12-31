@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -32,11 +33,8 @@ const HY2_SEGMENTATION_OFFLOAD: bool = !cfg!(all(
 ));
 const HY2_CONNECT_ATTEMPTS_PER_ADDR: usize = 2;
 const HY2_CONNECT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
-/// Stagger between concurrent per-address QUIC connect attempts
-/// (happy-eyeballs). CDN-fronted nodes resolve to a mix of live and dead IPs;
-/// a sequential scan pays the full QUIC handshake timeout per dead entry, which
-/// blows the caller's overall deadline when several ALPN candidates are tried.
-const HY2_ADDR_STAGGER: std::time::Duration = std::time::Duration::from_millis(500);
+/// Bound repeat DNS work even if authentication is rejected immediately.
+const DNS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 /// Stagger between ALPN candidates for the same address.
 const HY2_ALPN_STAGGER: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -118,6 +116,34 @@ impl Hysteria2Outbound {
     }
 }
 
+#[derive(Default)]
+struct DialState {
+    working_alpn: Option<String>,
+    verifying: Option<SocketAddr>,
+    refresh_at: Option<tokio::time::Instant>,
+    refreshed: Vec<SocketAddr>,
+}
+
+impl DialState {
+    // The first ordinary dial can use the cache. Mark the attempt before
+    // awaiting anything: a caller deadline can cancel a stalled handshake
+    // before QUIC reports an error. The next leader should try fresh DNS.
+    fn needs_refresh(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        match self.refresh_at {
+            None => {
+                self.refresh_at = Some(now);
+                false
+            }
+            Some(deadline) if now >= deadline => {
+                self.refresh_at = Some(now + DNS_REFRESH_INTERVAL);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
 /// Hysteria2 outbound connector.
 ///
 /// Uses QUIC (quinn) for transport with HTTP/3 authentication and
@@ -125,6 +151,7 @@ impl Hysteria2Outbound {
 pub struct Hysteria2Outbound {
     server: String,
     port: u16,
+    pub(super) server_dns: Option<Arc<crate::dns::DnsResolver>>,
     password: String,
     sni: String,
     skip_cert_verify: bool,
@@ -135,9 +162,8 @@ pub struct Hysteria2Outbound {
     down_bps: u64,
     upload: Option<Arc<super::hysteria2_bandwidth::Budget>>,
     fast_open: bool,
-    /// A previously authenticated ALPN goes to the front on reconnect.
     alpn_candidates: Vec<String>,
-    working_alpn: std::sync::Mutex<Option<String>>,
+    dial: std::sync::Mutex<DialState>,
     session: SingleFlight<Arc<AuthenticatedSession>>,
 }
 
@@ -207,6 +233,7 @@ impl Hysteria2Outbound {
         Ok(Self {
             server: server.to_string(),
             port,
+            server_dns: None,
             password: password.to_string(),
             sni,
             skip_cert_verify,
@@ -221,7 +248,7 @@ impl Hysteria2Outbound {
             upload: super::hysteria2_bandwidth::Budget::new(bandwidth(HY2_UP)?),
             fast_open: extra.get(HY2_FAST_OPEN).is_some_and(|v| v == "true"),
             alpn_candidates,
-            working_alpn: std::sync::Mutex::new(None),
+            dial: Default::default(),
             session: SingleFlight::new(),
         })
     }
@@ -297,6 +324,14 @@ impl Hysteria2Outbound {
         Ok(client_config)
     }
 
+    /// Both HTTPS targets must verify the same address, even if a new QUIC
+    /// handshake is required between them. Never persist this in the node.
+    pub(super) fn set_verification_address(&self, addr: Option<SocketAddr>) {
+        let mut dial = self.dial.lock().unwrap();
+        dial.verifying = addr;
+        dial.refresh_at = Some(tokio::time::Instant::now());
+    }
+
     async fn get_session(&self) -> Result<Arc<AuthenticatedSession>> {
         self.get_session_with(&|addr| self.endpoint_for(addr)).await
     }
@@ -312,19 +347,54 @@ impl Hysteria2Outbound {
                 |session| session.connection.close_reason().is_none(),
                 || async {
                     let session = self.create_connection(endpoint).await?;
-                    *self.working_alpn.lock().unwrap() = Some(session.alpn.clone());
+                    self.dial.lock().unwrap().working_alpn = Some(session.alpn.clone());
                     Ok(Arc::new(session))
                 },
             )
             .await
     }
 
+    async fn server_addresses(&self) -> Result<Vec<SocketAddr>> {
+        let host = self.server.trim_matches(['[', ']']);
+        let refresh = {
+            let mut dial = self.dial.lock().unwrap();
+            if let Some(addr) = dial.verifying {
+                return Ok(vec![addr]);
+            }
+            let refresh = host.parse::<IpAddr>().is_err() && dial.needs_refresh();
+            if !refresh && !dial.refreshed.is_empty() {
+                return Ok(dial.refreshed.clone());
+            }
+            dial.refreshed.clear();
+            refresh
+        };
+        let resolver = self.server_dns.as_deref();
+        let sockets = |ips: Vec<IpAddr>| {
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, self.port))
+                .collect::<Vec<_>>()
+        };
+        if refresh && let Ok(ips) = super::transport::fresh_proxy_endpoint_ips(host, resolver).await
+        {
+            let addrs = sockets(ips);
+            // Do not fall back to a known stale process cache during cooldown.
+            self.dial.lock().unwrap().refreshed = addrs.clone();
+            return Ok(addrs);
+        }
+        match resolver {
+            Some(resolver) => super::server_dns::endpoint_addresses(resolver, host)
+                .await
+                .map(sockets),
+            None => resolve_server_addrs(host, self.port).await,
+        }
+    }
+
     async fn create_connection(
         &self,
-        endpoint: &(impl Fn(std::net::SocketAddr) -> Result<quinn::Endpoint> + Sync),
+        endpoint: &(impl Fn(SocketAddr) -> Result<quinn::Endpoint> + Sync),
     ) -> Result<AuthenticatedSession> {
-        let addrs = resolve_server_addrs(&self.server, self.port).await?;
-        let remembered = self.working_alpn.lock().unwrap().clone();
+        let addrs = self.server_addresses().await?;
+        let remembered = self.dial.lock().unwrap().working_alpn.clone();
         let mut alpns: Vec<String> = remembered.iter().cloned().collect();
         for candidate in &self.alpn_candidates {
             if !alpns.contains(candidate) {
@@ -343,7 +413,11 @@ impl Hysteria2Outbound {
             if attempt > 0 {
                 tokio::time::sleep(HY2_CONNECT_RETRY_BACKOFF).await;
             }
-            match self.connect_staggered(&addrs, &alpns, endpoint).await {
+            match super::transport::race_addresses(&addrs, |addr| {
+                self.connect_alpns(addr, &alpns, endpoint)
+            })
+            .await
+            {
                 Ok(session) => return Ok(session),
                 Err(error) => last_error = error,
             }
@@ -353,32 +427,25 @@ impl Hysteria2Outbound {
 
     /// An address and ALPN win only after the peer has accepted our credentials.
     /// Dropping the other attempt futures cancels their connections and drivers.
-    async fn connect_staggered(
+    async fn connect_alpns(
         &self,
-        addrs: &[std::net::SocketAddr],
+        addr: SocketAddr,
         alpns: &[String],
-        endpoint: &(impl Fn(std::net::SocketAddr) -> Result<quinn::Endpoint> + Sync),
+        endpoint: &(impl Fn(SocketAddr) -> Result<quinn::Endpoint> + Sync),
     ) -> Result<AuthenticatedSession> {
         let mut attempts = FuturesUnordered::new();
-        let mut last_error = anyhow::anyhow!("no Hysteria2 addresses to connect");
-        for addr in addrs {
-            for (index, alpn) in alpns.iter().enumerate() {
-                if !attempts.is_empty() {
-                    let stagger = if index == 0 {
-                        HY2_ADDR_STAGGER
-                    } else {
-                        HY2_ALPN_STAGGER
-                    };
-                    tokio::select! {
-                        Some(result) = attempts.next() => match result {
-                            Ok(session) => return Ok(session),
-                            Err(error) => last_error = error,
-                        },
-                        _ = tokio::time::sleep(stagger) => {}
-                    }
+        let mut last_error = anyhow::anyhow!("no Hysteria2 ALPN to connect");
+        for alpn in alpns {
+            if !attempts.is_empty() {
+                tokio::select! {
+                    Some(result) = attempts.next() => match result {
+                        Ok(session) => return Ok(session),
+                        Err(error) => last_error = error,
+                    },
+                    _ = tokio::time::sleep(HY2_ALPN_STAGGER) => {}
                 }
-                attempts.push(async move { self.try_addr(*addr, endpoint(*addr)?, alpn).await });
             }
+            attempts.push(async move { self.try_addr(addr, endpoint(addr)?, alpn).await });
         }
         while let Some(result) = attempts.next().await {
             match result {

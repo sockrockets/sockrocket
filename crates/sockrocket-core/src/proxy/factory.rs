@@ -3,6 +3,8 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::config::model::{Node, ProxyProtocol};
+use crate::config::server_dns::ServerDns;
+use crate::dns::DnsResolver;
 
 use super::connector::{Outbound, SharedOutbound};
 use super::hysteria2::Hysteria2Outbound;
@@ -40,19 +42,26 @@ pub fn create_outbound_unwarmed(node: &Node) -> Result<SharedOutbound> {
 }
 
 fn create_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> {
-    let policy = crate::config::server_dns::ServerDns::from_node(node)?;
-    let outbound = if let Some(policy) = policy.filter(|_| {
+    let policy = ServerDns::from_node(node)?.filter(|_| {
         node.server
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()
             .is_err()
-    }) {
-        SharedOutbound(Arc::new(super::server_dns::ServerDnsOutbound::new(
-            node, policy, warm_pool,
-        )?))
-    } else {
-        build_outbound_inner(node, warm_pool)?
+    });
+    // HY2 resolves at session creation. Keep the original hostname on the
+    // transport so a verified QUIC session survives a rotating DNS answer.
+    let outbound = match policy {
+        Some(policy) if !matches!(node.protocol, ProxyProtocol::Hysteria2 { .. }) => {
+            SharedOutbound(Arc::new(super::server_dns::ServerDnsOutbound::new(
+                node, policy, warm_pool,
+            )?))
+        }
+        policy => build_outbound_inner(node, warm_pool, policy)?,
     };
+    apply_traffic_policy(node, outbound)
+}
+
+fn apply_traffic_policy(node: &Node, outbound: SharedOutbound) -> Result<SharedOutbound> {
     if node
         .extra
         .get(crate::config::v2ray::UDP_ONLY)
@@ -74,7 +83,11 @@ fn create_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound>
     }
 }
 
-fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> {
+fn build_outbound_inner(
+    node: &Node,
+    warm_pool: bool,
+    policy: Option<ServerDns>,
+) -> Result<SharedOutbound> {
     anyhow::ensure!(
         !node
             .transport
@@ -319,20 +332,67 @@ fn build_outbound_inner(node: &Node, warm_pool: bool) -> Result<SharedOutbound> 
             Ok(SharedOutbound(Arc::new(out)))
         }
 
-        ProxyProtocol::Hysteria2 { password, obfs, .. } => {
-            let tls_config = node.transport.as_ref().and_then(|t| t.tls.as_ref());
-            let mut out = Hysteria2Outbound::new_options(
-                &node.server,
-                node.port,
-                password,
-                tls_config,
-                &node.extra,
-            )?;
-            out.ech = ech;
-            out.configure_socket(obfs.as_ref(), &node.extra)?;
-            Ok(SharedOutbound(Arc::new(out)))
+        ProxyProtocol::Hysteria2 { .. } => {
+            let resolver = subscription_resolver(policy)?;
+            Ok(SharedOutbound(Arc::new(build_hysteria2(
+                node, ech, resolver,
+            )?)))
         }
     }
+}
+
+fn subscription_resolver(policy: Option<ServerDns>) -> Result<Option<Arc<DnsResolver>>> {
+    policy
+        .map(|p| Ok(Arc::new(DnsResolver::with_config(p.config()?))))
+        .transpose()
+}
+
+fn build_hysteria2(
+    node: &Node,
+    ech: Option<crate::config::ech::EchSource>,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<Hysteria2Outbound> {
+    let ProxyProtocol::Hysteria2 { password, obfs, .. } = &node.protocol else {
+        anyhow::bail!("Expected Hysteria2 node");
+    };
+    let mut out = Hysteria2Outbound::new_options(
+        &node.server,
+        node.port,
+        password,
+        node.transport.as_ref().and_then(|t| t.tls.as_ref()),
+        &node.extra,
+    )?;
+    out.ech = ech;
+    out.server_dns = resolver;
+    out.configure_socket(obfs.as_ref(), &node.extra)?;
+    Ok(out)
+}
+
+/// Race complete, independent HTTPS checks. A peer accepting QUIC but unable
+/// to reach the Internet must not win. Publish the exact session that passed.
+pub(super) async fn recover_hysteria2<F: std::future::Future<Output = Result<u32>>>(
+    node: &Node,
+    probe: impl Fn(SharedOutbound) -> F + Copy,
+) -> Result<(SharedOutbound, u32)> {
+    let resolver = subscription_resolver(ServerDns::from_node(node)?)?;
+    let ips = super::transport::fresh_proxy_endpoint_ips(&node.server, resolver.as_deref()).await?;
+    let addresses: Vec<_> = ips
+        .into_iter()
+        .map(|ip| std::net::SocketAddr::new(ip, node.port))
+        .collect();
+    let ech = crate::config::ech::EchSource::from_node(node)?;
+    super::transport::race_addresses(&addresses, |addr| {
+        let (ech, resolver) = (ech.clone(), resolver.clone());
+        async move {
+            let out = Arc::new(build_hysteria2(node, ech, resolver)?);
+            out.set_verification_address(Some(addr));
+            let candidate = apply_traffic_policy(node, SharedOutbound(out.clone()))?;
+            let ms = probe(candidate.clone()).await?;
+            out.set_verification_address(None);
+            Ok((candidate, ms))
+        }
+    })
+    .await
 }
 
 #[cfg(test)]
