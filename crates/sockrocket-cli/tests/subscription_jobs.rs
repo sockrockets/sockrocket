@@ -336,6 +336,9 @@ fn slow_refresh_does_not_block_edits_or_restore_a_deleted_subscription() {
 }
 
 fn request_target(connection: &std::net::TcpStream) -> String {
+    // On macOS an accepted socket can inherit the listener's nonblocking mode.
+    // Let the read timeout bound the wait for the request and its headers.
+    connection.set_nonblocking(false).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
